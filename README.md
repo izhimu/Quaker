@@ -1,0 +1,40 @@
+# Quaker
+
+用一个桌面窗口启动、重启和调试分散在不同仓库里的 Java/Kotlin 应用（含 Spring Boot）、Rust 程序和 Vue/React 前端。Quaker 采用 Rust 和 GPUI 构建，并计划通过 MCP over stdio，让 AI 客户端使用桌面端保存的启动配置。
+
+> [!NOTE]
+> Quaker 目前处于设计阶段，尚无可安装版本。下文列出首版计划；实现范围和验收条件见[详细设计](docs/design.md)。
+
+## 主要功能
+
+- **保存启动配置。** 为同一个项目保存多套工作目录、构建选项、运行参数和环境变量，启动前可预览实际参数。
+- **集中控制进程。** 从项目列表启动或停止服务，分别查看进程状态和就绪检查结果。关闭窗口后，服务可在当前用户会话中继续运行。
+- **按次查看日志。** 构建失败时直接查看该次编译的输出；应用退出或重启后，仍可按运行记录读取对应的 stdout 和 stderr。
+
+## 项目支持计划
+
+| 启动目标 | 从哪里启动 | 修改代码后 |
+| --- | --- | --- |
+| Java / Kotlin 应用（含 Spring Boot） | 选择 Maven 模块或 Gradle 子项目的主类；Spring Boot 可配置 Spring profile 和应用参数 | 兼容的方法体改动可用 JVM HotSwap；启用 DevTools 的 Spring Boot 项目可在重新编译后自动重启应用上下文 |
+| Rust 程序 | 选择 Cargo workspace 成员及其 bin 目标 | 手动或在保存后重新构建并重启；编译失败时保留原进程 |
+| Vue / React 前端 | 通过 npm、pnpm 或 Yarn 运行所选包的开发脚本 | 沿用项目开发服务器的能力，例如 Vue 单文件组件 HMR 或 React Fast Refresh |
+
+首版面向提供 systemd 用户服务的 Linux 开发机。JVM 项目需要匹配的 JDK，构建优先使用仓库中的 Maven Wrapper 或 Gradle Wrapper。Rust 项目使用 Cargo，前端使用 Node.js 和项目声明的包管理器。其他前端项目也可选择已有的开发脚本，热更新能力按项目配置识别。
+
+## AI 接入
+
+计划提供的 MCP 入口为 `quaker mcp --stdio`。AI 客户端可在桌面窗口关闭时连接后台，按配置获得查询日志、启动、停止、重启或热更新的权限。
+
+例如，可以让 AI「重新编译并重启后端。如果编译失败，显示这次的编译错误；如果启动成功，显示新实例的日志」。AI 可通过操作 ID 跟踪构建，再通过运行 ID 读取指定实例的输出。[AI 控制协议](docs/design.md#ai-控制协议)
+
+## 路线图
+
+- [x] 完成架构、启动配置和 MCP 工具契约设计
+- [ ] 打通 Cargo 项目的桌面启动、停止和日志查看
+- [ ] 接入 Maven、Gradle 的 Java/Kotlin 应用（含 Spring Boot），以及 Vue/React 工作区
+- [ ] 实现 JVM HotSwap、Rust 文件监听重启，以及 Vue/React 开发服务器的热更新状态展示
+- [ ] 接入 MCP stdio，验证并发控制、故障恢复和日志保留策略
+
+## 参与贡献
+
+欢迎通过 [GitHub Issues](https://github.com/izhimu/Quaker/issues) 讨论设计和使用场景。提出项目适配需求时，请附上项目类型、当前启动命令，以及修改代码后期望的行为。配置和日志片段请先脱敏。
