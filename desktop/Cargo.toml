@@ -3,7 +3,7 @@ name = "quaker-desktop"
 version = "0.1.0"
 edition = "2024"
 description = "Quaker local Cargo launcher desktop client"
-license = "Apache-2.0"
+publish = false
 
 [dependencies]
 gpui = "=0.2.2"

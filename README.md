@@ -3,9 +3,9 @@
 用一个桌面窗口启动、重启和调试分散在不同仓库里的 Java/Kotlin 应用（含 Spring Boot）、Rust 程序和 Vue/React 前端。Quaker 采用 Rust 和 GPUI 构建，并计划通过 MCP over stdio，让 AI 客户端使用桌面端保存的启动配置。
 
 > [!NOTE]
-> Quaker 正在开发中。当前后台已实现 Cargo 工作区导入、启动参数保存、进程启停和历史日志。下文的支持计划和路线图列出了后续目标。
+> Quaker 正在开发中。桌面端和后台已接通 Cargo 工作区导入、启动参数保存、进程启停和历史日志。JVM、前端开发服务器和 MCP 接入的计划见下方路线图。
 
-## 从源码运行后台
+## 从源码启动
 
 在有 systemd 用户会话的 Linux 机器上，从仓库根目录执行：
 
@@ -14,6 +14,14 @@ cargo run --locked --bin quakerd
 ```
 
 后台在当前终端运行，通过 `$XDG_RUNTIME_DIR/quaker/control.sock` 接收桌面请求。配置和运行历史默认存放在 `~/.local/state/quaker/`，也可使用 `XDG_STATE_HOME` 指定状态目录。关闭后台后，已启动的用户服务继续运行，下次连接可以查询状态与日志。当前要求 `systemd-run` 支持 `--expand-environment=no`，Cargo 在后台的 PATH 中可用。请求格式见[本地 IPC 接口](docs/ipc.md)。
+
+在同一用户图形会话中另开终端，启动 GPUI 桌面端：
+
+```sh
+cargo run --locked --manifest-path desktop/Cargo.toml
+```
+
+输入受信任的 Cargo 项目目录并导入，选择具体的 bin，再逐项添加并保存参数。点击启动后，可在历史运行中切换构建输出、标准输出和标准错误。后台晚于窗口启动时，点击“刷新 / 重连”。
 
 ## 主要功能
 
@@ -40,7 +48,7 @@ cargo run --locked --bin quakerd
 ## 路线图
 
 - [x] 完成架构、启动配置和 MCP 工具契约设计
-- [ ] 打通 Cargo 项目的桌面启动、停止和日志查看
+- [x] 打通 Cargo 项目的桌面启动、停止和日志查看
 - [ ] 接入 Maven、Gradle 的 Java/Kotlin 应用（含 Spring Boot），以及 Vue/React 工作区
 - [ ] 实现 JVM HotSwap、Rust 文件监听重启，以及 Vue/React 开发服务器的热更新状态展示
 - [ ] 接入 MCP stdio，验证并发控制、故障恢复和日志保留策略

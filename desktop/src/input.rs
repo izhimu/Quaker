@@ -1,3 +1,6 @@
+//! Adapted from Zed's GPUI 0.2.2 `examples/input.rs` for Quaker's editable
+//! project path and argument fields. See `licenses/gpui-input-APACHE-2.0.txt`.
+
 use std::ops::Range;
 
 use gpui::{
