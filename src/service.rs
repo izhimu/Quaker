@@ -1,9 +1,9 @@
 use crate::store::{Config, Run};
 use anyhow::{Context, Result, ensure};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output},
 };
 
@@ -19,13 +19,29 @@ fn diagnostic(out: &Output) -> String {
         .collect()
 }
 
-pub fn launch(
-    run: &Run,
-    cfg: &Config,
-    executable: &Path,
-    prefix: &[String],
-    logs: &Path,
-) -> Result<()> {
+pub struct Launch {
+    pub executable: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub env: BTreeMap<String, String>,
+}
+
+impl Launch {
+    pub fn module(cfg: &Config, executable: PathBuf, mut prefix: Vec<String>) -> Result<Self> {
+        prefix.extend_from_slice(&cfg.args);
+        Ok(Self {
+            executable,
+            args: prefix,
+            cwd: Path::new(&cfg.manifest)
+                .parent()
+                .context("无模块目录")?
+                .into(),
+            env: BTreeMap::new(),
+        })
+    }
+}
+
+pub fn launch(run: &Run, plan: &Launch, logs: &Path) -> Result<()> {
     // Transient unit properties are passed over the user bus as literal paths.
     let stdio = |name: &str| logs.join(name).display().to_string();
     let result = Command::new("systemd-run")
@@ -42,7 +58,9 @@ pub fn launch(
             &unit(&run.id),
         ])
         .arg("--working-directory")
-        .arg(Path::new(&cfg.manifest).parent().context("无模块目录")?)
+        .arg(&plan.cwd)
+        .envs(&plan.env)
+        .args(plan.env.keys().map(|k| format!("--setenv={k}")))
         .arg(format!(
             "--property=StandardOutput=append:{}",
             stdio("stdout")
@@ -52,9 +70,8 @@ pub fn launch(
             stdio("stderr")
         ))
         .arg("--")
-        .arg(executable)
-        .args(prefix)
-        .args(&cfg.args)
+        .arg(&plan.executable)
+        .args(&plan.args)
         .output()
         .context("调用 systemd-run")?;
     ensure!(
@@ -77,7 +94,7 @@ pub fn observe(run: &Run) -> Result<Observation> {
         .args([
             "--user",
             "show",
-            "--property=LoadState,ActiveState,Result,ControlGroup,InvocationID",
+            "--property=LoadState,ActiveState,Result,ControlGroup,InvocationID,ExecMainStatus",
             &unit(&run.id),
         ])
         .output()
@@ -134,6 +151,13 @@ pub fn observe(run: &Run) -> Result<Observation> {
         "activating" | "reloading" => ("starting", String::new()),
         "deactivating" => ("stopping", String::new()),
         "inactive" => ("exited", "服务已退出".into()),
+        "failed" if run.status == "stopping" && fields.get("Result") == Some(&"exit-code") => (
+            "exited",
+            format!(
+                "已停止，主进程退出码 {}",
+                fields.get("ExecMainStatus").unwrap_or(&"未知")
+            ),
+        ),
         "failed" => (
             "failed",
             format!("systemd: {}", fields.get("Result").unwrap_or(&"unknown")),

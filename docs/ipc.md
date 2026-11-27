@@ -7,7 +7,7 @@
 | method | params 字段 | 成功时的 data |
 | --- | --- | --- |
 | list | 无 | Config 数组 |
-| import | path: string，用户选定的受信任目录（绝对路径） | 本次发现或复用的 Config 数组，每个 bin 或启动脚本一份；项目可独立存在 |
+| import | path: string，用户选定的受信任目录（绝对路径） | 本次发现或复用的 Config 数组，每个主类、bin 或启动脚本一份；项目可独立存在 |
 | configure | config_id: string，args: string[] 或 null | 修改后的 Config，参数逐项传递到下一次启动 |
 | start | config_id: string | Run |
 | stop | config_id: string，run_id: string（用户当时看到的活跃实例） | Run |
@@ -25,23 +25,23 @@
 | create_group | name: string，project_ids: string[]（可省略） | 创建的 Group，可为空组 |
 | add_to_group / remove_from_group | group_id: string，project_ids: string[] | 更新后的 Group。批量操作在单一事务中完成，重复成员 ID 会去重 |
 | resolve_path | path: string，已存在的绝对路径 | 含 projects 与 groups 两个数组，各组包含完整成员 |
-| type_settings / type_configure | kind: cargo 或 node；写入时另传 args: string[] | {kind, args} |
+| type_settings / type_configure | kind: maven、cargo 或 node；写入时另传 args: string[] | {kind, args} |
 | project_settings / project_configure | project_id: string；写入时另传 args: string[] 或 null | {project_id, args} |
 
-**Project** 包含字符串 id、path（源码包的规范化绝对目录）、name、kind，以及 targets 数组。每个入口返回 config_id 和 name。Cargo workspace 成员的 path 指向包目录，Config.root 则指向构建使用的 workspace。Node 项目以含启动脚本的包目录为单位，Vue 和 React 均使用 node 类型。相同目录可包含不同类型的项目。
+**Project** 包含字符串 id、path（源码包的规范化绝对目录）、name、kind，以及 targets 数组。每个入口返回 config_id 和 name。Maven 项目的 path 为模块目录，Config.root 为聚合根，bin 为 JVM 主类。Cargo workspace 成员的 path 指向包目录，Config.root 则指向构建使用的 workspace。Node 项目以含启动脚本的包目录为单位，Vue 和 React 均使用 node 类型。相同目录可包含不同类型的项目。
 
 **Group** 包含 id、name、root 和 projects。手动组的 root 为 null，扫描组的 root 为所选目录的规范化绝对路径。重复扫描按 root 复用同一组，合入新发现的成员，保留原有成员和手动添加的跨目录成员。移除成员只解除该组的关系。批量请求中遇到未知项目 ID 时，整批回滚。
 
-**目录导入。** 单目录 import 检查该目录的清单，Cargo workspace 可返回多个可运行包。scan_group 还遍历子目录，跳过隐藏目录、目录符号链接、target、node_modules、dist、build、out、vendor 和 coverage。Cargo 入口取自 metadata 的 bin；Node 入口取自 package.json 中非空的 dev、start、serve 脚本。库和仅含构建脚本的包不会单独登记。扫描没有发现可运行入口时返回 INVALID，保留原有数据。
+**目录导入。** 单目录 import 检查该目录的清单，Cargo workspace 可返回多个可运行包。scan_group 还遍历子目录，跳过隐藏目录、目录符号链接、target、node_modules、dist、build、out、vendor 和 coverage。Cargo 入口取自 metadata 的 bin；Maven 读取聚合 POM 的 modules、模块 POM 的 mainClass / start-class，以及 Java 或 Kotlin 源码中的 Spring Boot 入口。Node 入口取自 package.json 中 dev、start、serve、preview 及这些前缀的冒号变体，也识别以 :dev 或 :preview 结尾的脚本。直接导入前端工作区根目录时按 package.json 的 workspaces 或 pnpm-workspace.yaml 的 packages 模式选取成员。库和仅含构建脚本的包不会单独登记。扫描没有发现可运行入口时返回 INVALID，保留原有数据。
 
 **按路径查找。** 从规范化的文件或目录向上取最近登记的项目，返回该项目及它所属每个组的成员。路径最近匹配到扫描组目录时，可直接返回该组，此时 projects 为空。独立项目的 groups 为空。存在但无匹配的路径返回 NOT_FOUND。
 
-**参数优先级。** 从高到低为启动入口、项目、类型和内置空列表。args 按整组替换，显式传 [] 表示无参数，入口和项目传 null 恢复继承。list 和 configure 返回的 Config.args 为下次启动的有效参数，args_source 标识 target、project、type 或 default。旧数据库升级保留 config_id、运行历史和已有非空参数；旧版未区分显式空数组与默认空数组，升级时统一按继承处理。
+**参数优先级。** 从高到低为启动入口、项目、类型和内置空列表。args 按整组替换，显式传 [] 表示无参数，入口和项目传 null 恢复继承。list 和 configure 返回的 Config.args 为 Quaker 层解析出的参数，args_source 标识 target、project、type 或 default。旧数据库升级保留 config_id、运行历史和已有非空参数；旧版未区分显式空数组与默认空数组，升级时统一按继承处理。
 
 ## 运行与日志
 
 Config 包含 id、project_id、kind、args_source、name、root、package、bin（均为字符串），args（字符串数组）和 current_run（Run 或 null）。Run 包含 id、config_id、status（building / starting / running / stopping / exited / failed / unknown）、detail（字符串）。current_run 仅在配置被占用时存在；历史可通过 runs 查询。构建失败时在历史中保留 run 及 build 输出。空列表显示真实空态。错误码包括 INVALID、NOT_FOUND、BUSY、STALE_RUN、BUILD_FAILED、SYSTEM、INTERNAL。
 
-单个请求含换行最多 256 KiB。重复导入同一 workspace 的 package/bin 保留其配置 ID 和参数。重复启动已运行的配置返回现有实例，同一工作区在构建或启动过程中再次提交构建返回 BUSY。后台先构建所选 Cargo bin，再由 systemd 用户管理器托管该可执行文件；工作目录为该包的清单目录。Node 通过包管理器执行所选脚本，优先读取包或祖先目录的 packageManager 或锁文件，缺省使用 npm。运行前需已安装对应工具及项目依赖。自然退出且 unit 已回收时显示“退出码未知”。当前日志只限单次读取大小，尚未实现磁盘保留期限。
+单个请求含换行最多 256 KiB。重复导入同一 workspace 的 package/bin 保留其配置 ID 和参数。重复启动已运行的配置返回现有实例，同一工作区在构建或启动过程中再次提交构建返回 BUSY。后台先构建所选 Cargo bin，再由 systemd 用户管理器托管该可执行文件；工作目录为该包的清单目录。Maven 执行 compile 和 dependency:build-classpath，构建日志包含 Maven 的完整输出。JVM 在聚合根运行，默认 profile 为 dev。args_source 为 default 时，已有 JDock 配置的 app_args 在启动时读取；其他来源的 args 整组覆盖它。Node 通过包管理器执行所选脚本，优先读取包或祖先目录的 packageManager 或锁文件，缺省使用 npm。运行前需已安装对应工具及项目依赖。自然退出且 unit 已回收时显示“退出码未知”。当前日志只限单次读取大小，尚未实现磁盘保留期限。
 
 集成验证先运行 `cargo build --locked`，再运行 `QUAKER_TEST_SYSTEMD=1 python3 tests/backend.py -v`。测试使用临时状态库、Unix socket 和独立命名的用户服务，并通过 IPC 实际启动本仓库编译的程序。

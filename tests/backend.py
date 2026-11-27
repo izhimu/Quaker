@@ -1,4 +1,4 @@
-"""Exercise the released IPC shape using real Cargo builds in an isolated directory."""
+"""Exercise Quaker IPC using isolated projects, state, and real build tools."""
 import json
 import os
 from pathlib import Path
@@ -36,12 +36,12 @@ class CargoIPC(unittest.TestCase):
         self.launch_daemon()
 
     def launch_daemon(self):
-        env = dict(os.environ, XDG_RUNTIME_DIR=str(self.runtime),
+        env = dict(os.environ, XDG_RUNTIME_DIR=str(self.runtime), XDG_CONFIG_HOME=str(self.root / "config"),
                    XDG_STATE_HOME=str(self.root / "%n state"), CARGO_NET_OFFLINE="true")
         if "XDG_RUNTIME_DIR" in os.environ:
             env.setdefault("DBUS_SESSION_BUS_ADDRESS", "unix:path=" + os.environ["XDG_RUNTIME_DIR"] + "/bus")
-        binary = Path(__file__).resolve().parents[1] / "target/debug/quakerd"
-        self.daemon = subprocess.Popen([binary], env=env, stderr=subprocess.DEVNULL)
+        binary = os.getenv("QUAKER_TEST_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quakerd"
+        self.daemon = subprocess.Popen([binary, "--daemon"], env=env, stderr=subprocess.DEVNULL)
         self.addCleanup(self.end_daemon, self.daemon)
         for _ in range(100):
             self.assertIsNone(self.daemon.poll(), "daemon exited during startup")
@@ -154,6 +154,101 @@ class CargoIPC(unittest.TestCase):
         self.assertEqual(len(group["projects"]), 1)
         self.assertEqual(group["warnings"][0]["path"], str(broken / "package.json"))
         self.assertEqual(self.rpc("import", path=str(broken))["error"]["code"], "INVALID")
+
+    def test_declared_maven_entry_and_kotlin_boot(self):
+        module = self.root / "kotlin"
+        src = module / "src/main/kotlin/app"
+        src.mkdir(parents=True)
+        (module / "pom.xml").write_text("""<project xmlns="http://maven.apache.org/POM/4.0.0">
+            <modelVersion>4.0.0</modelVersion><groupId>quaker.test</groupId><artifactId>kt</artifactId>
+            <version>1</version><properties><entry>app.Tool</entry></properties>
+            <build><plugins><plugin><artifactId>maven-jar-plugin</artifactId>
+            <configuration><archive><manifest><mainClass>${entry}</mainClass></manifest></archive></configuration>
+            </plugin></plugins></build></project>""")
+        (src / "Boot.kt").write_text('@file:JvmName("Server")\npackage app\n@SpringBootApplication\n'
+                                     'class Boot\nfun main(args: Array<String>) = runApplication<Boot>(*args)\n')
+        configs = self.call("import", path=str(module))
+        self.assertEqual([c["bin"] for c in configs], ["app.Server", "app.Tool"])
+        self.assertEqual(configs[0]["project_id"], configs[1]["project_id"])
+
+    def test_frontend_workspaces(self):
+        root = self.root / "frontend"
+        member = self.node_project(root / "apps" / "web", {"dev:test": "node server.js", "preview": "node server.js", "build": "echo build"})
+        self.node_project(root / "apps" / "excluded")
+        (root / "package.json").write_text(json.dumps({"private": True, "workspaces": {"packages": ["apps/*", "!apps/excluded"]}}))
+        configs = self.call("import", path=str(root))
+        self.assertEqual([c["bin"] for c in configs], ["dev:test", "preview"])
+        self.assertTrue(all(c["root"] == str(member) for c in configs))
+        (root / "package.json").unlink()
+        (root / "pnpm-workspace.yaml").write_text("packages:\n  - apps/*\n  - '!apps/excluded'\n")
+        self.assertEqual(self.call("import", path=str(root)), configs)
+
+    @unittest.skipUnless(os.getenv("QUAKER_TEST_SYSTEMD") == "1", "requires Maven, JDK and systemd user manager")
+    def test_maven_reactor_spring_boot(self):
+        root = self.root / "maven reactor"
+        lib = root / "shared"
+        app = root / "backend"
+        for path in [lib, app]:
+            (path / "src/main/java/example").mkdir(parents=True)
+        parent = "<groupId>quaker.test</groupId><artifactId>reactor</artifactId><version>1</version>"
+        (root / "pom.xml").write_text(f"""<project><modelVersion>4.0.0</modelVersion>{parent}<packaging>pom</packaging>
+            <modules><module>shared</module><module>backend</module></modules>
+            <properties><maven.compiler.release>17</maven.compiler.release></properties>
+            <build><plugins>
+            <plugin><artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version></plugin>
+            <plugin><artifactId>maven-dependency-plugin</artifactId><version>3.7.1</version></plugin>
+            </plugins></build></project>""")
+        prefix = f"<project><modelVersion>4.0.0</modelVersion><parent>{parent}</parent>"
+        (lib / "pom.xml").write_text(prefix + "<artifactId>shared</artifactId></project>")
+        (app / "pom.xml").write_text(prefix + """<artifactId>backend</artifactId><dependencies>
+            <dependency><groupId>quaker.test</groupId><artifactId>shared</artifactId><version>1</version></dependency>
+            <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-autoconfigure</artifactId>
+            <version>3.5.7</version></dependency></dependencies></project>""")
+        (lib / "src/main/java/example/Shared.java").write_text(
+            'package example; public class Shared { public static String hello() {return "shared";} }')
+        (app / "src/main/java/example/Boot.java").write_text("""package example;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+@SpringBootApplication
+public class Boot {
+    public static void main(String[] args) throws Exception {
+        var ctx = SpringApplication.run(Boot.class, args);
+        System.out.println(String.join("|", Shared.hello(), ctx.getEnvironment().getActiveProfiles()[0],
+              args[0], System.getenv("QUAKER_APP_ENV"), System.getProperty("q.flag"),
+              String.valueOf(Object.class.getModule().isOpen("java.lang", Boot.class.getModule()))));
+        Thread.sleep(120000);
+    }
+}""")
+        home = self.root / "config/jdock"
+        home.mkdir(parents=True)
+        (home / "config.toml").write_text(f"""[global]
+profile = "dev"
+jvm_args = ["-Dq.flag=jvm"]
+app_args = ["two words"]
+[programs."{app}"]
+profile = "test"
+[programs."{app}".env]
+QUAKER_APP_ENV = "from module"
+""")
+        cfg, = self.call("import", path=str(root))
+        self.assertEqual((cfg["kind"], cfg["bin"], cfg["root"]), ("maven", "example.Boot", str(root)))
+        self.assertEqual(self.call("import", path=str(app)), [cfg])
+        self.assertEqual(self.call("group", group_id=self.call("scan_group", path=str(root))["id"])["projects"][0]["id"], cfg["project_id"])
+        run = self.call("start", config_id=cfg["id"])
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", f"quaker-{run['id']}.service"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(100):
+            text = self.call("logs", run_id=run["id"], stream="stdout")["text"]
+            if "shared|test|two words|from module|jvm|true" in text:
+                break
+            time.sleep(.1)
+        self.assertIn("shared|test|two words|from module|jvm|true", text + self.call("logs", run_id=run["id"], stream="stderr")["text"])
+        self.assertEqual(self.call("stop", config_id=cfg["id"], run_id=run["id"])["status"], "exited")
+        (lib / "src/main/java/example/Shared.java").write_text("invalid java")
+        self.assertEqual(self.rpc("start", config_id=cfg["id"])["error"]["code"], "BUILD_FAILED")
+        failed = self.call("runs", config_id=cfg["id"])[0]
+        self.assertEqual(failed["status"], "failed")
+        self.assertIn("Shared.java", self.call("logs", run_id=failed["id"], stream="build")["text"])
 
     def test_settings_inheritance(self):
         (self.project / "src/bin").mkdir()

@@ -153,7 +153,7 @@ impl IpcClient {
             Err(error) => {
                 return Err(IpcError {
                     code: "INVALID".into(),
-                    message: format!("无法访问所选 Cargo 目录：{error}"),
+                    message: format!("无法访问所选项目目录：{error}"),
                     transport: false,
                 });
             }

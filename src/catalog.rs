@@ -1,13 +1,13 @@
 //! Discover runnable source packages without following directory symlinks.
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
 };
 
-use crate::cargo;
+use crate::{cargo, maven, node};
 
 pub struct Target {
     pub kind: &'static str,
@@ -38,88 +38,7 @@ pub fn utf8(path: &Path) -> Result<&str> {
     path.to_str().context("路径需要使用 UTF-8")
 }
 
-#[derive(Deserialize)]
-struct Package {
-    name: Option<String>,
-    #[serde(default)]
-    scripts: BTreeMap<String, serde_json::Value>,
-}
-
-fn node(dir: &Path) -> Result<Vec<Target>> {
-    let manifest = dir.join("package.json");
-    let package: Package = serde_json::from_slice(&fs::read(&manifest)?)
-        .with_context(|| manifest.display().to_string())?;
-    let mut result = Vec::new();
-    for bin in ["dev", "start", "serve"] {
-        if package
-            .scripts
-            .get(bin)
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.trim().is_empty())
-        {
-            result.push(Target {
-                kind: "node",
-                root: utf8(dir)?.into(),
-                package: package.name.clone().unwrap_or_else(|| {
-                    dir.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned()
-                }),
-                bin: bin.into(),
-                manifest: utf8(&manifest)?.into(),
-            });
-        }
-    }
-    Ok(result)
-}
-
-pub fn node_command(cfg: &crate::store::Config) -> Result<(PathBuf, Vec<String>)> {
-    let dir = Path::new(&cfg.root);
-    ensure!(
-        node(dir)?.iter().any(|t| t.bin == cfg.bin),
-        "启动脚本已移除：{}",
-        cfg.bin
-    );
-    let mut manager = "npm";
-    for ancestor in dir.ancestors() {
-        let manifest = ancestor.join("package.json");
-        if manifest.is_file() {
-            let pkg: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
-            if let Some(spec) = pkg["packageManager"].as_str() {
-                manager = match spec.split('@').next() {
-                    Some("pnpm") => "pnpm",
-                    Some("yarn") => "yarn",
-                    Some("npm") => "npm",
-                    _ => anyhow::bail!("不支持的包管理器：{spec}"),
-                };
-                break;
-            }
-        }
-        let lock = [
-            ("pnpm-lock.yaml", "pnpm"),
-            ("yarn.lock", "yarn"),
-            ("package-lock.json", "npm"),
-            ("npm-shrinkwrap.json", "npm"),
-        ]
-        .into_iter()
-        .find(|(file, _)| ancestor.join(file).is_file());
-        if let Some((_, name)) = lock {
-            manager = name;
-            break;
-        }
-        if ancestor.join(".git").exists() {
-            break;
-        }
-    }
-    let mut args = vec!["run".into(), cfg.bin.clone()];
-    if manager == "npm" {
-        args.push("--".into());
-    }
-    Ok((PathBuf::from(manager), args))
-}
-
-fn local_manifest(dir: &Path, name: &str) -> Result<bool> {
+pub(crate) fn local_manifest(dir: &Path, name: &str) -> Result<bool> {
     match fs::symlink_metadata(dir.join(name)) {
         Ok(metadata) => Ok(metadata.is_file()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -157,7 +76,7 @@ impl Discovery {
     }
 }
 
-fn children(dir: &Path, pending: &mut Vec<PathBuf>) -> Result<()> {
+pub(crate) fn children(dir: &Path, pending: &mut Vec<PathBuf>) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -196,12 +115,15 @@ pub fn discover(root: &Path, recursive: bool) -> Result<Discovery> {
                 Ok(members)
             })?;
         }
-        found.read(&dir.join("package.json"), recursive, || {
-            if local_manifest(&dir, "package.json")? {
-                node(&dir)
+        found.read(&dir.join("pom.xml"), recursive, || {
+            if local_manifest(&dir, "pom.xml")? {
+                maven::discover(&dir, !recursive)
             } else {
                 Ok(Vec::new())
             }
+        })?;
+        found.read(&dir.join("package.json"), recursive, || {
+            node::discover(&dir, !recursive)
         })?;
         if recursive && let Err(e) = children(&dir, &mut pending) {
             found.warnings.push(Warning {

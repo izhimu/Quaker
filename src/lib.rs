@@ -1,7 +1,9 @@
 mod cargo;
 mod catalog;
 pub mod launcher;
+mod maven;
 pub mod mcp;
+mod node;
 mod service;
 mod store;
 
@@ -120,7 +122,10 @@ struct ByType {
 }
 
 fn validate_kind(kind: &str) -> Result<()> {
-    ensure!(matches!(kind, "cargo" | "node"), invalid("未知项目类型"));
+    ensure!(
+        matches!(kind, "cargo" | "node" | "maven"),
+        invalid("未知项目类型")
+    );
     Ok(())
 }
 
@@ -206,8 +211,7 @@ impl Backend {
             }
             return Err(Fault("BUSY", format!("实例 {} 当前为 {}", run.id, run.status)).into());
         }
-        // A workspace can have several packages with identically named binaries.
-        // Keep their output stable between Cargo finishing and exec receiving it.
+        // Serialize builds and the handoff to systemd for shared workspace outputs.
         let workspace_key = format!("workspace:{}", cfg.root);
         let _workspace_guard = self.reserve(&workspace_key)?;
         let run = self.db.create_run(id)?;
@@ -217,14 +221,16 @@ impl Backend {
             for stream in ["build", "stdout", "stderr"] {
                 File::create(dir.join(stream))?;
             }
-            if cfg.kind == "node" {
-                return catalog::node_command(&cfg).map_err(|e| invalid(e).into());
-            }
-            cargo::build(&cfg, &dir.join("build"))
-                .map(|exe| (exe, Vec::new()))
-                .map_err(|e| Fault("BUILD_FAILED", format!("{e:#}")).into())
+            let result = match cfg.kind.as_str() {
+                "node" => return node::command(&cfg).map_err(|e| invalid(e).into()),
+                "maven" => maven::build(&cfg, &dir),
+                "cargo" => cargo::build(&cfg, &dir.join("build"))
+                    .and_then(|exe| service::Launch::module(&cfg, exe, Vec::new())),
+                kind => return Err(invalid(format!("未知启动类型 {kind}")).into()),
+            };
+            result.map_err(|e| Fault("BUILD_FAILED", format!("{e:#}")).into())
         })();
-        let (exe, prefix) = match prepared {
+        let plan = match prepared {
             Ok(p) => p,
             Err(e) => {
                 self.db.set(&run.id, "failed", &e.to_string())?;
@@ -232,7 +238,7 @@ impl Backend {
             }
         };
         self.db.set(&run.id, "starting", "")?;
-        if let Err(e) = service::launch(&run, &cfg, &exe, &prefix, &dir) {
+        if let Err(e) = service::launch(&run, &plan, &dir) {
             // A transport error can arrive after the manager accepted the unit.
             let (status, detail) = match service::observe(&run) {
                 Ok(obs) if obs.status == "exited" => ("failed", e.to_string()),
