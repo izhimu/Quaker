@@ -3,8 +3,8 @@ mod input;
 mod ipc;
 
 use gpui::{
-    App, AppContext, Application, Bounds, Focusable, KeyBinding, TitlebarOptions, WindowBounds,
-    WindowOptions, px, size,
+    App, AppContext, Application, Bounds, Focusable, KeyBinding, TitlebarOptions,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions, px, size,
 };
 use input::{
     Backspace, Copy, Cut, Delete, End, Home, Left, Paste, Right, SelectAll, SelectLeft,
@@ -33,7 +33,9 @@ fn main() {
             return;
         }
         [arg] if arg == "--help" => {
-            println!("quaker [--help | --version | mcp --stdio]\nLaunch the Quaker desktop application.");
+            println!(
+                "quaker [--help | --version | mcp --stdio]\nLaunch the Quaker desktop application."
+            );
             return;
         }
         _ => {
@@ -67,6 +69,8 @@ fn main() {
                     title: Some("Quaker".into()),
                     ..Default::default()
                 }),
+                window_decorations: Some(WindowDecorations::Client),
+                window_background: WindowBackgroundAppearance::Transparent,
                 app_id: Some("dev.quaker.desktop".into()),
                 ..Default::default()
             },

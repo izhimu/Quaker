@@ -18,12 +18,36 @@ pub struct IpcClient {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Config {
     pub id: String,
+    pub project_id: String,
+    pub kind: String,
     pub name: String,
     pub root: String,
     pub package: String,
     pub bin: String,
     pub args: Vec<String>,
     pub current_run: Option<Run>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Project {
+    pub id: String,
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+    pub targets: Vec<ProjectTarget>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProjectTarget {
+    pub config_id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+    pub projects: Vec<Project>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -132,12 +156,16 @@ impl IpcClient {
         })
     }
 
-    pub fn socket_label(&self) -> String {
-        self.socket_path.display().to_string()
-    }
-
     pub fn list(&self) -> Result<Vec<Config>, IpcError> {
         self.call("list", json!({}))
+    }
+
+    pub fn projects(&self) -> Result<Vec<Project>, IpcError> {
+        self.call("projects", json!({}))
+    }
+
+    pub fn groups(&self) -> Result<Vec<Group>, IpcError> {
+        self.call("groups", json!({}))
     }
 
     pub fn import(&self, path: String) -> Result<Vec<Config>, IpcError> {
@@ -159,6 +187,10 @@ impl IpcClient {
             }
         }
         self.call("import", json!({ "path": path }))
+    }
+
+    pub fn scan_group(&self, path: String) -> Result<Group, IpcError> {
+        self.call("scan_group", json!({ "path": path }))
     }
 
     pub fn configure(&self, config_id: String, args: Vec<String>) -> Result<Config, IpcError> {

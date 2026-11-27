@@ -8,7 +8,7 @@ use gpui::{
     Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
     SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, hsla,
-    point, prelude::*, px, relative, rgb, rgba, size, white,
+    point, prelude::*, px, relative, rgb, rgba, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -438,7 +438,7 @@ impl Element for TextElement {
         let cursor = input.cursor_offset();
         let style = window.text_style();
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), hsla(0., 0., 0., 0.35))
+            (input.placeholder.clone(), hsla(0., 0., 0.62, 1.))
         } else {
             (content, style.color)
         };
@@ -552,7 +552,8 @@ impl Element for TextElement {
 }
 
 impl Render for TextInput {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_focused = self.focus_handle(cx).is_focused(window);
         div()
             .flex()
             .key_context("TextInput")
@@ -576,14 +577,19 @@ impl Render for TextInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
-            .h(px(30.))
-            .px_2()
-            .py_1()
-            .bg(white())
+            .h(px(36.))
+            .px_3()
+            .py_2()
+            .bg(rgb(0x1e1f22))
             .border_1()
-            .border_color(rgb(0xd8dee9))
-            .rounded_md()
+            .border_color(if is_focused {
+                rgb(0x3574f0)
+            } else {
+                rgb(0x393b40)
+            })
+            .rounded_lg()
             .text_sm()
+            .when(is_focused, |this| this.shadow_sm())
             .child(TextElement { input: cx.entity() })
     }
 }

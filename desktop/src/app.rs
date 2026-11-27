@@ -1,35 +1,36 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration};
 
 use gpui::{
-    App, ClickEvent, Context, ElementId, Entity, SharedString, Window, div, prelude::*, px, rgb,
+    Animation, AnimationExt, App, ClickEvent, Context, ElementId, Entity, MouseButton,
+    SharedString, Window, WindowControlArea, div, ease_in_out, hsla, prelude::*, px, rgb,
 };
 
 use crate::{
     input::TextInput,
-    ipc::{Config, IpcClient, IpcError, LogOutput, LogStream, Run},
+    ipc::{Config, Group, IpcClient, IpcError, LogOutput, LogStream, Project, Run},
 };
 
-const BACKGROUND: u32 = 0xf4f6fa;
-const PANEL: u32 = 0xffffff;
-const BORDER: u32 = 0xdfe4ec;
-const TEXT: u32 = 0x1f2937;
-const MUTED: u32 = 0x667085;
-const ACCENT: u32 = 0x3157c8;
-const DANGER: u32 = 0xb42318;
-
-#[derive(Clone, Copy)]
-enum ButtonTone {
-    Primary,
-    Secondary,
-    Danger,
-}
+const BACKGROUND: u32 = 0x1e1f22;
+const PANEL: u32 = 0x2b2d30;
+const SURFACE: u32 = 0x242628;
+const BORDER: u32 = 0x393b40;
+const TEXT: u32 = 0xdfe1e5;
+const MUTED: u32 = 0x9da0a8;
+const ACCENT: u32 = 0x3574f0;
+const SUCCESS: u32 = 0x57965c;
+const WARNING: u32 = 0xc77d25;
+const DANGER: u32 = 0xdb5c5c;
+const WHITE: u32 = 0xffffff;
 
 pub struct QuakerApp {
     client: Option<IpcClient>,
-    socket_label: String,
     pub import_input: Entity<TextInput>,
     arg_inputs: Vec<Entity<TextInput>>,
     configs: Vec<Config>,
+    projects: Vec<Project>,
+    groups: Vec<Group>,
+    collapsed_groups: HashSet<String>,
+    selected_project_id: Option<String>,
     selected_config_id: Option<String>,
     runs: Vec<Run>,
     selected_run_id: Option<String>,
@@ -49,30 +50,20 @@ pub struct QuakerApp {
 
 impl QuakerApp {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (client, socket_label, initial_error) = match IpcClient::from_runtime_dir() {
-            Ok(client) => {
-                let label = client.socket_label();
-                (Some(client), label, None)
-            }
-            Err(error) => (
-                None,
-                "$XDG_RUNTIME_DIR/quaker/control.sock".into(),
-                Some(error),
-            ),
+        let (client, initial_error) = match IpcClient::from_runtime_dir() {
+            Ok(client) => (Some(client), None),
+            Err(error) => (None, Some(error)),
         };
-        let import_input = cx.new(|cx| {
-            TextInput::new(
-                cx,
-                "",
-                "/absolute/path/to/cargo/project（仅导入信任的目录）",
-            )
-        });
+        let import_input = cx.new(|cx| TextInput::new(cx, "", "输入信任的本地目录绝对路径"));
         let mut app = Self {
             client,
-            socket_label,
             import_input,
             arg_inputs: Vec::new(),
             configs: Vec::new(),
+            projects: Vec::new(),
+            groups: Vec::new(),
+            collapsed_groups: HashSet::new(),
+            selected_project_id: None,
             selected_config_id: None,
             runs: Vec::new(),
             selected_run_id: None,
@@ -130,7 +121,12 @@ impl QuakerApp {
         let generation = self.list_generation;
         self.list_loading = true;
         cx.notify();
-        let task = cx.background_executor().spawn(async move { client.list() });
+        let task = cx.background_executor().spawn(async move {
+            let configs = client.list()?;
+            let projects = client.projects()?;
+            let groups = client.groups()?;
+            Ok::<_, IpcError>((configs, projects, groups))
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -139,11 +135,13 @@ impl QuakerApp {
                 }
                 this.list_loading = false;
                 match result {
-                    Ok(configs) => {
+                    Ok((configs, projects, groups)) => {
                         this.connected = true;
                         if this.error.as_ref().is_some_and(|error| error.transport) {
                             this.clear_error();
                         }
+                        this.projects = projects;
+                        this.groups = groups;
                         this.replace_configs(configs, cx);
                     }
                     Err(error) => this.set_error(error),
@@ -155,23 +153,44 @@ impl QuakerApp {
         .detach();
     }
 
-    fn replace_configs(&mut self, configs: Vec<Config>, cx: &mut Context<Self>) {
+    fn replace_configs(&mut self, configs: Vec<Config>, _cx: &mut Context<Self>) {
         self.configs = configs;
         let selection_is_valid = self
             .selected_config_id
             .as_ref()
             .is_some_and(|id| self.configs.iter().any(|config| &config.id == id));
-        if !selection_is_valid {
-            let next = self.configs.first().map(|config| config.id.clone());
-            match next {
-                Some(id) => self.select_config(id, cx),
-                None => {
-                    self.selected_config_id = None;
-                    self.arg_inputs.clear();
-                    self.runs.clear();
-                    self.selected_run_id = None;
-                    self.logs = None;
-                }
+        if selection_is_valid {
+            self.selected_project_id = self
+                .selected_config()
+                .map(|config| config.project_id.clone());
+        } else {
+            self.selected_project_id = None;
+            self.selected_config_id = None;
+            self.arg_inputs.clear();
+            self.runs.clear();
+            self.selected_run_id = None;
+            self.logs = None;
+            self.runs_generation += 1;
+            self.logs_generation += 1;
+        }
+    }
+
+    fn select_project(&mut self, id: String, cx: &mut Context<Self>) {
+        let config_id = self
+            .configs
+            .iter()
+            .find(|config| config.project_id == id)
+            .map(|config| config.id.clone());
+        self.selected_project_id = Some(id);
+        match config_id {
+            Some(config_id) => self.select_config(config_id, cx),
+            None => {
+                self.selected_config_id = None;
+                self.arg_inputs.clear();
+                self.runs.clear();
+                self.selected_run_id = None;
+                self.logs = None;
+                cx.notify();
             }
         }
     }
@@ -181,6 +200,9 @@ impl QuakerApp {
             return;
         }
         self.selected_config_id = Some(id.clone());
+        self.selected_project_id = self
+            .selected_config()
+            .map(|config| config.project_id.clone());
         self.runs.clear();
         self.selected_run_id = None;
         self.logs = None;
@@ -201,12 +223,12 @@ impl QuakerApp {
         cx.notify();
     }
 
-    fn import_project(&mut self, cx: &mut Context<Self>) {
+    fn import_project(&mut self, recursive: bool, cx: &mut Context<Self>) {
         let path = self.import_input.read(cx).text();
         if path.trim().is_empty() {
             self.error = Some(IpcError {
                 code: "INVALID".into(),
-                message: "请输入你信任的本地 Cargo 目录的绝对路径".into(),
+                message: "请输入你信任的本地项目目录的绝对路径".into(),
                 transport: false,
             });
             cx.notify();
@@ -219,18 +241,26 @@ impl QuakerApp {
         self.clear_error();
         self.notice = None;
         cx.notify();
-        let task = cx
-            .background_executor()
-            .spawn(async move { client.import(path) });
+        let task = cx.background_executor().spawn(async move {
+            if recursive {
+                client.scan_group(path).map(|group| group.projects.len())
+            } else {
+                client.import(path).map(|configs| configs.len())
+            }
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.pending.remove("import");
                 match result {
-                    Ok(imported) => {
+                    Ok(count) => {
                         this.connected = true;
                         this.clear_error();
-                        this.notice = Some(format!("本次导入或复用 {} 份配置", imported.len()));
+                        this.notice = Some(if recursive {
+                            format!("项目组已打开，包含 {count} 个项目")
+                        } else {
+                            format!("本次导入或复用 {count} 份配置")
+                        });
                         this.refresh(cx);
                     }
                     Err(error) => this.set_error(error),
@@ -528,66 +558,115 @@ impl QuakerApp {
         .detach();
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(&self, cx: &mut Context<Self>) -> gpui::Div {
         div()
             .flex()
             .items_center()
             .justify_between()
-            .px_5()
-            .py_4()
+            .pl_5()
+            .pr_2()
             .bg(rgb(PANEL))
             .border_b_1()
             .border_color(rgb(BORDER))
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_1()
+                    .flex_1()
+                    .py_3()
+                    .items_center()
+                    .gap_2p5()
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        window.start_window_move();
+                    })
                     .child(
                         div()
-                            .text_2xl()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Quaker"),
+                            .w(px(28.))
+                            .h(px(28.))
+                            .rounded_md()
+                            .bg(rgb(ACCENT))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(rgb(WHITE))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_base()
+                            .child("Q"),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(format!("本地 Cargo 启动台 · {}", self.socket_label)),
+                            .text_base()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child("Quaker"),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(if self.connected {
-                                rgb(0x067647)
-                            } else {
-                                rgb(MUTED)
-                            })
-                            .child(if self.connected {
-                                "已连接 quakerd"
-                            } else {
-                                "尚未连接 quakerd"
-                            }),
-                    )
-                    .child(button(
+                    .gap_2()
+                    .child(self.render_connection_status())
+                    .child(icon_button(
                         "refresh",
-                        if self.list_loading {
-                            "刷新中…"
-                        } else {
-                            "刷新 / 重连"
-                        }
-                        .into(),
-                        ButtonTone::Secondary,
+                        "↻",
                         !self.list_loading,
                         cx.listener(|this, _, _, cx| this.refresh(cx)),
-                    )),
+                    ))
+                    .child(div().w(px(8.)))
+                    .child(self.render_window_controls(cx)),
             )
+    }
+
+    fn render_connection_status(&self) -> impl IntoElement {
+        let (color, text) = if self.connected {
+            (SUCCESS, "已连接")
+        } else {
+            (MUTED, "未连接")
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .w(px(6.))
+                    .h(px(6.))
+                    .rounded_full()
+                    .bg(rgb(color))
+                    .with_animation(
+                        "status-pulse",
+                        Animation::new(Duration::from_secs(2))
+                            .repeat()
+                            .with_easing(ease_in_out),
+                        |this, delta| this.opacity(0.5 + delta * 0.5),
+                    ),
+            )
+            .child(div().text_xs().text_color(rgb(MUTED)).child(text))
+    }
+
+    fn render_window_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(window_control_button(
+                "window-minimize",
+                WindowControlArea::Min,
+                WindowControlKind::Minimize,
+                cx.listener(|_, _, window, _| window.minimize_window()),
+            ))
+            .child(window_control_button(
+                "window-maximize",
+                WindowControlArea::Max,
+                WindowControlKind::Maximize,
+                cx.listener(|_, _, window, _| window.zoom_window()),
+            ))
+            .child(window_control_button(
+                "window-close",
+                WindowControlArea::Close,
+                WindowControlKind::Close,
+                cx.listener(|_, _, window, _| window.remove_window()),
+            ))
     }
 
     fn render_messages(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -601,23 +680,40 @@ impl QuakerApp {
                         .items_center()
                         .justify_between()
                         .gap_4()
-                        .px_5()
+                        .px_6()
                         .py_3()
-                        .bg(rgb(0xfff1f0))
+                        .bg(with_opacity(DANGER, 0.08))
                         .border_b_1()
-                        .border_color(rgb(0xfecdca))
+                        .border_color(with_opacity(DANGER, 0.2))
                         .child(
                             div()
-                                .flex_1()
-                                .text_sm()
-                                .text_color(rgb(DANGER))
-                                .child(format!("{} · {}", error.code, error.message)),
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .w(px(20.))
+                                        .h(px(20.))
+                                        .rounded_full()
+                                        .bg(with_opacity(DANGER, 0.15))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_sm()
+                                        .text_color(rgb(DANGER))
+                                        .child("!"),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(DANGER))
+                                        .child(format!("{} · {}", error.code, error.message)),
+                                ),
                         )
                         .when(error.transport, |container| {
-                            container.child(button(
+                            container.child(secondary_button(
                                 "error-reconnect",
                                 "重连".into(),
-                                ButtonTone::Secondary,
                                 !self.list_loading,
                                 cx.listener(|this, _, _, cx| this.refresh(cx)),
                             ))
@@ -627,11 +723,11 @@ impl QuakerApp {
             .when_some(self.notice.clone(), |container, notice| {
                 container.child(
                     div()
-                        .px_5()
+                        .px_6()
                         .py_2()
-                        .bg(rgb(0xeff4ff))
+                        .bg(with_opacity(ACCENT, 0.08))
                         .border_b_1()
-                        .border_color(rgb(0xd1e0ff))
+                        .border_color(with_opacity(ACCENT, 0.15))
                         .text_sm()
                         .text_color(rgb(ACCENT))
                         .child(notice),
@@ -639,9 +735,10 @@ impl QuakerApp {
             })
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let importing = self.pending.contains("import");
         div()
-            .w(px(310.))
+            .w(px(320.))
             .flex_none()
             .flex()
             .flex_col()
@@ -650,137 +747,266 @@ impl QuakerApp {
             .border_color(rgb(BORDER))
             .child(
                 div()
+                    .h(px(48.))
+                    .px_4()
                     .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_4()
+                    .items_center()
+                    .justify_between()
                     .border_b_1()
                     .border_color(rgb(BORDER))
                     .child(
                         div()
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("导入 Cargo 项目"),
+                            .text_color(rgb(TEXT))
+                            .child("项目和文件"),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(MUTED))
-                            .child("后台会读取清单；只导入你明确信任的本地目录。"),
-                    )
-                    .child(self.import_input.clone())
-                    .child(button(
-                        "import-project",
-                        if self.pending.contains("import") {
-                            "导入中…"
-                        } else {
-                            "信任并导入目录"
-                        }
-                        .into(),
-                        ButtonTone::Primary,
-                        !self.pending.contains("import"),
-                        cx.listener(|this, _, _, cx| this.import_project(cx)),
-                    )),
-            )
-            .child(
-                div()
-                    .px_4()
-                    .pt_4()
-                    .pb_2()
-                    .flex()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("启动配置"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(format!("{} 项", self.configs.len())),
+                            .child(format!("{} 个项目", self.projects.len())),
                     ),
             )
             .child(
                 div()
-                    .id("config-list")
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .bg(rgb(SURFACE))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(self.import_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(primary_button(
+                                "import-project",
+                                if importing {
+                                    "打开中…"
+                                } else {
+                                    "打开项目"
+                                }
+                                .into(),
+                                !importing,
+                                cx.listener(|this, _, _, cx| this.import_project(false, cx)),
+                            ))
+                            .child(secondary_button(
+                                "scan-project-group",
+                                if importing {
+                                    "扫描中…"
+                                } else {
+                                    "扫描项目组"
+                                }
+                                .into(),
+                                !importing,
+                                cx.listener(|this, _, _, cx| this.import_project(true, cx)),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("project-list")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .p_2()
+                    .when(
+                        self.projects.is_empty() && self.groups.is_empty() && !self.list_loading,
+                        |container| {
+                            container.child(empty_state(
+                                "暂无项目",
+                                "打开单个项目，或扫描父目录以创建项目组。",
+                            ))
+                        },
+                    )
+                    .when(self.list_loading, |container| {
+                        container.child(empty_state("正在读取", "正在读取本机项目和项目组。"))
+                    })
+                    .children(self.groups.iter().map(|group| self.render_group(group, cx)))
+                    .children(
+                        self.projects
+                            .iter()
+                            .filter(|project| {
+                                !self.groups.iter().any(|group| {
+                                    group.projects.iter().any(|member| member.id == project.id)
+                                })
+                            })
+                            .map(|project| self.render_project(project, cx)),
+                    ),
+            )
+    }
+
+    fn render_group(&self, group: &Group, cx: &mut Context<Self>) -> gpui::Div {
+        let collapsed = self.collapsed_groups.contains(&group.id);
+        let id = group.id.clone();
+        div()
+            .flex()
+            .flex_col()
+            .mb_1()
+            .child(
+                div()
+                    .id(SharedString::from(format!("group-{}", group.id)))
+                    .h(px(32.))
                     .px_2()
-                    .pb_3()
-                    .when(self.configs.is_empty() && !self.list_loading, |container| {
-                        container.child(empty_state(
-                            "暂无配置",
-                            "导入一个包含可运行 bin 的 Cargo 目录；仅有 lib 时不会产生配置。",
-                        ))
-                    })
-                    .when(self.configs.is_empty() && self.list_loading, |container| {
-                        container
-                            .child(empty_state("正在读取", "正在向 quakerd 查询真实配置列表。"))
-                    })
-                    .children(self.configs.iter().map(|config| {
-                        let selected =
-                            self.selected_config_id.as_deref() == Some(config.id.as_str());
-                        let id = config.id.clone();
-                        let status = config
-                            .current_run
-                            .as_ref()
-                            .map(|run| status_label(&run.status))
-                            .unwrap_or_else(|| "未启动".into());
-                        let pending = self.is_pending("start", &config.id)
-                            || self.is_pending("stop", &config.id);
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(TEXT))
+                    .hover(|style| style.bg(with_opacity(MUTED, 0.1)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.collapsed_groups.remove(&id) {
+                            this.collapsed_groups.insert(id.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(if collapsed { "›" } else { "⌄" })
+                    .child(div().text_color(rgb(MUTED)).child("▣"))
+                    .child(group.name.clone())
+                    .child(
                         div()
-                            .id(SharedString::from(format!("config-{}", config.id)))
+                            .ml_auto()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::NORMAL)
+                            .text_color(rgb(MUTED))
+                            .child(format!("{}", group.projects.len())),
+                    ),
+            )
+            .when(!collapsed, |container| {
+                container.children(
+                    group
+                        .projects
+                        .iter()
+                        .map(|project| self.render_project(project, cx)),
+                )
+            })
+    }
+
+    fn render_project(&self, project: &Project, cx: &mut Context<Self>) -> gpui::Div {
+        let selected = self.selected_project_id.as_deref() == Some(project.id.as_str());
+        let project_id = project.id.clone();
+        let color = project_color(&project.id);
+        div()
+            .flex()
+            .flex_col()
+            .ml_3()
+            .child(
+                div()
+                    .id(SharedString::from(format!("project-{}", project.id)))
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .px_2()
+                    .py_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(if selected {
+                        with_opacity(ACCENT, 0.2)
+                    } else {
+                        hsla(0., 0., 0., 0.)
+                    })
+                    .hover(|style| style.bg(with_opacity(MUTED, 0.1)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_project(project_id.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(28.))
+                            .h(px(28.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .bg(rgb(color))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(WHITE))
+                            .child(project_initials(&project.name)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .p_3()
-                            .mb_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(if selected { rgb(ACCENT) } else { rgb(PANEL) })
-                            .bg(if selected { rgb(0xeef2ff) } else { rgb(PANEL) })
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_config(id.clone(), cx);
-                            }))
+                            .gap_0p5()
                             .child(
                                 div()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(config.name.clone()),
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(TEXT))
+                                    .child(project.name.clone()),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(rgb(MUTED))
-                                    .child(format!("{} / {}", config.package, config.bin)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(if pending { rgb(ACCENT) } else { rgb(MUTED) })
-                                    .child(if pending {
-                                        "操作进行中…".into()
-                                    } else {
-                                        status
-                                    }),
-                            )
-                    })),
+                                    .child(format!("{} · {}", project.kind, project.path)),
+                            ),
+                    ),
             )
+            .children(project.targets.iter().filter_map(|target| {
+                let config = self
+                    .configs
+                    .iter()
+                    .find(|config| config.id == target.config_id)?;
+                let selected = self.selected_config_id.as_deref() == Some(config.id.as_str());
+                let id = config.id.clone();
+                let status_color = config
+                    .current_run
+                    .as_ref()
+                    .map(|run| status_indicator_color(&run.status))
+                    .unwrap_or(MUTED);
+                Some(
+                    div()
+                        .id(SharedString::from(format!("config-{}", config.id)))
+                        .ml(px(38.))
+                        .mr_2()
+                        .h(px(28.))
+                        .pl_3()
+                        .pr_2()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(if selected {
+                            with_opacity(ACCENT, 0.2)
+                        } else {
+                            hsla(0., 0., 0., 0.)
+                        })
+                        .hover(|style| style.bg(with_opacity(MUTED, 0.1)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_config(id.clone(), cx);
+                        }))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child("◇"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if selected { rgb(TEXT) } else { rgb(MUTED) })
+                                .child(target.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .ml_auto()
+                                .w(px(6.))
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(rgb(status_color)),
+                        ),
+                )
+            }))
     }
 
     fn render_detail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(config) = self.selected_config().cloned() else {
-            return div()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .child(empty_state(
-                    "尚未选择配置",
-                    "从左侧导入并选择一个 Cargo bin，随后编辑参数并启动。",
-                ));
+            return div().flex_1().min_w_0().bg(rgb(BACKGROUND));
         };
         let starting = self.is_pending("start", &config.id);
         let stopping = self.is_pending("stop", &config.id);
@@ -790,14 +1016,24 @@ impl QuakerApp {
             .as_ref()
             .map(|run| status_label(&run.status))
             .unwrap_or_else(|| "未启动".into());
+        let project = self
+            .projects
+            .iter()
+            .find(|project| project.id == config.project_id);
+        let project_name = project
+            .map(|project| project.name.clone())
+            .unwrap_or_else(|| config.name.clone());
+        let project_path = project
+            .map(|project| project.path.clone())
+            .unwrap_or_else(|| config.root.clone());
 
         div()
             .flex_1()
             .min_w_0()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_5()
+            .gap_4()
+            .p_6()
             .child(
                 div()
                     .flex()
@@ -813,75 +1049,67 @@ impl QuakerApp {
                                 div()
                                     .text_xl()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT))
+                                    .child(project_name),
+                            )
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(project_path))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
                                     .child(config.name.clone()),
-                            )
-                            .child(div().text_sm().text_color(rgb(MUTED)).child(format!(
-                                "package: {} · bin: {}",
-                                config.package, config.bin
-                            )))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .child(config.root.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .child(format!("config_id: {}", config.id)),
                             ),
                     )
-                    .child(
-                        div()
-                            .px_3()
-                            .py_1()
-                            .rounded_full()
-                            .bg(rgb(status_color(
-                                active_run.as_ref().map(|run| run.status.as_str()),
-                            )))
-                            .text_sm()
-                            .child(status),
-                    ),
+                    .child(status_badge(
+                        active_run.as_ref().map(|run| run.status.as_str()),
+                        status,
+                    )),
             )
             .when_some(active_run.clone(), |container, run| {
                 container.child(
                     div()
                         .p_3()
-                        .rounded_md()
-                        .bg(rgb(0xf8fafc))
+                        .rounded_lg()
+                        .bg(rgb(BACKGROUND))
                         .border_1()
                         .border_color(rgb(BORDER))
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child(format!("当前 run_id: {}\n{}", run.id, run.detail)),
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(format!("run_id: {}", run.id)),
+                        )
+                        .when(!run.detail.is_empty(), |container| {
+                            container.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(run.detail.clone()),
+                            )
+                        }),
                 )
             })
             .child(
                 div()
                     .flex()
-                    .gap_2()
-                    .child(button(
+                    .gap_3()
+                    .child(primary_button(
                         "start-config",
                         if starting {
-                            "构建并启动中…"
+                            "构建中…"
                         } else {
                             "构建并启动"
                         }
                         .into(),
-                        ButtonTone::Primary,
                         active_run.is_none() && !starting && !stopping,
                         cx.listener(|this, _, _, cx| this.start_selected(cx)),
                     ))
-                    .child(button(
+                    .child(danger_button(
                         "stop-config",
-                        if stopping {
-                            "停止中…"
-                        } else {
-                            "停止当前实例"
-                        }
-                        .into(),
-                        ButtonTone::Danger,
+                        if stopping { "停止中…" } else { "停止" }.into(),
                         active_run.is_some() && !stopping && !starting,
                         cx.listener(|this, _, _, cx| this.stop_selected(cx)),
                     )),
@@ -891,46 +1119,41 @@ impl QuakerApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .pt_2()
+                    .pt_4()
                     .border_t_1()
                     .border_color(rgb(BORDER))
                     .child(
                         div()
                             .flex()
                             .flex_col()
+                            .gap_0p5()
                             .child(
                                 div()
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("程序启动参数"),
+                                    .text_color(rgb(TEXT))
+                                    .child("启动参数"),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(rgb(MUTED))
-                                    .child("每项对应一个 argv 元素；不经过 shell 拆分。"),
+                                    .child("每项对应一个 argv 元素"),
                             ),
                     )
                     .child(
                         div()
                             .flex()
                             .gap_2()
-                            .child(button(
+                            .child(secondary_button(
                                 "add-argument",
-                                "添加参数".into(),
-                                ButtonTone::Secondary,
+                                "添加".into(),
                                 true,
                                 cx.listener(|this, _, _, cx| this.add_argument(cx)),
                             ))
-                            .child(button(
+                            .child(primary_button(
                                 "save-arguments",
-                                if saving {
-                                    "保存中…"
-                                } else {
-                                    "保存参数"
-                                }
-                                .into(),
-                                ButtonTone::Primary,
+                                if saving { "保存中…" } else { "保存" }.into(),
                                 !saving,
                                 cx.listener(|this, _, _, cx| this.save_arguments(cx)),
                             )),
@@ -939,7 +1162,7 @@ impl QuakerApp {
             .child(
                 div()
                     .id("argument-list")
-                    .max_h(px(156.))
+                    .max_h(px(140.))
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
@@ -947,9 +1170,10 @@ impl QuakerApp {
                     .when(self.arg_inputs.is_empty(), |container| {
                         container.child(
                             div()
+                                .py_3()
                                 .text_sm()
                                 .text_color(rgb(MUTED))
-                                .child("无启动参数。可保持为空，或点击“添加参数”。"),
+                                .child("无启动参数"),
                         )
                     })
                     .children(self.arg_inputs.iter().enumerate().map(|(index, input)| {
@@ -959,16 +1183,15 @@ impl QuakerApp {
                             .gap_2()
                             .child(
                                 div()
-                                    .w(px(28.))
+                                    .w(px(24.))
                                     .text_xs()
                                     .text_color(rgb(MUTED))
                                     .child(format!("{}", index + 1)),
                             )
                             .child(div().flex_1().child(input.clone()))
-                            .child(button(
+                            .child(icon_button(
                                 SharedString::from(format!("remove-argument-{index}")),
-                                "移除".into(),
-                                ButtonTone::Secondary,
+                                "×",
                                 true,
                                 cx.listener(move |this, _, _, cx| {
                                     this.remove_argument(index, cx);
@@ -984,36 +1207,39 @@ impl QuakerApp {
             .flex_1()
             .min_h_0()
             .flex()
-            .gap_3()
-            .pt_2()
+            .gap_4()
+            .pt_4()
             .child(
                 div()
-                    .w(px(300.))
+                    .w(px(260.))
                     .flex_none()
                     .flex()
                     .flex_col()
                     .border_1()
                     .border_color(rgb(BORDER))
-                    .rounded_md()
+                    .rounded_lg()
                     .bg(rgb(PANEL))
+                    .shadow_xs()
+                    .overflow_hidden()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .p_3()
+                            .px_4()
+                            .py_3()
                             .border_b_1()
                             .border_color(rgb(BORDER))
                             .child(
                                 div()
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("历史运行（新到旧）"),
+                                    .text_color(rgb(TEXT))
+                                    .child("运行历史"),
                             )
-                            .child(button(
+                            .child(icon_button(
                                 "refresh-runs",
-                                "刷新".into(),
-                                ButtonTone::Secondary,
+                                "↻",
                                 !self.runs_loading,
                                 cx.listener(|this, _, _, cx| this.load_runs(cx)),
                             )),
@@ -1026,51 +1252,73 @@ impl QuakerApp {
                             .overflow_y_scroll()
                             .p_2()
                             .when(self.runs.is_empty() && !self.runs_loading, |container| {
-                                container.child(empty_state(
-                                    "暂无历史",
-                                    "启动或构建失败后，真实运行记录会显示在这里。",
-                                ))
+                                container.child(
+                                    div()
+                                        .p_4()
+                                        .text_center()
+                                        .text_sm()
+                                        .text_color(rgb(MUTED))
+                                        .child("暂无运行记录"),
+                                )
                             })
                             .when(self.runs_loading, |container| {
                                 container.child(
                                     div()
-                                        .p_3()
+                                        .p_4()
+                                        .text_center()
                                         .text_sm()
                                         .text_color(rgb(MUTED))
-                                        .child("读取历史中…"),
+                                        .child("加载中…"),
                                 )
                             })
                             .children(self.runs.iter().map(|run| {
                                 let selected =
                                     self.selected_run_id.as_deref() == Some(run.id.as_str());
                                 let id = run.id.clone();
+                                let status_color = status_indicator_color(&run.status);
                                 div()
                                     .id(SharedString::from(format!("run-{}", run.id)))
-                                    .p_2()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .p_3()
                                     .mb_1()
                                     .rounded_md()
                                     .cursor_pointer()
-                                    .bg(if selected { rgb(0xeef2ff) } else { rgb(PANEL) })
+                                    .bg(if selected {
+                                        with_opacity(ACCENT, 0.08)
+                                    } else {
+                                        rgb(PANEL).into()
+                                    })
+                                    .hover(|style| style.bg(rgb(BACKGROUND)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_run(id.clone(), cx);
                                     }))
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .child(status_label(&run.status)),
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .w(px(6.))
+                                                    .h(px(6.))
+                                                    .rounded_full()
+                                                    .bg(rgb(status_color)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(rgb(TEXT))
+                                                    .child(status_label(&run.status)),
+                                            ),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(rgb(MUTED))
                                             .child(run.id.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(MUTED))
-                                            .child(run.detail.clone()),
                                     )
                             })),
                     ),
@@ -1083,41 +1331,60 @@ impl QuakerApp {
                     .flex_col()
                     .border_1()
                     .border_color(rgb(BORDER))
-                    .rounded_md()
+                    .rounded_lg()
                     .bg(rgb(PANEL))
+                    .shadow_xs()
+                    .overflow_hidden()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .p_2()
+                            .px_3()
+                            .py_2()
                             .border_b_1()
                             .border_color(rgb(BORDER))
-                            .child(div().flex().gap_1().children(LogStream::ALL.map(|stream| {
-                                button(
-                                    SharedString::from(format!("stream-{}", stream.as_str())),
-                                    stream.label().into(),
-                                    if self.log_stream == stream {
-                                        ButtonTone::Primary
-                                    } else {
-                                        ButtonTone::Secondary
-                                    },
-                                    !self.logs_loading,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.set_log_stream(stream, cx);
-                                    }),
-                                )
-                            })))
-                            .child(button(
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .p_1()
+                                    .rounded_md()
+                                    .bg(rgb(BACKGROUND))
+                                    .children(LogStream::ALL.map(|stream| {
+                                        let selected = self.log_stream == stream;
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "stream-{}",
+                                                stream.as_str()
+                                            )))
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .bg(if selected {
+                                                rgb(PANEL).into()
+                                            } else {
+                                                hsla(0., 0., 0., 0.)
+                                            })
+                                            .text_color(if selected {
+                                                rgb(TEXT)
+                                            } else {
+                                                rgb(MUTED)
+                                            })
+                                            .shadow_sm()
+                                            .when(!selected, |this| this.shadow_none())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_log_stream(stream, cx);
+                                            }))
+                                            .child(stream.label())
+                                    })),
+                            )
+                            .child(icon_button(
                                 "refresh-logs",
-                                if self.logs_loading {
-                                    "读取中…"
-                                } else {
-                                    "重新读取"
-                                }
-                                .into(),
-                                ButtonTone::Secondary,
+                                "↻",
                                 self.selected_run_id.is_some() && !self.logs_loading,
                                 cx.listener(|this, _, _, cx| this.load_logs(cx)),
                             )),
@@ -1125,13 +1392,13 @@ impl QuakerApp {
                     .when_some(self.selected_run().cloned(), |container, run| {
                         container.child(
                             div()
-                                .px_3()
+                                .px_4()
                                 .py_2()
                                 .text_xs()
                                 .text_color(rgb(MUTED))
                                 .border_b_1()
                                 .border_color(rgb(BORDER))
-                                .child(format!("{} · {} · {}", run.id, run.status, run.detail)),
+                                .child(format!("{} · {}", run.id, run.status)),
                         )
                     })
                     .when(
@@ -1139,12 +1406,12 @@ impl QuakerApp {
                         |container| {
                             container.child(
                                 div()
-                                    .px_3()
+                                    .px_4()
                                     .py_2()
                                     .text_xs()
-                                    .text_color(rgb(0x935f07))
-                                    .bg(rgb(0xfffaeb))
-                                    .child("后台已截断：仅显示最近 64 KiB。"),
+                                    .text_color(rgb(WARNING))
+                                    .bg(with_opacity(WARNING, 0.1))
+                                    .child("仅显示最近 64 KiB"),
                             )
                         },
                     )
@@ -1154,27 +1421,25 @@ impl QuakerApp {
                             .flex_1()
                             .min_h_0()
                             .overflow_scroll()
-                            .p_3()
-                            .bg(rgb(0x101828))
-                            .text_color(rgb(0xe4e7ec))
+                            .p_4()
+                            .bg(rgb(0x0f172a))
+                            .text_color(rgb(0xe2e8f0))
                             .text_sm()
                             .font_family("monospace")
-                            .when(self.logs_loading, |container| {
-                                container.child("正在读取日志…")
-                            })
+                            .when(self.logs_loading, |container| container.child("加载中…"))
                             .when(
                                 !self.logs_loading && self.selected_run_id.is_none(),
-                                |container| container.child("请选择一条历史运行以读取日志。"),
+                                |container| container.child("选择运行记录以查看日志"),
                             )
                             .when(
                                 !self.logs_loading
                                     && self.selected_run_id.is_some()
                                     && self.logs.is_none(),
-                                |container| container.child("日志尚未读取；可点击“重新读取”。"),
+                                |container| container.child("点击刷新按钮加载日志"),
                             )
                             .when_some(self.logs.clone(), |container, logs| {
                                 if logs.text.is_empty() {
-                                    container.child("此流暂无输出（后台返回空日志）。")
+                                    container.child("暂无输出")
                                 } else {
                                     container.child(logs.text)
                                 }
@@ -1185,56 +1450,207 @@ impl QuakerApp {
 }
 
 impl Render for QuakerApp {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let border_width = px(1.);
+        let radius = if window.is_maximized() || window.is_fullscreen() {
+            px(0.)
+        } else {
+            px(12.)
+        };
+        // GPUI clips overflow to a rectangle. Round the panels touching the frame as well.
+        let inner_radius = (radius - border_width).max(px(0.));
         div()
             .size_full()
+            .rounded(radius)
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(rgb(BACKGROUND))
             .text_color(rgb(TEXT))
-            .child(self.render_header(cx))
+            .border(border_width)
+            .border_color(rgb(BORDER))
+            .child(self.render_header(cx).rounded_t(inner_radius))
             .child(self.render_messages(cx))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(self.render_sidebar(cx))
+                    .child(self.render_sidebar(cx).rounded_bl(inner_radius))
                     .child(self.render_detail(cx)),
             )
     }
 }
 
-fn button(
+#[derive(Clone, Copy)]
+enum WindowControlKind {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+fn window_control_button(
+    id: impl Into<ElementId>,
+    area: WindowControlArea,
+    kind: WindowControlKind,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let (icon, hover_bg, hover_text) = match kind {
+        WindowControlKind::Minimize => ("─", with_opacity(MUTED, 0.12), TEXT),
+        WindowControlKind::Maximize => ("▢", with_opacity(MUTED, 0.12), TEXT),
+        WindowControlKind::Close => ("✕", rgb(DANGER).into(), 0xffffff),
+    };
+
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(36.))
+        .h(px(28.))
+        .rounded_lg()
+        .text_sm()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(rgb(MUTED))
+        .cursor_pointer()
+        .window_control_area(area)
+        .on_click(on_click)
+        .hover(move |style| style.bg(hover_bg).text_color(rgb(hover_text)).shadow_sm())
+        .child(icon)
+}
+
+fn primary_button(
     id: impl Into<ElementId>,
     label: SharedString,
-    tone: ButtonTone,
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let (background, foreground) = match tone {
-        ButtonTone::Primary => (ACCENT, 0xffffff),
-        ButtonTone::Secondary => (PANEL, TEXT),
-        ButtonTone::Danger => (DANGER, 0xffffff),
-    };
     div()
         .id(id)
         .flex_none()
-        .px_3()
+        .px_4()
         .py_2()
-        .rounded_md()
-        .border_1()
-        .border_color(match tone {
-            ButtonTone::Secondary => rgb(BORDER),
-            _ => rgb(background),
+        .rounded_lg()
+        .bg(rgb(ACCENT))
+        .text_color(rgb(WHITE))
+        .text_sm()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .shadow_sm()
+        .when(enabled, |container| {
+            container
+                .cursor_pointer()
+                .on_click(on_click)
+                .hover(|style| style.bg(with_opacity(ACCENT, 0.85)).shadow_md())
         })
-        .bg(rgb(background))
-        .text_color(rgb(foreground))
+        .when(!enabled, |container| container.opacity(0.5).shadow_none())
+        .child(label)
+}
+
+fn secondary_button(
+    id: impl Into<ElementId>,
+    label: SharedString,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_none()
+        .px_4()
+        .py_2()
+        .rounded_lg()
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(PANEL))
+        .text_color(rgb(TEXT))
         .text_sm()
         .when(enabled, |container| {
-            container.cursor_pointer().on_click(on_click)
+            container
+                .cursor_pointer()
+                .on_click(on_click)
+                .hover(|style| {
+                    style
+                        .bg(rgb(BACKGROUND))
+                        .border_color(rgb(MUTED))
+                        .shadow_sm()
+                })
         })
-        .when(!enabled, |container| container.opacity(0.45))
+        .when(!enabled, |container| container.opacity(0.5))
+        .child(label)
+}
+
+fn danger_button(
+    id: impl Into<ElementId>,
+    label: SharedString,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_none()
+        .px_4()
+        .py_2()
+        .rounded_lg()
+        .bg(rgb(DANGER))
+        .text_color(rgb(WHITE))
+        .text_sm()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .shadow_sm()
+        .when(enabled, |container| {
+            container
+                .cursor_pointer()
+                .on_click(on_click)
+                .hover(|style| style.bg(with_opacity(DANGER, 0.85)).shadow_md())
+        })
+        .when(!enabled, |container| container.opacity(0.5).shadow_none())
+        .child(label)
+}
+
+fn icon_button(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(28.))
+        .h(px(28.))
+        .rounded_md()
+        .text_lg()
+        .text_color(rgb(MUTED))
+        .when(enabled, |container| {
+            container
+                .cursor_pointer()
+                .on_click(on_click)
+                .hover(|style| style.bg(rgb(BACKGROUND)).text_color(rgb(TEXT)))
+        })
+        .when(!enabled, |container| container.opacity(0.4))
+        .child(icon)
+}
+
+fn with_opacity(color: u32, opacity: f32) -> gpui::Hsla {
+    let hsla: gpui::Hsla = rgb(color).into();
+    hsla.opacity(opacity)
+}
+
+fn status_badge(status: Option<&str>, label: String) -> impl IntoElement {
+    let (bg, text) = match status {
+        Some("running") => (with_opacity(SUCCESS, 0.1), SUCCESS),
+        Some("failed") => (with_opacity(DANGER, 0.1), DANGER),
+        Some("building" | "starting" | "stopping") => (with_opacity(WARNING, 0.1), WARNING),
+        _ => (with_opacity(MUTED, 0.1), MUTED),
+    };
+    div()
+        .px_3()
+        .py_1()
+        .rounded_full()
+        .bg(bg)
+        .text_xs()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(rgb(text))
         .child(label)
 }
 
@@ -1242,13 +1658,60 @@ fn empty_state(title: &'static str, detail: &'static str) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap_3()
         .items_center()
         .justify_center()
-        .p_5()
+        .p_8()
         .text_center()
-        .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
-        .child(div().text_sm().text_color(rgb(MUTED)).child(detail))
+        .child(
+            div()
+                .w(px(48.))
+                .h(px(48.))
+                .rounded_full()
+                .bg(with_opacity(MUTED, 0.1))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_2xl()
+                .text_color(rgb(MUTED))
+                .child("◇"),
+        )
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(rgb(TEXT))
+                .child(title),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .max_w(px(240.))
+                .child(detail),
+        )
+}
+
+fn project_initials(name: &str) -> String {
+    let initials = name
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .take(2)
+        .collect::<String>()
+        .to_uppercase();
+    if initials.is_empty() {
+        "P".into()
+    } else {
+        initials
+    }
+}
+
+fn project_color(id: &str) -> u32 {
+    const COLORS: [u32; 6] = [0x3574f0, 0x8465b3, 0x2e8b8b, 0xb36a3c, 0x9d5481, 0x64803c];
+    let hash = id.bytes().fold(0usize, |value, byte| {
+        value.wrapping_mul(31).wrapping_add(byte as usize)
+    });
+    COLORS[hash % COLORS.len()]
 }
 
 fn status_label(status: &str) -> String {
@@ -1259,17 +1722,16 @@ fn status_label(status: &str) -> String {
         "stopping" => "停止中".into(),
         "exited" => "已退出".into(),
         "failed" => "失败".into(),
-        "unknown" => "状态未知".into(),
-        other => format!("未知状态（{other}）"),
+        "unknown" => "未知".into(),
+        other => format!("未知（{other}）"),
     }
 }
 
-fn status_color(status: Option<&str>) -> u32 {
+fn status_indicator_color(status: &str) -> u32 {
     match status {
-        Some("running") => 0xd1fadf,
-        Some("failed") => 0xfee4e2,
-        Some("building" | "starting" | "stopping") => 0xe0e7ff,
-        Some("unknown") => 0xfef0c7,
-        _ => 0xeaecf0,
+        "running" => SUCCESS,
+        "failed" => DANGER,
+        "building" | "starting" | "stopping" => WARNING,
+        _ => MUTED,
     }
 }
