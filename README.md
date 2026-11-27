@@ -3,7 +3,17 @@
 用一个桌面窗口启动、重启和调试分散在不同仓库里的 Java/Kotlin 应用（含 Spring Boot）、Rust 程序和 Vue/React 前端。Quaker 采用 Rust 和 GPUI 构建，并计划通过 MCP over stdio，让 AI 客户端使用桌面端保存的启动配置。
 
 > [!NOTE]
-> Quaker 目前处于设计阶段，尚无可安装版本。下文列出首版计划；实现范围和验收条件见[详细设计](docs/design.md)。
+> Quaker 正在开发中。当前后台已实现 Cargo 工作区导入、启动参数保存、进程启停和历史日志。下文的支持计划和路线图列出了后续目标。
+
+## 从源码运行后台
+
+在有 systemd 用户会话的 Linux 机器上，从仓库根目录执行：
+
+```sh
+cargo run --locked --bin quakerd
+```
+
+后台在当前终端运行，通过 `$XDG_RUNTIME_DIR/quaker/control.sock` 接收桌面请求。配置和运行历史默认存放在 `~/.local/state/quaker/`，也可使用 `XDG_STATE_HOME` 指定状态目录。关闭后台后，已启动的用户服务继续运行，下次连接可以查询状态与日志。当前要求 `systemd-run` 支持 `--expand-environment=no`，Cargo 在后台的 PATH 中可用。请求格式见[本地 IPC 接口](docs/ipc.md)。
 
 ## 主要功能
 
