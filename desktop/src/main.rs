@@ -2,14 +2,34 @@ mod app;
 mod input;
 mod ipc;
 
+use std::borrow::Cow;
+
 use gpui::{
-    App, AppContext, Application, Bounds, Focusable, KeyBinding, TitlebarOptions,
+    App, AppContext, Application, AssetSource, Bounds, KeyBinding, SharedString, TitlebarOptions,
     WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions, px, size,
 };
 use input::{
     Backspace, Copy, Cut, Delete, End, Home, Left, Paste, Right, SelectAll, SelectLeft,
     SelectRight, ShowCharacterPalette,
 };
+
+struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        Ok(match path {
+            "icons/bell.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/bell.svg"))),
+            _ => None,
+        })
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+        Ok(match path {
+            "icons" => vec!["bell.svg".into()],
+            _ => Vec::new(),
+        })
+    }
+}
 
 fn main() {
     match std::env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
@@ -43,8 +63,10 @@ fn main() {
             std::process::exit(2);
         }
     }
-    Application::new().run(|cx: &mut App| {
+    Application::new().with_assets(Assets).run(|cx: &mut App| {
         cx.bind_keys([
+            KeyBinding::new("tab", app::Tab, None),
+            KeyBinding::new("shift-tab", app::TabPrev, None),
             KeyBinding::new("backspace", Backspace, Some("TextInput")),
             KeyBinding::new("delete", Delete, Some("TextInput")),
             KeyBinding::new("left", Left, Some("TextInput")),
@@ -74,11 +96,7 @@ fn main() {
                 app_id: Some("dev.quaker.desktop".into()),
                 ..Default::default()
             },
-            |window, cx| {
-                let view = cx.new(|cx| app::QuakerApp::new(window, cx));
-                window.focus(&view.read(cx).import_input.focus_handle(cx));
-                view
-            },
+            |window, cx| cx.new(|cx| app::QuakerApp::new(window, cx)),
         )
         .unwrap();
         cx.activate(true);

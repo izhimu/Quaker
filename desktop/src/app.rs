@@ -1,13 +1,18 @@
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    time::Duration,
+};
 
 use gpui::{
-    Animation, AnimationExt, App, ClickEvent, Context, ElementId, Entity, MouseButton,
-    SharedString, Window, WindowControlArea, div, ease_in_out, hsla, prelude::*, px, rgb,
+    Animation, AnimationExt, App, ClickEvent, ClipboardItem, Context, ElementId, Entity,
+    FocusHandle, KeyDownEvent, MouseButton, PathPromptOptions, SharedString, Subscription, Window,
+    WindowControlArea, actions, div, ease_in_out, hsla, prelude::*, px, rgb, svg,
 };
 
 use crate::{
-    input::TextInput,
-    ipc::{Config, Group, IpcClient, IpcError, LogOutput, LogStream, Project, Run},
+    input::{InputChanged, TextInput},
+    ipc::{Config, Group, IpcClient, IpcError, LogOutput, LogStream, Project, Run, ScanWarning},
 };
 
 const BACKGROUND: u32 = 0x1e1f22;
@@ -21,15 +26,51 @@ const SUCCESS: u32 = 0x57965c;
 const WARNING: u32 = 0xc77d25;
 const DANGER: u32 = 0xdb5c5c;
 const WHITE: u32 = 0xffffff;
+const MAX_NOTIFICATIONS: usize = 100;
+
+actions!(quaker, [Tab, TabPrev]);
+
+#[derive(Clone, Copy)]
+enum NotificationKind {
+    Info,
+    Error,
+}
+
+struct Notification {
+    id: u64,
+    kind: NotificationKind,
+    message: String,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum EditorScope {
+    Target,
+    Project,
+    Type,
+}
+
+struct ArgumentDraft {
+    inputs: Vec<Entity<TextInput>>,
+    inherit: bool,
+    dirty: bool,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+enum TreeItem {
+    Group(String),
+    Project(String),
+    Config(String),
+}
 
 pub struct QuakerApp {
     client: Option<IpcClient>,
-    pub import_input: Entity<TextInput>,
-    arg_inputs: Vec<Entity<TextInput>>,
     configs: Vec<Config>,
+    open_config_after_refresh: Option<String>,
+    expand_project_after_refresh: Option<String>,
     projects: Vec<Project>,
     groups: Vec<Group>,
     collapsed_groups: HashSet<String>,
+    collapsed_projects: HashSet<String>,
     selected_project_id: Option<String>,
     selected_config_id: Option<String>,
     runs: Vec<Run>,
@@ -38,7 +79,10 @@ pub struct QuakerApp {
     logs: Option<LogOutput>,
     connected: bool,
     error: Option<IpcError>,
-    notice: Option<String>,
+    notifications: Vec<Notification>,
+    notifications_open: bool,
+    unread_notifications: usize,
+    next_notification_id: u64,
     pending: HashSet<String>,
     list_loading: bool,
     list_generation: u64,
@@ -46,23 +90,44 @@ pub struct QuakerApp {
     logs_loading: bool,
     runs_generation: u64,
     logs_generation: u64,
+    editor_scope: EditorScope,
+    editor_kind: String,
+    scope_settings: HashMap<String, Option<Vec<String>>>,
+    drafts: HashMap<String, ArgumentDraft>,
+    subscriptions: Vec<Subscription>,
+    add_menu_open: bool,
+    project_menu: Option<(String, Option<String>)>,
+    scan_warnings: Vec<ScanWarning>,
+    scan_in_progress: bool,
+    warnings_open: bool,
+    member_mode: bool,
+    member_selected: HashSet<String>,
+    member_target_group_id: Option<String>,
+    new_group_input: Entity<TextInput>,
+    remove_confirmation: Option<(String, String)>,
+    tree_focus: FocusHandle,
+    tree_cursor: usize,
+    locate_run_after_load: Option<(String, String, LogStream)>,
 }
 
 impl QuakerApp {
-    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (client, initial_error) = match IpcClient::from_runtime_dir() {
             Ok(client) => (Some(client), None),
             Err(error) => (None, Some(error)),
         };
-        let import_input = cx.new(|cx| TextInput::new(cx, "", "输入信任的本地目录绝对路径"));
+        let tree_focus = cx.focus_handle();
+        window.focus(&tree_focus);
+        let new_group_input = cx.new(|cx| TextInput::new(cx, "", "新项目组名称"));
         let mut app = Self {
             client,
-            import_input,
-            arg_inputs: Vec::new(),
             configs: Vec::new(),
+            open_config_after_refresh: None,
+            expand_project_after_refresh: None,
             projects: Vec::new(),
             groups: Vec::new(),
             collapsed_groups: HashSet::new(),
+            collapsed_projects: HashSet::new(),
             selected_project_id: None,
             selected_config_id: None,
             runs: Vec::new(),
@@ -70,8 +135,11 @@ impl QuakerApp {
             log_stream: LogStream::Build,
             logs: None,
             connected: false,
-            error: initial_error,
-            notice: None,
+            error: None,
+            notifications: Vec::new(),
+            notifications_open: false,
+            unread_notifications: 0,
+            next_notification_id: 0,
             pending: HashSet::new(),
             list_loading: false,
             list_generation: 0,
@@ -79,7 +147,28 @@ impl QuakerApp {
             logs_loading: false,
             runs_generation: 0,
             logs_generation: 0,
+            editor_scope: EditorScope::Target,
+            editor_kind: "cargo".into(),
+            scope_settings: HashMap::new(),
+            drafts: HashMap::new(),
+            subscriptions: Vec::new(),
+            add_menu_open: false,
+            project_menu: None,
+            scan_warnings: Vec::new(),
+            scan_in_progress: false,
+            warnings_open: false,
+            member_mode: false,
+            member_selected: HashSet::new(),
+            member_target_group_id: None,
+            new_group_input,
+            remove_confirmation: None,
+            tree_focus,
+            tree_cursor: 0,
+            locate_run_after_load: None,
         };
+        if let Some(error) = initial_error {
+            app.set_error(error);
+        }
         app.refresh(cx);
         app
     }
@@ -102,11 +191,35 @@ impl QuakerApp {
         self.pending.contains(&Self::operation_key(kind, id))
     }
 
+    fn push_notification(&mut self, kind: NotificationKind, message: String) {
+        self.next_notification_id += 1;
+        self.notifications.push(Notification {
+            id: self.next_notification_id,
+            kind,
+            message,
+        });
+        if self.notifications.len() > MAX_NOTIFICATIONS {
+            self.notifications.remove(0);
+        }
+        if !self.notifications_open {
+            self.unread_notifications =
+                (self.unread_notifications + 1).min(self.notifications.len());
+        }
+    }
+
     fn set_error(&mut self, error: IpcError) {
         if error.transport {
             self.connected = false;
         }
+        self.push_notification(
+            NotificationKind::Error,
+            format!("{} · {}", error.code, error.message),
+        );
         self.error = Some(error);
+    }
+
+    fn set_notice(&mut self, notice: impl Into<String>) {
+        self.push_notification(NotificationKind::Info, notice.into());
     }
 
     fn clear_error(&mut self) {
@@ -153,8 +266,23 @@ impl QuakerApp {
         .detach();
     }
 
-    fn replace_configs(&mut self, configs: Vec<Config>, _cx: &mut Context<Self>) {
+    fn replace_configs(&mut self, configs: Vec<Config>, cx: &mut Context<Self>) {
+        let exited_run = self.selected_config().and_then(|config| {
+            let previous = config.current_run.as_ref()?;
+            let updated = configs.iter().find(|updated| updated.id == config.id)?;
+            (updated.current_run.is_none() && previous.status != "stopping")
+                .then(|| (config.id.clone(), previous.id.clone(), LogStream::Stderr))
+        });
         self.configs = configs;
+        if let Some(id) = self.expand_project_after_refresh.take() {
+            self.collapsed_projects.remove(&id);
+        }
+        if let Some(id) = self.open_config_after_refresh.take()
+            && self.configs.iter().any(|config| config.id == id)
+        {
+            self.select_config(id, cx);
+            return;
+        }
         let selection_is_valid = self
             .selected_config_id
             .as_ref()
@@ -166,33 +294,46 @@ impl QuakerApp {
         } else {
             self.selected_project_id = None;
             self.selected_config_id = None;
-            self.arg_inputs.clear();
             self.runs.clear();
             self.selected_run_id = None;
             self.logs = None;
             self.runs_generation += 1;
             self.logs_generation += 1;
         }
+        if let Some((config_id, run_id, stream)) = exited_run
+            && self.selected_config_id.as_deref() == Some(config_id.as_str())
+        {
+            self.locate_run_after_load = Some((config_id, run_id, stream));
+            self.load_runs(cx);
+        }
     }
 
     fn select_project(&mut self, id: String, cx: &mut Context<Self>) {
-        let config_id = self
+        if self.member_mode {
+            self.toggle_member_project(id, cx);
+            return;
+        }
+        let config_ids = self
             .configs
             .iter()
-            .find(|config| config.project_id == id)
-            .map(|config| config.id.clone());
-        self.selected_project_id = Some(id);
-        match config_id {
-            Some(config_id) => self.select_config(config_id, cx),
-            None => {
-                self.selected_config_id = None;
-                self.arg_inputs.clear();
-                self.runs.clear();
-                self.selected_run_id = None;
-                self.logs = None;
-                cx.notify();
-            }
+            .filter(|config| config.project_id == id)
+            .map(|config| config.id.clone())
+            .collect::<Vec<_>>();
+        self.selected_project_id = Some(id.clone());
+        if config_ids.len() == 1 {
+            self.select_config(config_ids[0].clone(), cx);
+            return;
         }
+        if !self.collapsed_projects.remove(&id) {
+            self.collapsed_projects.insert(id);
+        }
+        self.selected_config_id = None;
+        self.runs.clear();
+        self.selected_run_id = None;
+        self.logs = None;
+        self.runs_generation += 1;
+        self.logs_generation += 1;
+        cx.notify();
     }
 
     fn select_config(&mut self, id: String, cx: &mut Context<Self>) {
@@ -206,60 +347,212 @@ impl QuakerApp {
         self.runs.clear();
         self.selected_run_id = None;
         self.logs = None;
-        self.notice = None;
         self.runs_generation += 1;
         self.logs_generation += 1;
-        self.arg_inputs = self
-            .selected_config()
-            .map(|config| {
-                config
-                    .args
-                    .iter()
-                    .map(|arg| cx.new(|cx| TextInput::new(cx, arg, "参数（可为空）")))
-                    .collect()
-            })
-            .unwrap_or_default();
+        if let Some(config) = self.selected_config() {
+            self.editor_kind = config.kind.clone();
+        }
+        self.editor_scope = EditorScope::Target;
+        self.ensure_active_editor(cx);
         self.load_runs(cx);
         cx.notify();
     }
 
-    fn import_project(&mut self, recursive: bool, cx: &mut Context<Self>) {
-        let path = self.import_input.read(cx).text();
-        if path.trim().is_empty() {
-            self.error = Some(IpcError {
-                code: "INVALID".into(),
-                message: "请输入你信任的本地项目目录的绝对路径".into(),
-                transport: false,
-            });
+    fn tree_items(&self) -> Vec<TreeItem> {
+        let mut items = Vec::new();
+        for group in &self.groups {
+            items.push(TreeItem::Group(group.id.clone()));
+            if !self.collapsed_groups.contains(&group.id) {
+                for project in &group.projects {
+                    items.push(TreeItem::Project(project.id.clone()));
+                    if !self.member_mode && !self.collapsed_projects.contains(&project.id) {
+                        items.extend(
+                            project
+                                .targets
+                                .iter()
+                                .map(|target| TreeItem::Config(target.config_id.clone())),
+                        );
+                    }
+                }
+            }
+        }
+        for project in self.projects.iter().filter(|project| {
+            !self
+                .groups
+                .iter()
+                .any(|group| group.projects.iter().any(|member| member.id == project.id))
+        }) {
+            items.push(TreeItem::Project(project.id.clone()));
+            if !self.member_mode && !self.collapsed_projects.contains(&project.id) {
+                items.extend(
+                    project
+                        .targets
+                        .iter()
+                        .map(|target| TreeItem::Config(target.config_id.clone())),
+                );
+            }
+        }
+        items
+    }
+
+    fn is_tree_cursor(&self, item: &TreeItem) -> bool {
+        self.tree_items().get(self.tree_cursor) == Some(item)
+    }
+
+    fn on_tree_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.tree_items();
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            if self.member_mode {
+                self.cancel_member_mode(cx);
+            }
+            self.add_menu_open = false;
+            self.project_menu = None;
             cx.notify();
             return;
         }
+        if items.is_empty() {
+            return;
+        }
+        self.tree_cursor = self.tree_cursor.min(items.len() - 1);
+        match key {
+            "up" => self.tree_cursor = self.tree_cursor.saturating_sub(1),
+            "down" => self.tree_cursor = (self.tree_cursor + 1).min(items.len() - 1),
+            "left" => match &items[self.tree_cursor] {
+                TreeItem::Group(id) => {
+                    self.collapsed_groups.insert(id.clone());
+                }
+                TreeItem::Project(id) => {
+                    self.collapsed_projects.insert(id.clone());
+                }
+                TreeItem::Config(_) => {}
+            },
+            "right" => match &items[self.tree_cursor] {
+                TreeItem::Group(id) => {
+                    self.collapsed_groups.remove(id);
+                }
+                TreeItem::Project(id) => {
+                    self.collapsed_projects.remove(id);
+                }
+                TreeItem::Config(_) => {}
+            },
+            "space" if self.member_mode => {
+                if let TreeItem::Project(id) = &items[self.tree_cursor] {
+                    self.toggle_member_project(id.clone(), cx);
+                }
+            }
+            "enter" => match items[self.tree_cursor].clone() {
+                TreeItem::Group(id) => {
+                    if !self.collapsed_groups.remove(&id) {
+                        self.collapsed_groups.insert(id);
+                    }
+                }
+                TreeItem::Project(id) => self.select_project(id, cx),
+                TreeItem::Config(id) => self.select_config(id, cx),
+            },
+            _ => return,
+        }
+        self.tree_cursor = self
+            .tree_cursor
+            .min(self.tree_items().len().saturating_sub(1));
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn open_project(&mut self, cx: &mut Context<Self>) {
+        self.choose_directory(false, cx);
+    }
+
+    fn choose_directory(&mut self, recursive: bool, cx: &mut Context<Self>) {
+        if self.pending.contains("directory-picker") || self.pending.contains("import") {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                if recursive {
+                    "扫描项目组"
+                } else {
+                    "打开项目"
+                }
+                .into(),
+            ),
+        });
+        self.pending.insert("directory-picker".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = receiver.await;
+            this.update(cx, |this, cx| {
+                this.pending.remove("directory-picker");
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            if recursive {
+                                this.scan_project_group(path, cx);
+                            } else {
+                                this.import_project(path, cx);
+                            }
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(error)) => this.set_error(IpcError {
+                        code: "FILE_PICKER".into(),
+                        message: format!("无法打开系统目录选择器：{error}"),
+                        transport: false,
+                    }),
+                    Err(_) => this.set_error(IpcError {
+                        code: "FILE_PICKER".into(),
+                        message: "系统目录选择器意外关闭".into(),
+                        transport: false,
+                    }),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn import_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let path = match path.into_os_string().into_string() {
+            Ok(path) => path,
+            Err(_) => {
+                self.set_error(IpcError {
+                    code: "INVALID".into(),
+                    message: "项目路径需要使用 UTF-8".into(),
+                    transport: false,
+                });
+                return;
+            }
+        };
         let Some(client) = self.client.clone() else {
             return;
         };
         self.pending.insert("import".into());
         self.clear_error();
-        self.notice = None;
         cx.notify();
-        let task = cx.background_executor().spawn(async move {
-            if recursive {
-                client.scan_group(path).map(|group| group.projects.len())
-            } else {
-                client.import(path).map(|configs| configs.len())
-            }
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { client.import(path) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.pending.remove("import");
                 match result {
-                    Ok(count) => {
+                    Ok(imported) => {
                         this.connected = true;
                         this.clear_error();
-                        this.notice = Some(if recursive {
-                            format!("项目组已打开，包含 {count} 个项目")
+                        this.open_config_after_refresh = (imported.len() == 1)
+                            .then(|| imported.first().map(|config| config.id.clone()))
+                            .flatten();
+                        this.expand_project_after_refresh =
+                            imported.first().map(|config| config.project_id.clone());
+                        this.set_notice(if imported.is_empty() {
+                            "未找到可启动入口，请改选目录".to_string()
                         } else {
-                            format!("本次导入或复用 {count} 份配置")
+                            format!("本次导入或复用 {} 份配置", imported.len())
                         });
                         this.refresh(cx);
                     }
@@ -272,52 +565,431 @@ impl QuakerApp {
         .detach();
     }
 
+    fn scan_project_group(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let path = match path.into_os_string().into_string() {
+            Ok(path) => path,
+            Err(_) => {
+                self.set_error(IpcError {
+                    code: "INVALID".into(),
+                    message: "项目组路径需要使用 UTF-8".into(),
+                    transport: false,
+                });
+                return;
+            }
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.pending.insert("import".into());
+        self.scan_in_progress = true;
+        self.clear_error();
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { client.scan_group(path) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.pending.remove("import");
+                this.scan_in_progress = false;
+                match result {
+                    Ok(group) => {
+                        this.connected = true;
+                        this.clear_error();
+                        this.collapsed_groups.remove(&group.id);
+                        this.scan_warnings = group.warnings.clone();
+                        this.warnings_open = !this.scan_warnings.is_empty();
+                        this.set_notice(format!(
+                            "项目组“{}”扫描完成，发现 {} 个项目",
+                            group.name,
+                            group.projects.len()
+                        ));
+                        this.refresh(cx);
+                    }
+                    Err(error) => this.set_error(error),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn start_member_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.member_mode = true;
+        self.tree_focus.focus(window);
+        self.member_selected.clear();
+        self.member_target_group_id = self.groups.first().map(|group| group.id.clone());
+        self.add_menu_open = false;
+        cx.notify();
+    }
+
+    fn cancel_member_mode(&mut self, cx: &mut Context<Self>) {
+        self.member_mode = false;
+        self.member_selected.clear();
+        self.member_target_group_id = None;
+        cx.notify();
+    }
+
+    fn toggle_member_project(&mut self, project_id: String, cx: &mut Context<Self>) {
+        if !self.member_selected.remove(&project_id) {
+            self.member_selected.insert(project_id);
+        }
+        cx.notify();
+    }
+
+    fn submit_members(&mut self, create: bool, cx: &mut Context<Self>) {
+        if self.pending.contains("members") || self.member_selected.is_empty() {
+            return;
+        }
+        let project_ids = self.member_selected.iter().cloned().collect::<Vec<_>>();
+        let name = self.new_group_input.read(cx).text().trim().to_string();
+        let group_id = self.member_target_group_id.clone();
+        if create && name.is_empty() {
+            self.set_error(IpcError {
+                code: "INVALID".into(),
+                message: "请输入新项目组名称".into(),
+                transport: false,
+            });
+            return;
+        }
+        if !create && group_id.is_none() {
+            self.set_error(IpcError {
+                code: "INVALID".into(),
+                message: "请选择要加入的项目组".into(),
+                transport: false,
+            });
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.pending.insert("members".into());
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            if create {
+                client.create_group(name, project_ids)
+            } else {
+                client.add_to_group(group_id.unwrap(), project_ids)
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.pending.remove("members");
+                match result {
+                    Ok(group) => {
+                        this.connected = true;
+                        this.member_mode = false;
+                        this.member_selected.clear();
+                        this.member_target_group_id = None;
+                        this.collapsed_groups.remove(&group.id);
+                        this.set_notice(format!("已加入项目组“{}”", group.name));
+                        this.refresh(cx);
+                    }
+                    Err(error) => this.set_error(error),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn remove_member(&mut self, cx: &mut Context<Self>) {
+        let Some((group_id, project_id)) = self.remove_confirmation.clone() else {
+            return;
+        };
+        if self.pending.contains("members") {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.pending.insert("members".into());
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { client.remove_from_group(group_id, vec![project_id]) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.pending.remove("members");
+                this.remove_confirmation = None;
+                match result {
+                    Ok(group) => {
+                        this.connected = true;
+                        this.set_notice(format!("已从“{}”移出项目", group.name));
+                        this.refresh(cx);
+                    }
+                    Err(error) => this.set_error(error),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn active_editor_key(&self) -> Option<String> {
+        match self.editor_scope {
+            EditorScope::Target => Some(format!("target:{}", self.selected_config_id.as_ref()?)),
+            EditorScope::Project => Some(format!("project:{}", self.selected_project_id.as_ref()?)),
+            EditorScope::Type => Some(format!("type:{}", self.editor_kind)),
+        }
+    }
+
+    fn new_argument_input(
+        &mut self,
+        key: &str,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextInput> {
+        let input = cx.new(|cx| TextInput::new(cx, value, "参数（可为空）"));
+        let key = key.to_string();
+        self.subscriptions
+            .push(cx.subscribe(&input, move |this, _, _: &InputChanged, cx| {
+                if let Some(draft) = this.drafts.get_mut(&key) {
+                    draft.dirty = true;
+                    cx.notify();
+                }
+            }));
+        input
+    }
+
+    fn create_draft(&mut self, key: String, args: Option<Vec<String>>, cx: &mut Context<Self>) {
+        if self.drafts.contains_key(&key) {
+            return;
+        }
+        let inherit = args.is_none() && !key.starts_with("type:");
+        let values = args.unwrap_or_default();
+        let inputs = values
+            .iter()
+            .map(|value| self.new_argument_input(&key, value, cx))
+            .collect();
+        self.drafts.insert(
+            key,
+            ArgumentDraft {
+                inputs,
+                inherit,
+                dirty: false,
+            },
+        );
+    }
+
+    fn ensure_active_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.active_editor_key() else {
+            return;
+        };
+        if self.editor_scope == EditorScope::Target {
+            let Some(config) = self.selected_config() else {
+                return;
+            };
+            let args = (config.args_source == "target").then(|| config.args.clone());
+            self.scope_settings.insert(key.clone(), args.clone());
+            self.create_draft(key, args, cx);
+            return;
+        }
+        if let Some(args) = self.scope_settings.get(&key).cloned() {
+            self.create_draft(key, args, cx);
+            return;
+        }
+        if self.pending.contains(&format!("settings:{key}")) {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.pending.insert(format!("settings:{key}"));
+        let task = if self.editor_scope == EditorScope::Project {
+            let project_id = self.selected_project_id.clone().unwrap();
+            cx.background_executor().spawn(async move {
+                client
+                    .project_settings(project_id)
+                    .map(|settings| settings.args)
+            })
+        } else {
+            let kind = self.editor_kind.clone();
+            cx.background_executor().spawn(async move {
+                client
+                    .type_settings(kind)
+                    .map(|settings| settings.args.into())
+            })
+        };
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.pending.remove(&format!("settings:{key}"));
+                match result {
+                    Ok(args) => {
+                        this.connected = true;
+                        this.scope_settings.insert(key.clone(), args.clone());
+                        this.create_draft(key, args, cx);
+                    }
+                    Err(error) => this.set_error(error),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn set_editor_scope(&mut self, scope: EditorScope, cx: &mut Context<Self>) {
+        self.editor_scope = scope;
+        self.ensure_active_editor(cx);
+        cx.notify();
+    }
+
+    fn set_editor_kind(&mut self, kind: String, cx: &mut Context<Self>) {
+        self.editor_kind = kind;
+        self.ensure_active_editor(cx);
+        cx.notify();
+    }
+
+    fn active_draft_dirty(&self) -> bool {
+        self.active_editor_key()
+            .and_then(|key| self.drafts.get(&key))
+            .is_some_and(|draft| draft.dirty)
+    }
+
     fn add_argument(&mut self, cx: &mut Context<Self>) {
-        self.arg_inputs
-            .push(cx.new(|cx| TextInput::new(cx, "", "新参数（可为空）")));
+        let Some(key) = self.active_editor_key() else {
+            return;
+        };
+        let input = self.new_argument_input(&key, "", cx);
+        if let Some(draft) = self.drafts.get_mut(&key) {
+            draft.inherit = false;
+            draft.inputs.push(input);
+            draft.dirty = true;
+        }
         cx.notify();
     }
 
     fn remove_argument(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index < self.arg_inputs.len() {
-            self.arg_inputs.remove(index);
+        let Some(key) = self.active_editor_key() else {
+            return;
+        };
+        if let Some(draft) = self.drafts.get_mut(&key)
+            && index < draft.inputs.len()
+        {
+            draft.inputs.remove(index);
+            draft.dirty = true;
             cx.notify();
         }
     }
 
-    fn save_arguments(&mut self, cx: &mut Context<Self>) {
+    fn toggle_inheritance(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.active_editor_key() else {
+            return;
+        };
+        let inherit = self.drafts.get(&key).is_some_and(|draft| draft.inherit);
+        if inherit {
+            let values = self
+                .selected_config()
+                .map(|config| config.args.clone())
+                .unwrap_or_default();
+            let inputs = values
+                .iter()
+                .map(|value| self.new_argument_input(&key, value, cx))
+                .collect();
+            if let Some(draft) = self.drafts.get_mut(&key) {
+                draft.inputs = inputs;
+                draft.inherit = false;
+                draft.dirty = true;
+            }
+        } else if let Some(draft) = self.drafts.get_mut(&key) {
+            draft.inputs.clear();
+            draft.inherit = true;
+            draft.dirty = true;
+        }
+        cx.notify();
+    }
+
+    fn discard_active_draft(&mut self, cx: &mut Context<Self>) {
+        if let Some(key) = self.active_editor_key() {
+            self.drafts.remove(&key);
+            self.ensure_active_editor(cx);
+        }
+        cx.notify();
+    }
+
+    fn save_arguments(&mut self, start_after: bool, cx: &mut Context<Self>) {
+        let Some(key) = self.active_editor_key() else {
+            return;
+        };
+        if self.pending.contains(&format!("configure:{key}")) {
+            return;
+        }
         let Some(config_id) = self.selected_config_id.clone() else {
             return;
         };
-        if self.is_pending("configure", &config_id) {
+        let start_config_id = config_id.clone();
+        let Some(draft) = self.drafts.get(&key) else {
             return;
-        }
-        let args = self
-            .arg_inputs
-            .iter()
-            .map(|input| input.read(cx).text())
-            .collect::<Vec<_>>();
+        };
+        let args = if draft.inherit {
+            None
+        } else {
+            Some(
+                draft
+                    .inputs
+                    .iter()
+                    .map(|input| input.read(cx).text())
+                    .collect::<Vec<_>>(),
+            )
+        };
         let Some(client) = self.client.clone() else {
             return;
         };
-        let operation_key = Self::operation_key("configure", &config_id);
+        let scope = self.editor_scope;
+        let project_id = self.selected_project_id.clone().unwrap();
+        let kind = self.editor_kind.clone();
+        let operation_key = format!("configure:{key}");
         self.pending.insert(operation_key.clone());
         self.clear_error();
-        self.notice = None;
         cx.notify();
-        let task = cx
-            .background_executor()
-            .spawn(async move { client.configure(config_id.clone(), args) });
+        let task = cx.background_executor().spawn(async move {
+            match scope {
+                EditorScope::Target => client
+                    .configure(config_id, args.clone())
+                    .map(|config| (key, args, Some(config))),
+                EditorScope::Project => client
+                    .project_configure(project_id, args.clone())
+                    .map(|_| (key, args, None)),
+                EditorScope::Type => client
+                    .type_configure(kind, args.clone().unwrap_or_default())
+                    .map(|_| (key, args, None)),
+            }
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.pending.remove(&operation_key);
                 match result {
-                    Ok(config) => {
+                    Ok((key, args, config)) => {
                         this.connected = true;
                         this.clear_error();
-                        this.update_config(config);
-                        this.notice = Some("启动参数已保存，将在下一次启动时逐项传递".into());
+                        this.scope_settings.insert(key.clone(), args);
+                        if let Some(config) = config {
+                            this.update_config(config);
+                        }
+                        if let Some(draft) = this.drafts.get_mut(&key) {
+                            draft.dirty = false;
+                        }
+                        this.set_notice(match scope {
+                            EditorScope::Target => "入口参数已保存，将在下次启动时生效",
+                            EditorScope::Project => {
+                                "项目参数已保存，继承它的入口将在下次启动时使用"
+                            }
+                            EditorScope::Type => {
+                                "类型默认参数已保存，继承它的入口将在下次启动时使用"
+                            }
+                        });
+                        if start_after {
+                            this.start_config(start_config_id, cx);
+                        }
+                        this.refresh(cx);
                     }
                     Err(error) => this.set_error(error),
                 }
@@ -339,7 +1011,25 @@ impl QuakerApp {
     }
 
     fn start_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(config) = self.selected_config().cloned() else {
+        if self.active_draft_dirty() {
+            self.save_arguments(true, cx);
+            return;
+        }
+        if let Some(config_id) = self.selected_config_id.clone() {
+            self.start_config(config_id, cx);
+        }
+    }
+
+    fn start_config(&mut self, config_id: String, cx: &mut Context<Self>) {
+        if !self.connected {
+            return;
+        }
+        let Some(config) = self
+            .configs
+            .iter()
+            .find(|config| config.id == config_id)
+            .cloned()
+        else {
             return;
         };
         if config.current_run.is_some() || self.is_pending("start", &config.id) {
@@ -349,9 +1039,10 @@ impl QuakerApp {
             return;
         };
         let operation_key = Self::operation_key("start", &config.id);
+        let operation_config_id = config.id.clone();
         self.pending.insert(operation_key.clone());
         self.clear_error();
-        self.notice = Some(format!(
+        self.set_notice(format!(
             "正在构建并启动 {}，可切换查看其他配置",
             config.name
         ));
@@ -377,15 +1068,25 @@ impl QuakerApp {
                         if this.selected_config_id.as_deref() == Some(run.config_id.as_str()) {
                             this.selected_run_id = Some(run.id.clone());
                         }
-                        this.notice = Some(format!("启动完成：{} · {}", run.id, run.status));
+                        this.set_notice(format!("启动完成：{} · {}", run.id, run.status));
                         this.refresh(cx);
                         this.load_runs(cx);
                     }
                     Err(error) => {
                         let should_reload_runs = error.code == "BUILD_FAILED";
                         this.set_error(error);
-                        this.refresh(cx);
                         if should_reload_runs {
+                            this.locate_run_after_load = Some((
+                                operation_config_id.clone(),
+                                String::new(),
+                                LogStream::Build,
+                            ));
+                        }
+                        this.refresh(cx);
+                        if should_reload_runs
+                            && this.selected_config_id.as_deref()
+                                == Some(operation_config_id.as_str())
+                        {
                             this.load_runs(cx);
                         }
                     }
@@ -398,6 +1099,9 @@ impl QuakerApp {
     }
 
     fn stop_selected(&mut self, cx: &mut Context<Self>) {
+        if !self.connected {
+            return;
+        }
         let Some(config) = self.selected_config().cloned() else {
             return;
         };
@@ -413,7 +1117,7 @@ impl QuakerApp {
         let operation_key = Self::operation_key("stop", &config.id);
         self.pending.insert(operation_key.clone());
         self.clear_error();
-        self.notice = Some(format!("正在停止 {}（{}）", config.name, run.id));
+        self.set_notice(format!("正在停止 {}（{}）", config.name, run.id));
         cx.notify();
         let task = cx
             .background_executor()
@@ -433,7 +1137,7 @@ impl QuakerApp {
                         {
                             config.current_run = None;
                         }
-                        this.notice = Some(format!("停止完成：{} · {}", run.id, run.status));
+                        this.set_notice(format!("停止完成：{} · {}", run.id, run.status));
                         this.refresh(cx);
                         this.load_runs(cx);
                     }
@@ -487,6 +1191,23 @@ impl QuakerApp {
                                 .or_else(|| this.runs.first().map(|run| run.id.clone()));
                             this.logs = None;
                             this.load_logs(cx);
+                        }
+                        if let Some((config_id, run_id, stream)) =
+                            this.locate_run_after_load.clone()
+                            && this.selected_config_id.as_deref() == Some(config_id.as_str())
+                        {
+                            let located = this
+                                .runs
+                                .iter()
+                                .find(|run| run_id.is_empty() || run.id == run_id)
+                                .map(|run| run.id.clone());
+                            if let Some(located) = located {
+                                this.locate_run_after_load = None;
+                                this.selected_run_id = Some(located);
+                                this.log_stream = stream;
+                                this.logs = None;
+                                this.load_logs(cx);
+                            }
                         }
                     }
                     Err(error) => this.set_error(error),
@@ -606,6 +1327,7 @@ impl QuakerApp {
                     .items_center()
                     .gap_2()
                     .child(self.render_connection_status())
+                    .child(self.render_notification_button(cx))
                     .child(icon_button(
                         "refresh",
                         "↻",
@@ -669,74 +1391,205 @@ impl QuakerApp {
             ))
     }
 
-    fn render_messages(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_notification_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let unread = self.unread_notifications;
+        let icon_color = if self.notifications_open { TEXT } else { MUTED };
         div()
+            .id("notifications-toggle")
+            .tab_index(0)
+            .focus(|style| style.border_1().border_color(rgb(ACCENT)))
+            .h(px(28.))
+            .w(if unread > 0 { px(48.) } else { px(28.) })
             .flex()
-            .flex_col()
-            .when_some(self.error.clone(), |container, error| {
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .rounded_md()
+            .cursor_pointer()
+            .text_color(rgb(icon_color))
+            .bg(if self.notifications_open {
+                with_opacity(ACCENT, 0.2)
+            } else {
+                hsla(0., 0., 0., 0.)
+            })
+            .hover(|style| style.bg(with_opacity(MUTED, 0.1)).text_color(rgb(TEXT)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.notifications_open = !this.notifications_open;
+                if this.notifications_open {
+                    this.unread_notifications = 0;
+                }
+                cx.notify();
+            }))
+            .child(
+                svg()
+                    .path("icons/bell.svg")
+                    .w(px(16.))
+                    .h(px(16.))
+                    .text_color(rgb(icon_color)),
+            )
+            .when(unread > 0, |container| {
                 container.child(
                     div()
+                        .min_w(px(16.))
+                        .h(px(16.))
+                        .px_1()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .gap_4()
-                        .px_6()
-                        .py_3()
-                        .bg(with_opacity(DANGER, 0.08))
-                        .border_b_1()
-                        .border_color(with_opacity(DANGER, 0.2))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .w(px(20.))
-                                        .h(px(20.))
-                                        .rounded_full()
-                                        .bg(with_opacity(DANGER, 0.15))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_sm()
-                                        .text_color(rgb(DANGER))
-                                        .child("!"),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(rgb(DANGER))
-                                        .child(format!("{} · {}", error.code, error.message)),
-                                ),
-                        )
-                        .when(error.transport, |container| {
-                            container.child(secondary_button(
-                                "error-reconnect",
-                                "重连".into(),
-                                !self.list_loading,
-                                cx.listener(|this, _, _, cx| this.refresh(cx)),
-                            ))
-                        }),
-                )
-            })
-            .when_some(self.notice.clone(), |container, notice| {
-                container.child(
-                    div()
-                        .px_6()
-                        .py_2()
-                        .bg(with_opacity(ACCENT, 0.08))
-                        .border_b_1()
-                        .border_color(with_opacity(ACCENT, 0.15))
-                        .text_sm()
-                        .text_color(rgb(ACCENT))
-                        .child(notice),
+                        .justify_center()
+                        .rounded_full()
+                        .bg(rgb(DANGER))
+                        .text_xs()
+                        .text_color(rgb(WHITE))
+                        .child(unread.to_string()),
                 )
             })
     }
 
+    fn render_notifications(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id("notification-card")
+            .absolute()
+            .top(px(52.))
+            .right(px(12.))
+            .w(px(420.))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .p_3()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("通知记录"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(format!("{} 条", self.notifications.len())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(secondary_button(
+                                "clear-notifications",
+                                "清空".into(),
+                                !self.notifications.is_empty(),
+                                cx.listener(|this, _, _, cx| {
+                                    this.notifications.clear();
+                                    this.unread_notifications = 0;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(icon_button(
+                                "close-notifications",
+                                "×",
+                                true,
+                                cx.listener(|this, _, _, cx| {
+                                    this.notifications_open = false;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("notification-list")
+                    .max_h(px(360.))
+                    .overflow_y_scroll()
+                    .p_2()
+                    .when(self.notifications.is_empty(), |container| {
+                        container.child(
+                            div()
+                                .p_6()
+                                .text_center()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .child("暂无通知"),
+                        )
+                    })
+                    .children(self.notifications.iter().rev().map(|notification| {
+                        let color = match notification.kind {
+                            NotificationKind::Info => ACCENT,
+                            NotificationKind::Error => DANGER,
+                        };
+                        let icon = match notification.kind {
+                            NotificationKind::Info => "i",
+                            NotificationKind::Error => "!",
+                        };
+                        div()
+                            .id(("notification", notification.id))
+                            .flex()
+                            .items_start()
+                            .gap_3()
+                            .p_3()
+                            .mb_1()
+                            .rounded_md()
+                            .bg(rgb(SURFACE))
+                            .child(
+                                div()
+                                    .w(px(20.))
+                                    .h(px(20.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .bg(with_opacity(color, 0.15))
+                                    .text_sm()
+                                    .text_color(rgb(color))
+                                    .child(icon),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .py_0p5()
+                                    .text_sm()
+                                    .text_color(rgb(TEXT))
+                                    .child(notification.message.clone()),
+                            )
+                    })),
+            )
+            .when(
+                self.error.as_ref().is_some_and(|error| error.transport),
+                |container| {
+                    container.child(div().p_3().border_t_1().border_color(rgb(BORDER)).child(
+                        secondary_button(
+                            "notification-reconnect",
+                            "重连".into(),
+                            !self.list_loading,
+                            cx.listener(|this, _, _, cx| this.refresh(cx)),
+                        ),
+                    ))
+                },
+            )
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let importing = self.pending.contains("import");
+        let importing =
+            self.pending.contains("import") || self.pending.contains("directory-picker");
         div()
             .w(px(320.))
             .flex_none()
@@ -759,66 +1612,60 @@ impl QuakerApp {
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(TEXT))
-                            .child("项目和文件"),
+                            .child("项目"),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(format!("{} 个项目", self.projects.len())),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_3()
-                    .bg(rgb(SURFACE))
-                    .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .child(self.import_input.clone())
-                    .child(
-                        div()
                             .flex()
+                            .items_center()
                             .gap_2()
-                            .child(primary_button(
-                                "import-project",
-                                if importing {
-                                    "打开中…"
-                                } else {
-                                    "打开项目"
-                                }
-                                .into(),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(format!("{} 个项目", self.projects.len())),
+                            )
+                            .child(icon_button(
+                                "project-actions",
+                                "+",
                                 !importing,
-                                cx.listener(|this, _, _, cx| this.import_project(false, cx)),
-                            ))
-                            .child(secondary_button(
-                                "scan-project-group",
-                                if importing {
-                                    "扫描中…"
-                                } else {
-                                    "扫描项目组"
-                                }
-                                .into(),
-                                !importing,
-                                cx.listener(|this, _, _, cx| this.import_project(true, cx)),
+                                cx.listener(|this, _, _, cx| {
+                                    this.add_menu_open = !this.add_menu_open;
+                                    this.project_menu = None;
+                                    cx.notify();
+                                }),
                             )),
                     ),
             )
+            .when(self.scan_in_progress, |container| {
+                container.child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .text_xs()
+                        .text_color(rgb(ACCENT))
+                        .child("正在扫描项目组…"),
+                )
+            })
+            .when(!self.scan_warnings.is_empty(), |container| {
+                container.child(self.render_scan_warnings(cx))
+            })
             .child(
                 div()
                     .id("project-list")
+                    .track_focus(&self.tree_focus)
+                    .on_key_down(cx.listener(Self::on_tree_key))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .p_2()
+                    .focus(|style| style.border_1().border_color(rgb(ACCENT)))
                     .when(
                         self.projects.is_empty() && self.groups.is_empty() && !self.list_loading,
                         |container| {
                             container.child(empty_state(
                                 "暂无项目",
-                                "打开单个项目，或扫描父目录以创建项目组。",
+                                "使用右侧“打开项目”按钮选择本地目录。",
                             ))
                         },
                     )
@@ -834,13 +1681,128 @@ impl QuakerApp {
                                     group.projects.iter().any(|member| member.id == project.id)
                                 })
                             })
-                            .map(|project| self.render_project(project, cx)),
+                            .map(|project| self.render_project(project, None, cx)),
                     ),
             )
+            .when(self.member_mode, |container| {
+                container.child(self.render_member_panel(cx))
+            })
+    }
+
+    fn render_scan_warnings(&self, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .p_2()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .id("toggle-scan-warnings")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .p_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(rgb(WARNING))
+                    .hover(|style| style.bg(with_opacity(WARNING, 0.1)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.warnings_open = !this.warnings_open;
+                        cx.notify();
+                    }))
+                    .child(if self.warnings_open { "⌄" } else { "›" })
+                    .child(format!("扫描警告（{}）", self.scan_warnings.len())),
+            )
+            .when(self.warnings_open, |container| {
+                container.children(self.scan_warnings.iter().map(|warning| {
+                    div()
+                        .p_2()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(format!("{} · {}", warning.path, warning.message))
+                }))
+            })
+    }
+
+    fn render_member_panel(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let pending = self.pending.contains("members");
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(SURFACE))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(format!("已选 {} 个", self.member_selected.len())),
+                    )
+                    .child(secondary_button(
+                        "cancel-members",
+                        "取消".into(),
+                        !pending,
+                        cx.listener(|this, _, _, cx| this.cancel_member_mode(cx)),
+                    )),
+            )
+            .child(
+                div()
+                    .id("member-group-list")
+                    .max_h(px(112.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(self.groups.iter().map(|group| {
+                        let selected = self.member_target_group_id.as_deref() == Some(&group.id);
+                        let id = group.id.clone();
+                        div()
+                            .id(SharedString::from(format!("member-group-{}", group.id)))
+                            .p_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if selected {
+                                with_opacity(ACCENT, 0.2)
+                            } else {
+                                hsla(0., 0., 0., 0.)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.member_target_group_id = Some(id.clone());
+                                cx.notify();
+                            }))
+                            .child(group.name.clone())
+                    })),
+            )
+            .child(secondary_button(
+                "add-selected-to-group",
+                "加入项目组".into(),
+                !pending
+                    && !self.member_selected.is_empty()
+                    && self.member_target_group_id.is_some(),
+                cx.listener(|this, _, _, cx| this.submit_members(false, cx)),
+            ))
+            .child(self.new_group_input.clone())
+            .child(primary_button(
+                "create-group-with-members",
+                "新建并加入".into(),
+                !pending && !self.member_selected.is_empty(),
+                cx.listener(|this, _, _, cx| this.submit_members(true, cx)),
+            ))
     }
 
     fn render_group(&self, group: &Group, cx: &mut Context<Self>) -> gpui::Div {
         let collapsed = self.collapsed_groups.contains(&group.id);
+        let cursor = self.is_tree_cursor(&TreeItem::Group(group.id.clone()));
         let id = group.id.clone();
         div()
             .flex()
@@ -859,6 +1821,12 @@ impl QuakerApp {
                     .text_sm()
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(rgb(TEXT))
+                    .border_1()
+                    .border_color(if cursor {
+                        rgb(ACCENT).into()
+                    } else {
+                        hsla(0., 0., 0., 0.)
+                    })
                     .hover(|style| style.bg(with_opacity(MUTED, 0.1)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.collapsed_groups.remove(&id) {
@@ -883,15 +1851,34 @@ impl QuakerApp {
                     group
                         .projects
                         .iter()
-                        .map(|project| self.render_project(project, cx)),
+                        .map(|project| self.render_project(project, Some(&group.id), cx)),
                 )
             })
     }
 
-    fn render_project(&self, project: &Project, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_project(
+        &self,
+        project: &Project,
+        group_id: Option<&String>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let selected = self.selected_project_id.as_deref() == Some(project.id.as_str());
         let project_id = project.id.clone();
         let color = project_color(&project.id);
+        let collapsed = self.collapsed_projects.contains(&project.id);
+        let cursor = self.is_tree_cursor(&TreeItem::Project(project.id.clone()));
+        let checked = self.member_selected.contains(&project.id);
+        let already_joined = self
+            .member_target_group_id
+            .as_ref()
+            .is_some_and(|group_id| {
+                self.groups.iter().any(|group| {
+                    &group.id == group_id
+                        && group.projects.iter().any(|member| member.id == project.id)
+                })
+            });
+        let menu_group_id = group_id.cloned();
+        let menu_project_id = project.id.clone();
         div()
             .flex()
             .flex_col()
@@ -906,6 +1893,12 @@ impl QuakerApp {
                     .py_2()
                     .rounded_md()
                     .cursor_pointer()
+                    .border_1()
+                    .border_color(if selected || cursor {
+                        rgb(ACCENT).into()
+                    } else {
+                        hsla(0., 0., 0., 0.)
+                    })
                     .bg(if selected {
                         with_opacity(ACCENT, 0.2)
                     } else {
@@ -915,6 +1908,15 @@ impl QuakerApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_project(project_id.clone(), cx);
                     }))
+                    .when(self.member_mode, |container| {
+                        container.child(
+                            div()
+                                .w(px(20.))
+                                .text_sm()
+                                .text_color(if checked { rgb(ACCENT) } else { rgb(MUTED) })
+                                .child(if checked { "■" } else { "□" }),
+                        )
+                    })
                     .child(
                         div()
                             .w(px(28.))
@@ -933,6 +1935,7 @@ impl QuakerApp {
                     .child(
                         div()
                             .min_w_0()
+                            .flex_1()
                             .flex()
                             .flex_col()
                             .gap_0p5()
@@ -943,79 +1946,306 @@ impl QuakerApp {
                                     .text_color(rgb(TEXT))
                                     .child(project.name.clone()),
                             )
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(
+                                if already_joined {
+                                    format!("{} · 已加入", project.kind)
+                                } else {
+                                    format!("{} · {}", project.kind, project.path)
+                                },
+                            )),
+                    )
+                    .when(!self.member_mode, |container| {
+                        container.child(icon_button(
+                            SharedString::from(format!("project-menu-{}", project.id)),
+                            "⋯",
+                            true,
+                            cx.listener(move |this, _, _, cx| {
+                                this.project_menu =
+                                    Some((menu_project_id.clone(), menu_group_id.clone()));
+                                this.add_menu_open = false;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ))
+                    }),
+            )
+            .when(!collapsed && !self.member_mode, |container| {
+                container.children(project.targets.iter().filter_map(|target| {
+                    let config = self
+                        .configs
+                        .iter()
+                        .find(|config| config.id == target.config_id)?;
+                    let selected = self.selected_config_id.as_deref() == Some(config.id.as_str());
+                    let cursor = self.is_tree_cursor(&TreeItem::Config(config.id.clone()));
+                    let id = config.id.clone();
+                    let status_color = config
+                        .current_run
+                        .as_ref()
+                        .map(|run| status_indicator_color(&run.status))
+                        .unwrap_or(MUTED);
+                    let status = if !self.connected && config.current_run.is_some() {
+                        "待确认".to_string()
+                    } else {
+                        config
+                            .current_run
+                            .as_ref()
+                            .map(|run| status_label(&run.status))
+                            .unwrap_or_else(|| "未启动".into())
+                    };
+                    Some(
+                        div()
+                            .id(SharedString::from(format!("config-{}", config.id)))
+                            .ml(px(38.))
+                            .mr_2()
+                            .min_h(px(28.))
+                            .pl_3()
+                            .pr_2()
+                            .py_1()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(if selected || cursor {
+                                rgb(ACCENT).into()
+                            } else {
+                                hsla(0., 0., 0., 0.)
+                            })
+                            .bg(if selected {
+                                with_opacity(ACCENT, 0.2)
+                            } else {
+                                hsla(0., 0., 0., 0.)
+                            })
+                            .hover(|style| style.bg(with_opacity(MUTED, 0.1)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_config(id.clone(), cx);
+                            }))
+                            .child(div().text_xs().text_color(rgb(MUTED)).child("◇"))
                             .child(
                                 div()
+                                    .flex_1()
                                     .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .child(format!("{} · {}", project.kind, project.path)),
-                            ),
-                    ),
+                                    .text_color(if selected { rgb(TEXT) } else { rgb(MUTED) })
+                                    .child(target.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(6.))
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(rgb(status_color)),
+                            )
+                            .child(div().text_xs().text_color(rgb(status_color)).child(status)),
+                    )
+                }))
+            })
+    }
+
+    fn render_add_menu(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id("add-menu")
+            .absolute()
+            .left(px(240.))
+            .top(px(52.))
+            .w(px(220.))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .shadow_lg()
+            .child(menu_item(
+                "menu-open-project",
+                "打开项目",
+                cx.listener(|this, _, _, cx| {
+                    this.add_menu_open = false;
+                    this.open_project(cx);
+                }),
+            ))
+            .child(menu_item(
+                "menu-scan-group",
+                "扫描项目组",
+                cx.listener(|this, _, _, cx| {
+                    this.add_menu_open = false;
+                    this.choose_directory(true, cx);
+                }),
+            ))
+            .child(menu_item(
+                "menu-manage-members",
+                "管理成员",
+                cx.listener(|this, _, window, cx| {
+                    this.start_member_mode(window, cx);
+                }),
+            ))
+    }
+
+    fn render_project_menu(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let (project_id, group_id) = self.project_menu.clone().unwrap();
+        let project = self
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)
+            .cloned()
+            .unwrap();
+        let path = project.path.clone();
+        div()
+            .id("project-menu")
+            .absolute()
+            .left(px(240.))
+            .top(px(140.))
+            .w(px(300.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .shadow_lg()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(project.name.clone()),
             )
-            .children(project.targets.iter().filter_map(|target| {
-                let config = self
-                    .configs
-                    .iter()
-                    .find(|config| config.id == target.config_id)?;
-                let selected = self.selected_config_id.as_deref() == Some(config.id.as_str());
-                let id = config.id.clone();
-                let status_color = config
-                    .current_run
-                    .as_ref()
-                    .map(|run| status_indicator_color(&run.status))
-                    .unwrap_or(MUTED);
-                Some(
-                    div()
-                        .id(SharedString::from(format!("config-{}", config.id)))
-                        .ml(px(38.))
-                        .mr_2()
-                        .h(px(28.))
-                        .pl_3()
-                        .pr_2()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .bg(if selected {
-                            with_opacity(ACCENT, 0.2)
-                        } else {
-                            hsla(0., 0., 0., 0.)
-                        })
-                        .hover(|style| style.bg(with_opacity(MUTED, 0.1)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_config(id.clone(), cx);
-                        }))
-                        .child(div().text_xs().text_color(rgb(MUTED)).child("◇"))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(if selected { rgb(TEXT) } else { rgb(MUTED) })
-                                .child(target.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .ml_auto()
-                                .w(px(6.))
-                                .h(px(6.))
-                                .rounded_full()
-                                .bg(rgb(status_color)),
-                        ),
-                )
-            }))
+            .child(
+                div()
+                    .text_xs()
+                    .font_family("monospace")
+                    .text_color(rgb(MUTED))
+                    .child(project.path.clone()),
+            )
+            .child(menu_item(
+                "copy-project-path",
+                "复制源码路径",
+                cx.listener(move |this, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+                    this.project_menu = None;
+                    this.set_notice("源码路径已复制");
+                    cx.notify();
+                }),
+            ))
+            .when_some(group_id, |container, group_id| {
+                container.child(menu_item(
+                    "remove-project-from-group",
+                    "移出此组",
+                    cx.listener(move |this, _, _, cx| {
+                        this.remove_confirmation = Some((group_id.clone(), project_id.clone()));
+                        this.project_menu = None;
+                        cx.notify();
+                    }),
+                ))
+            })
+    }
+
+    fn render_remove_confirmation(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let (group_id, project_id) = self.remove_confirmation.clone().unwrap();
+        let group_name = self
+            .groups
+            .iter()
+            .find(|group| group.id == group_id)
+            .map(|group| group.name.clone())
+            .unwrap_or_default();
+        let project_name = self
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)
+            .map(|project| project.name.clone())
+            .unwrap_or_default();
+        div()
+            .id("remove-member-confirmation")
+            .absolute()
+            .right(px(80.))
+            .top(px(180.))
+            .w(px(360.))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_4()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .shadow_lg()
+            .child(
+                div()
+                    .text_base()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("移出项目组"),
+            )
+            .child(div().text_sm().text_color(rgb(MUTED)).child(format!(
+                "将“{project_name}”从“{group_name}”移出。源码、配置和运行历史会保留。"
+            )))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(secondary_button(
+                        "cancel-remove-member",
+                        "取消".into(),
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.remove_confirmation = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(danger_button(
+                        "confirm-remove-member",
+                        "移出此组".into(),
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.remove_member(cx);
+                        }),
+                    )),
+            )
     }
 
     fn render_detail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(config) = self.selected_config().cloned() else {
-            return div().flex_1().min_w_0().bg(rgb(BACKGROUND));
+            let opening =
+                self.pending.contains("directory-picker") || self.pending.contains("import");
+            return div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(BACKGROUND))
+                .child(primary_button(
+                    "open-project",
+                    if opening {
+                        "打开中…"
+                    } else {
+                        "打开项目"
+                    }
+                    .into(),
+                    !opening,
+                    cx.listener(|this, _, _, cx| this.open_project(cx)),
+                ));
         };
         let starting = self.is_pending("start", &config.id);
         let stopping = self.is_pending("stop", &config.id);
-        let saving = self.is_pending("configure", &config.id);
-        let active_run = config.current_run.clone();
-        let status = active_run
+        let editor_key = self.active_editor_key();
+        let saving = editor_key
             .as_ref()
-            .map(|run| status_label(&run.status))
-            .unwrap_or_else(|| "未启动".into());
+            .is_some_and(|key| self.pending.contains(&format!("configure:{key}")));
+        let draft = editor_key.as_ref().and_then(|key| self.drafts.get(key));
+        let draft_dirty = draft.is_some_and(|draft| draft.dirty);
+        let active_run = config.current_run.clone();
+        let status = if !self.connected && active_run.is_some() {
+            "待确认".into()
+        } else {
+            active_run
+                .as_ref()
+                .map(|run| status_label(&run.status))
+                .unwrap_or_else(|| "未启动".into())
+        };
         let project = self
             .projects
             .iter()
@@ -1100,106 +2330,268 @@ impl QuakerApp {
                         "start-config",
                         if starting {
                             "构建中…"
+                        } else if draft_dirty {
+                            "保存并启动"
                         } else {
-                            "构建并启动"
+                            "启动"
                         }
                         .into(),
-                        active_run.is_none() && !starting && !stopping,
+                        self.connected && active_run.is_none() && !starting && !stopping && !saving,
                         cx.listener(|this, _, _, cx| this.start_selected(cx)),
                     ))
                     .child(danger_button(
                         "stop-config",
                         if stopping { "停止中…" } else { "停止" }.into(),
-                        active_run.is_some() && !stopping && !starting,
+                        self.connected
+                            && active_run
+                                .as_ref()
+                                .is_some_and(|run| run.status != "unknown")
+                            && !stopping
+                            && !starting,
                         cx.listener(|this, _, _, cx| this.stop_selected(cx)),
                     )),
             )
+            .child(self.render_argument_editor(cx))
+            .child(self.render_history_and_logs(cx))
+    }
+
+    fn render_argument_editor(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let editor_key = self.active_editor_key();
+        let saving = editor_key
+            .as_ref()
+            .is_some_and(|key| self.pending.contains(&format!("configure:{key}")));
+        let loading = editor_key
+            .as_ref()
+            .is_some_and(|key| self.pending.contains(&format!("settings:{key}")));
+        let draft = editor_key.as_ref().and_then(|key| self.drafts.get(key));
+        let inputs = draft.map(|draft| draft.inputs.clone()).unwrap_or_default();
+        let inherit = draft.is_some_and(|draft| draft.inherit);
+        let dirty = draft.is_some_and(|draft| draft.dirty);
+        let config = self.selected_config().unwrap();
+        let source = match config.args_source.as_str() {
+            "target" => "自定义入口",
+            "project" => "继承项目",
+            "type" => "继承类型默认",
+            _ => "内置默认",
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .pt_4()
+            .border_t_1()
+            .border_color(rgb(BORDER))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .pt_4()
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT))
-                                    .child("启动参数"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .child("每项对应一个 argv 元素"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(secondary_button(
-                                "add-argument",
-                                "添加".into(),
-                                true,
-                                cx.listener(|this, _, _, cx| this.add_argument(cx)),
-                            ))
-                            .child(primary_button(
-                                "save-arguments",
-                                if saving { "保存中…" } else { "保存" }.into(),
-                                !saving,
-                                cx.listener(|this, _, _, cx| this.save_arguments(cx)),
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .id("argument-list")
-                    .max_h(px(140.))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .when(self.arg_inputs.is_empty(), |container| {
-                        container.child(
-                            div()
-                                .py_3()
-                                .text_sm()
-                                .text_color(rgb(MUTED))
-                                .child("无启动参数"),
-                        )
-                    })
-                    .children(self.arg_inputs.iter().enumerate().map(|(index, input)| {
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
                             .child(
                                 div()
-                                    .w(px(24.))
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .child(format!("{}", index + 1)),
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("启动参数"),
                             )
-                            .child(div().flex_1().child(input.clone()))
-                            .child(icon_button(
-                                SharedString::from(format!("remove-argument-{index}")),
-                                "×",
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if dirty { rgb(WARNING) } else { rgb(MUTED) })
+                                    .child(if dirty { "未保存" } else { "已保存" }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(choice_button(
+                                "scope-type",
+                                "类型默认",
+                                self.editor_scope == EditorScope::Type,
                                 true,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.remove_argument(index, cx);
+                                cx.listener(|this, _, _, cx| {
+                                    this.set_editor_scope(EditorScope::Type, cx)
                                 }),
                             ))
-                    })),
+                            .child(choice_button(
+                                "scope-project",
+                                "项目",
+                                self.editor_scope == EditorScope::Project,
+                                true,
+                                cx.listener(|this, _, _, cx| {
+                                    this.set_editor_scope(EditorScope::Project, cx)
+                                }),
+                            ))
+                            .child(choice_button(
+                                "scope-target",
+                                "启动入口",
+                                self.editor_scope == EditorScope::Target,
+                                true,
+                                cx.listener(|this, _, _, cx| {
+                                    this.set_editor_scope(EditorScope::Target, cx)
+                                }),
+                            )),
+                    ),
             )
-            .child(self.render_history_and_logs(cx))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!("来源：{source} · 每项对应一个 argv 元素")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .when(dirty, |container| {
+                                container.child(secondary_button(
+                                    "discard-arguments",
+                                    "放弃草稿".into(),
+                                    !saving,
+                                    cx.listener(|this, _, _, cx| this.discard_active_draft(cx)),
+                                ))
+                            })
+                            .when(
+                                self.editor_scope != EditorScope::Type && draft.is_some(),
+                                |container| {
+                                    container.child(secondary_button(
+                                        "toggle-inheritance",
+                                        if inherit { "自定义" } else { "恢复继承" }.into(),
+                                        !saving,
+                                        cx.listener(|this, _, _, cx| this.toggle_inheritance(cx)),
+                                    ))
+                                },
+                            )
+                            .child(secondary_button(
+                                "add-argument",
+                                "添加".into(),
+                                !saving && draft.is_some() && !inherit,
+                                cx.listener(|this, _, _, cx| this.add_argument(cx)),
+                            ))
+                            .child(primary_button(
+                                "save-arguments",
+                                if saving { "保存中…" } else { "保存" }.into(),
+                                !saving && draft.is_some(),
+                                cx.listener(|this, _, _, cx| this.save_arguments(false, cx)),
+                            )),
+                    ),
+            )
+            .when(self.editor_scope == EditorScope::Type, |container| {
+                container.child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .children(["maven", "cargo", "node"].map(|kind| {
+                            choice_button(
+                                SharedString::from(format!("argument-kind-{kind}")),
+                                kind,
+                                self.editor_kind == kind,
+                                true,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.set_editor_kind(kind.into(), cx)
+                                }),
+                            )
+                        })),
+                )
+            })
+            .when(
+                config.kind == "maven" && config.args_source == "default",
+                |container| {
+                    container.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("启动时读取已有 JDock 应用参数；JVM 参数与应用参数分别处理。"),
+                    )
+                },
+            )
+            .when(loading, |container| {
+                container.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child("正在读取参数…"),
+                )
+            })
+            .when(inherit && !loading, |container| {
+                container.child(
+                    div()
+                        .id("inherited-arguments")
+                        .max_h(px(140.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child("当前继承上层；最终采用参数："),
+                        )
+                        .when(config.args.is_empty(), |container| {
+                            container.child(div().text_sm().text_color(rgb(MUTED)).child("无参数"))
+                        })
+                        .children(config.args.iter().enumerate().map(|(index, arg)| {
+                            div()
+                                .text_sm()
+                                .font_family("monospace")
+                                .text_color(rgb(TEXT))
+                                .child(format!("{}  {}", index + 1, arg))
+                        })),
+                )
+            })
+            .when(!inherit && !loading, |container| {
+                container.child(
+                    div()
+                        .id("argument-list")
+                        .max_h(px(140.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .when(inputs.is_empty() && draft.is_some(), |container| {
+                            container.child(
+                                div()
+                                    .py_3()
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .child("自定义为空（0 个参数）"),
+                            )
+                        })
+                        .children(inputs.iter().enumerate().map(|(index, input)| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w(px(24.))
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child(format!("{}", index + 1)),
+                                )
+                                .child(div().flex_1().child(input.clone()))
+                                .child(icon_button(
+                                    SharedString::from(format!("remove-argument-{index}")),
+                                    "×",
+                                    true,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.remove_argument(index, cx);
+                                    }),
+                                ))
+                        })),
+                )
+            })
     }
 
     fn render_history_and_logs(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1278,6 +2670,8 @@ impl QuakerApp {
                                 let status_color = status_indicator_color(&run.status);
                                 div()
                                     .id(SharedString::from(format!("run-{}", run.id)))
+                                    .tab_index(0)
+                                    .focus(|style| style.border_1().border_color(rgb(ACCENT)))
                                     .flex()
                                     .flex_col()
                                     .gap_1()
@@ -1359,6 +2753,10 @@ impl QuakerApp {
                                                 "stream-{}",
                                                 stream.as_str()
                                             )))
+                                            .tab_index(0)
+                                            .focus(|style| {
+                                                style.border_1().border_color(rgb(ACCENT))
+                                            })
                                             .px_3()
                                             .py_1()
                                             .rounded_sm()
@@ -1398,7 +2796,12 @@ impl QuakerApp {
                                 .text_color(rgb(MUTED))
                                 .border_b_1()
                                 .border_color(rgb(BORDER))
-                                .child(format!("{} · {}", run.id, run.status)),
+                                .child(format!(
+                                    "{} · {} · {}",
+                                    run.id,
+                                    status_label(&run.status),
+                                    run.detail
+                                )),
                         )
                     })
                     .when(
@@ -1411,7 +2814,7 @@ impl QuakerApp {
                                     .text_xs()
                                     .text_color(rgb(WARNING))
                                     .bg(with_opacity(WARNING, 0.1))
-                                    .child("仅显示最近 64 KiB"),
+                                    .child("仅显示末尾 64 KiB"),
                             )
                         },
                     )
@@ -1439,7 +2842,7 @@ impl QuakerApp {
                             )
                             .when_some(self.logs.clone(), |container, logs| {
                                 if logs.text.is_empty() {
-                                    container.child("暂无输出")
+                                    container.child("此流暂无输出")
                                 } else {
                                     container.child(logs.text)
                                 }
@@ -1461,6 +2864,9 @@ impl Render for QuakerApp {
         let inner_radius = (radius - border_width).max(px(0.));
         div()
             .size_full()
+            .track_focus(&self.tree_focus)
+            .on_action(cx.listener(|_, _: &Tab, window, _| window.focus_next()))
+            .on_action(cx.listener(|_, _: &TabPrev, window, _| window.focus_prev()))
             .rounded(radius)
             .overflow_hidden()
             .flex()
@@ -1470,7 +2876,6 @@ impl Render for QuakerApp {
             .border(border_width)
             .border_color(rgb(BORDER))
             .child(self.render_header(cx).rounded_t(inner_radius))
-            .child(self.render_messages(cx))
             .child(
                 div()
                     .flex_1()
@@ -1479,6 +2884,18 @@ impl Render for QuakerApp {
                     .child(self.render_sidebar(cx).rounded_bl(inner_radius))
                     .child(self.render_detail(cx)),
             )
+            .when(self.add_menu_open, |container| {
+                container.child(self.render_add_menu(cx))
+            })
+            .when(self.project_menu.is_some(), |container| {
+                container.child(self.render_project_menu(cx))
+            })
+            .when(self.remove_confirmation.is_some(), |container| {
+                container.child(self.render_remove_confirmation(cx))
+            })
+            .when(self.notifications_open, |container| {
+                container.child(self.render_notifications(cx))
+            })
     }
 }
 
@@ -1519,6 +2936,57 @@ fn window_control_button(
         .child(icon)
 }
 
+fn menu_item(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .w_full()
+        .p_2()
+        .rounded_md()
+        .cursor_pointer()
+        .text_sm()
+        .text_color(rgb(TEXT))
+        .tab_index(0)
+        .focus(|style| style.border_1().border_color(rgb(ACCENT)))
+        .hover(|style| style.bg(with_opacity(MUTED, 0.1)))
+        .on_click(on_click)
+        .child(label)
+}
+
+fn choice_button(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    selected: bool,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .text_xs()
+        .text_color(if selected { rgb(TEXT) } else { rgb(MUTED) })
+        .bg(if selected {
+            with_opacity(ACCENT, 0.2)
+        } else {
+            hsla(0., 0., 0., 0.)
+        })
+        .tab_index(0)
+        .focus(|style| style.border_1().border_color(rgb(ACCENT)))
+        .when(enabled, |container| {
+            container
+                .cursor_pointer()
+                .on_click(on_click)
+                .hover(|style| style.bg(with_opacity(MUTED, 0.1)))
+        })
+        .when(!enabled, |container| container.opacity(0.5))
+        .child(label)
+}
+
 fn primary_button(
     id: impl Into<ElementId>,
     label: SharedString,
@@ -1527,6 +2995,8 @@ fn primary_button(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .tab_index(0)
+        .focus(|style| style.border_1().border_color(rgb(ACCENT)))
         .flex_none()
         .px_4()
         .py_2()
@@ -1554,6 +3024,8 @@ fn secondary_button(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .tab_index(0)
+        .focus(|style| style.border_1().border_color(rgb(ACCENT)))
         .flex_none()
         .px_4()
         .py_2()
@@ -1586,6 +3058,8 @@ fn danger_button(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .tab_index(0)
+        .focus(|style| style.border_1().border_color(rgb(ACCENT)))
         .flex_none()
         .px_4()
         .py_2()
@@ -1613,6 +3087,8 @@ fn icon_button(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .tab_index(0)
+        .focus(|style| style.border_1().border_color(rgb(ACCENT)))
         .flex()
         .items_center()
         .justify_center()

@@ -20,6 +20,7 @@ pub struct Config {
     pub id: String,
     pub project_id: String,
     pub kind: String,
+    pub args_source: String,
     pub name: String,
     pub root: String,
     pub package: String,
@@ -48,6 +49,24 @@ pub struct Group {
     pub id: String,
     pub name: String,
     pub projects: Vec<Project>,
+    #[serde(default)]
+    pub warnings: Vec<ScanWarning>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ScanWarning {
+    pub path: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct TypeSettings {
+    pub args: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProjectSettings {
+    pub args: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -168,6 +187,66 @@ impl IpcClient {
         self.call("groups", json!({}))
     }
 
+    pub fn scan_group(&self, path: String) -> Result<Group, IpcError> {
+        self.call("scan_group", json!({ "path": path }))
+    }
+
+    pub fn create_group(&self, name: String, project_ids: Vec<String>) -> Result<Group, IpcError> {
+        self.call(
+            "create_group",
+            json!({ "name": name, "project_ids": project_ids }),
+        )
+    }
+
+    pub fn add_to_group(
+        &self,
+        group_id: String,
+        project_ids: Vec<String>,
+    ) -> Result<Group, IpcError> {
+        self.call(
+            "add_to_group",
+            json!({ "group_id": group_id, "project_ids": project_ids }),
+        )
+    }
+
+    pub fn remove_from_group(
+        &self,
+        group_id: String,
+        project_ids: Vec<String>,
+    ) -> Result<Group, IpcError> {
+        self.call(
+            "remove_from_group",
+            json!({ "group_id": group_id, "project_ids": project_ids }),
+        )
+    }
+
+    pub fn type_settings(&self, kind: String) -> Result<TypeSettings, IpcError> {
+        self.call("type_settings", json!({ "kind": kind }))
+    }
+
+    pub fn type_configure(
+        &self,
+        kind: String,
+        args: Vec<String>,
+    ) -> Result<TypeSettings, IpcError> {
+        self.call("type_configure", json!({ "kind": kind, "args": args }))
+    }
+
+    pub fn project_settings(&self, project_id: String) -> Result<ProjectSettings, IpcError> {
+        self.call("project_settings", json!({ "project_id": project_id }))
+    }
+
+    pub fn project_configure(
+        &self,
+        project_id: String,
+        args: Option<Vec<String>>,
+    ) -> Result<ProjectSettings, IpcError> {
+        self.call(
+            "project_configure",
+            json!({ "project_id": project_id, "args": args }),
+        )
+    }
+
     pub fn import(&self, path: String) -> Result<Vec<Config>, IpcError> {
         match fs::metadata(&path) {
             Ok(metadata) if metadata.is_dir() => {}
@@ -189,11 +268,11 @@ impl IpcClient {
         self.call("import", json!({ "path": path }))
     }
 
-    pub fn scan_group(&self, path: String) -> Result<Group, IpcError> {
-        self.call("scan_group", json!({ "path": path }))
-    }
-
-    pub fn configure(&self, config_id: String, args: Vec<String>) -> Result<Config, IpcError> {
+    pub fn configure(
+        &self,
+        config_id: String,
+        args: Option<Vec<String>>,
+    ) -> Result<Config, IpcError> {
         self.call("configure", json!({ "config_id": config_id, "args": args }))
     }
 

@@ -1,14 +1,14 @@
 //! Adapted from Zed's GPUI 0.2.2 `examples/input.rs` for Quaker's editable
-//! project path and argument fields. See `licenses/gpui-input-APACHE-2.0.txt`.
+//! argument fields. See `licenses/gpui-input-APACHE-2.0.txt`.
 
 use std::ops::Range;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
-    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, hsla,
-    point, prelude::*, px, relative, rgb, rgba, size,
+    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
+    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
+    fill, hsla, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -31,6 +31,8 @@ actions!(
     ]
 );
 
+pub struct InputChanged;
+
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
@@ -46,7 +48,7 @@ pub struct TextInput {
 impl TextInput {
     pub fn new(cx: &mut Context<Self>, content: &str, placeholder: &str) -> Self {
         Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle().tab_index(0).tab_stop(true),
             content: content.to_string().into(),
             placeholder: placeholder.to_string().into(),
             selected_range: content.len()..content.len(),
@@ -314,6 +316,7 @@ impl EntityInputHandler for TextInput {
                 .into();
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.marked_range.take();
+        cx.emit(InputChanged);
         cx.notify();
     }
 
@@ -342,6 +345,7 @@ impl EntityInputHandler for TextInput {
             .map(|selected| self.range_from_utf16(selected))
             .map(|selected| range.start + selected.start..range.start + selected.end)
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        cx.emit(InputChanged);
         cx.notify();
     }
 
@@ -550,6 +554,8 @@ impl Element for TextElement {
         });
     }
 }
+
+impl EventEmitter<InputChanged> for TextInput {}
 
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
