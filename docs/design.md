@@ -47,9 +47,14 @@ flowchart LR
 
 ## 项目、配置与运行记录
 
+目录管理以「项目组 → 源码项目 → 启动入口」为主线。项目组可由扫描父目录生成，也可多选已登记项目建立。组成员引用项目 ID；同一项目在不同组内共享参数、运行状态和历史。源码项目按规范化包目录与适配器类型识别，一个包可有多个可启动入口。AI 的目录查询沿源码路径找到项目，随后通过成员关系查找同组其他项目。
+
+当前后端已落实 Cargo、Node 两类项目、成员关系、多选入组和应用参数继承。有效参数按启动入口、源码项目、项目类型、内置默认值的顺序取首个显式值。下表列出完整设计目标，当前字段及读写接口见[本地后台接口](ipc.md)。
+
 | 对象 | 主键与核心字段 | 约束 |
 | --- | --- | --- |
-| Project | `project_id`，`name`，`root`，`enabled` | 按规范化绝对目录去重。目录移动后手动重新关联，保留历史 |
+| ProjectGroup / Membership | 组 ID、名称、可选扫描根目录；组 ID 与项目 ID 的组合键 | 组与项目为多对多，按扫描根目录重用自动组 |
+| Project | `project_id`，`name`，`root`，`enabled` | 按规范化绝对目录和项目类型去重。目录移动后手动重新关联，保留历史 |
 | Target | `target_id`，`project_id`，`kind`，`manifest_path`，`selector` | selector 标识模块及主类、package/bin 或包目录及脚本；显示名可重复。重扫按规范化键合并，消失目标标记缺失 |
 | LaunchConfig | `config_id`，`target_id`，`name`，`revision`，`settings`，`enabled` | 参数按适配器校验；更新携带预期 revision，冲突返回最新版本 |
 | Run | `run_id`，`config_id`，`config_revision`，脱敏配置快照，unit、invocation ID、PID、boot ID、进程开始时钟、状态、就绪度、时间、退出原因 | 每次创建进程使用新 ID；PID、退出码在系统尚未提供时为空 |
@@ -146,7 +151,7 @@ Rust 的更新操作为“构建并重启”。可选文件监听覆盖目标及
 
 ## AI 控制协议
 
-拟提供 `quaker mcp --stdio`。首版选定 MCP **2025-11-25** 为兼容基线，实现该版本的初始化协商、`notifications/initialized`、`tools/list` 和 `tools/call`，声明 tools capability；其他版本按协商结果处理。每行一个 UTF-8 JSON-RPC 消息，stdout 专供协议，桥接诊断写 stderr。构建输出和应用日志只能作为有界工具结果返回。[MCP stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) · [MCP 工具](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
+已提供 `quaker mcp --stdio` 的只读项目目录查询入口。目录查询可见本机用户已登记的项目和组，只返回名称、类型、目录及入口标识。下表的运行控制、配置权限及日志工具属于后续阶段。首版选定 MCP **2025-11-25** 为兼容基线，实现该版本的初始化协商、`notifications/initialized`、`tools/list` 和 `tools/call`，声明 tools capability；其他版本按协商结果处理。每行一个 UTF-8 JSON-RPC 消息，stdout 专供协议，桥接诊断写 stderr。构建输出和应用日志只能作为有界工具结果返回。[MCP stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) · [MCP 工具](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
 
 | 拟定工具 | 输入 | 结果 |
 | --- | --- | --- |

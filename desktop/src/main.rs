@@ -14,6 +14,13 @@ use input::{
 fn main() {
     match std::env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
         [] => {}
+        [m, mode] if m == "mcp" && mode == "--stdio" => {
+            if let Err(error) = quaker_backend::mcp::run() {
+                eprintln!("Quaker MCP: {error:#}");
+                std::process::exit(1);
+            }
+            return;
+        }
         [arg] if arg == "--daemon" => {
             if let Err(error) = quaker_backend::run() {
                 eprintln!("Quaker: {error:#}");
@@ -26,7 +33,7 @@ fn main() {
             return;
         }
         [arg] if arg == "--help" => {
-            println!("quaker [--help | --version]\nLaunch the Quaker desktop application.");
+            println!("quaker [--help | --version | mcp --stdio]\nLaunch the Quaker desktop application.");
             return;
         }
         _ => {

@@ -1,5 +1,7 @@
 mod cargo;
+mod catalog;
 pub mod launcher;
+pub mod mcp;
 mod service;
 mod store;
 
@@ -62,7 +64,7 @@ struct ByConfig {
 #[serde(deny_unknown_fields)]
 struct Configure {
     config_id: String,
-    args: Vec<String>,
+    args: Value,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,6 +78,66 @@ struct Logs {
     run_id: String,
     stream: String,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateGroup {
+    name: String,
+    #[serde(default)]
+    project_ids: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Members {
+    group_id: String,
+    project_ids: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ByGroup {
+    group_id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ByProject {
+    project_id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectArgs {
+    project_id: String,
+    args: Value,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TypeArgs {
+    kind: String,
+    args: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ByType {
+    kind: String,
+}
+
+fn validate_kind(kind: &str) -> Result<()> {
+    ensure!(matches!(kind, "cargo" | "node"), invalid("未知项目类型"));
+    Ok(())
+}
+
+fn valid_args(args: &[String]) -> Result<()> {
+    ensure!(
+        !args.iter().any(|s| s.contains('\0')),
+        invalid("参数包含 NUL")
+    );
+    Ok(())
+}
+
+fn override_args(value: Value) -> Result<Option<Vec<String>>> {
+    let args: Option<Vec<String>> = decode(value)?;
+    valid_args(args.as_deref().unwrap_or_default())?;
+    Ok(args)
+}
+
 fn decode<T: serde::de::DeserializeOwned>(v: Value) -> Result<T> {
     Ok(serde_json::from_value(v).map_err(invalid)?)
 }
@@ -155,10 +217,14 @@ impl Backend {
             for stream in ["build", "stdout", "stderr"] {
                 File::create(dir.join(stream))?;
             }
+            if cfg.kind == "node" {
+                return catalog::node_command(&cfg).map_err(|e| invalid(e).into());
+            }
             cargo::build(&cfg, &dir.join("build"))
+                .map(|exe| (exe, Vec::new()))
                 .map_err(|e| Fault("BUILD_FAILED", format!("{e:#}")).into())
         })();
-        let exe = match prepared {
+        let (exe, prefix) = match prepared {
             Ok(p) => p,
             Err(e) => {
                 self.db.set(&run.id, "failed", &e.to_string())?;
@@ -166,7 +232,7 @@ impl Backend {
             }
         };
         self.db.set(&run.id, "starting", "")?;
-        if let Err(e) = service::launch(&run, &cfg, &exe, &dir) {
+        if let Err(e) = service::launch(&run, &cfg, &exe, &prefix, &dir) {
             // A transport error can arrive after the manager accepted the unit.
             let (status, detail) = match service::observe(&run) {
                 Ok(obs) if obs.status == "exited" => ("failed", e.to_string()),
@@ -212,22 +278,90 @@ impl Backend {
                 }
                 json!(configs)
             }
-            "import" => {
+            "import" | "scan_group" => {
                 let input: Import = decode(p)?;
-                let targets = cargo::discover(&input.path).map_err(invalid)?;
-                let mut configs = Vec::new();
-                for id in self.db.import(&targets)? {
-                    configs.push(self.view(&id)?)
+                let root = catalog::directory(&input.path).map_err(invalid)?;
+                let recursive = req.method == "scan_group";
+                let found = catalog::discover(&root, recursive).map_err(invalid)?;
+                if recursive && found.targets.is_empty() {
+                    let detail = found
+                        .warnings
+                        .first()
+                        .map(|w| format!("：{} {}", w.path.display(), w.message))
+                        .unwrap_or_default();
+                    return Err(invalid(format!("目录中没有可识别的启动入口{detail}")).into());
                 }
-                json!(configs)
+                let (ids, group) = self
+                    .db
+                    .import(&found.targets, recursive.then_some(root.as_path()))?;
+                if let Some(id) = group {
+                    let mut result = json!(self.db.group(&id)?);
+                    if !found.warnings.is_empty() {
+                        result["warnings"] = json!(found.warnings);
+                    }
+                    result
+                } else {
+                    json!(
+                        ids.iter()
+                            .map(|id| self.view(id))
+                            .collect::<Result<Vec<_>>>()?
+                    )
+                }
+            }
+            "projects" => {
+                let _: Empty = decode(p)?;
+                json!(self.db.projects()?)
+            }
+            "groups" => {
+                let _: Empty = decode(p)?;
+                json!(self.db.groups()?)
+            }
+            "group" => json!(self.db.group(&decode::<ByGroup>(p)?.group_id)?),
+            "resolve_path" => self.db.resolve(&decode::<Import>(p)?.path)?,
+            "create_group" => {
+                let input: CreateGroup = decode(p)?;
+                json!(
+                    self.db
+                        .edit_group(None, Some(&input.name), &input.project_ids, true)?
+                )
+            }
+            "add_to_group" | "remove_from_group" => {
+                let input: Members = decode(p)?;
+                json!(self.db.edit_group(
+                    Some(&input.group_id),
+                    None,
+                    &input.project_ids,
+                    req.method == "add_to_group"
+                )?)
             }
             "configure" => {
                 let input: Configure = decode(p)?;
-                if input.args.iter().any(|a| a.contains('\0')) {
-                    return Err(invalid("参数包含 NUL").into());
-                }
-                self.db.configure(&input.config_id, &input.args)?;
+                self.db
+                    .configure(&input.config_id, override_args(input.args)?.as_deref())?;
                 json!(self.view(&input.config_id)?)
+            }
+            "project_settings" => {
+                let input: ByProject = decode(p)?;
+                json!({"project_id":input.project_id, "args":self.db.project_args(&input.project_id)?})
+            }
+            "project_configure" => {
+                let input: ProjectArgs = decode(p)?;
+                let args = override_args(input.args)?;
+                self.db
+                    .set_project_args(&input.project_id, args.as_deref())?;
+                json!({"project_id":input.project_id, "args":args})
+            }
+            "type_configure" => {
+                let input: TypeArgs = decode(p)?;
+                validate_kind(&input.kind)?;
+                valid_args(&input.args)?;
+                self.db.set_type_args(&input.kind, &input.args)?;
+                json!({"kind":input.kind,"args":input.args})
+            }
+            "type_settings" => {
+                let input: ByType = decode(p)?;
+                validate_kind(&input.kind)?;
+                json!({"kind":input.kind,"args":self.db.type_args(&input.kind)?})
             }
             "start" => json!(self.start(&decode::<ByConfig>(p)?.config_id)?),
             "stop" => {

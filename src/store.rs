@@ -5,7 +5,11 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::{Fault, cargo::Target};
+use crate::{
+    Fault,
+    catalog::{Target, utf8},
+    invalid,
+};
 
 #[derive(Clone, Serialize)]
 pub struct Run {
@@ -21,6 +25,9 @@ pub struct Run {
 pub struct Config {
     pub id: String,
     pub name: String,
+    pub project_id: String,
+    pub kind: String,
+    pub args_source: String,
     pub root: String,
     pub package: String,
     pub bin: String,
@@ -48,55 +55,108 @@ fn read_run(row: &Row<'_>) -> rusqlite::Result<Run> {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        let db = Connection::open(path)?;
-        db.execute_batch(
-            "
-            PRAGMA foreign_keys=ON;
-            CREATE TABLE IF NOT EXISTS configs (
-                id TEXT PRIMARY KEY, root TEXT NOT NULL, package TEXT NOT NULL,
-                bin TEXT NOT NULL, manifest TEXT NOT NULL, args TEXT NOT NULL DEFAULT '[]',
-                UNIQUE(root,package,bin)
-            );
-            CREATE TABLE IF NOT EXISTS runs (
-                id TEXT PRIMARY KEY, config_id TEXT NOT NULL REFERENCES configs(id),
-                status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', invocation TEXT
-            );
-            CREATE UNIQUE INDEX IF NOT EXISTS active_run ON runs(config_id)
-                WHERE status NOT IN ('exited','failed');
-            UPDATE runs SET status='failed',detail='后台在构建期间退出，未启动应用'
-                WHERE status='building';
-        ",
-        )?;
+        let mut db = Connection::open(path)?;
+        db.execute_batch("PRAGMA foreign_keys=ON")?;
+        let tx = db.transaction()?;
+        let version: u32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        anyhow::ensure!(version <= 1, "数据库版本 {version} 超出当前程序支持范围");
+        if version == 0 {
+            let existing: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='configs')",
+                [],
+                |r| r.get(0),
+            )?;
+            if existing {
+                tx.execute_batch(
+                    "ALTER TABLE configs RENAME TO old_configs;
+                    ALTER TABLE runs RENAME TO old_runs; DROP INDEX IF EXISTS active_run;",
+                )?;
+            }
+            tx.execute_batch(include_str!("schema.sql"))?;
+            if existing {
+                // Migrate from saved manifests even when the source directory is offline.
+                let mut q = tx.prepare(
+                    "SELECT id, root, package, bin, manifest, args FROM old_configs ORDER BY rowid",
+                )?;
+                let mut rows = q.query([])?;
+                while let Some(row) = rows.next()? {
+                    let target = Target {
+                        kind: "cargo",
+                        root: row.get(1)?,
+                        package: row.get(2)?,
+                        bin: row.get(3)?,
+                        manifest: row.get(4)?,
+                    };
+                    let config_id: String = row.get(0)?;
+                    let args: String = row.get(5)?;
+                    register(
+                        &tx,
+                        &target,
+                        &config_id,
+                        (args != "[]").then_some(args.as_str()),
+                    )?;
+                }
+                drop(rows);
+                drop(q);
+                tx.execute_batch(
+                    "INSERT INTO runs SELECT id,config_id,status,detail,invocation FROM old_runs;
+                    DROP TABLE old_runs; DROP TABLE old_configs;",
+                )?;
+            }
+            tx.execute_batch("PRAGMA user_version=1")?;
+        }
+        tx.execute("UPDATE runs SET status='failed',detail='后台在构建期间退出，未启动应用' WHERE status='building'", [])?;
+        tx.commit()?;
         Ok(Self(Mutex::new(db)))
     }
 
-    pub fn import(&self, targets: &[Target]) -> Result<Vec<String>> {
+    pub fn import(
+        &self,
+        targets: &[Target],
+        group_root: Option<&Path>,
+    ) -> Result<(Vec<String>, Option<String>)> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
+        let group = if let Some(path) = group_root {
+            let root = utf8(path)?;
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or(root);
+            Some(tx.query_row("INSERT INTO groups(id,name,root) VALUES(?,?,?) ON CONFLICT(root) DO UPDATE SET root=excluded.root RETURNING id",
+                params![id(), name, root], |r| r.get::<_,String>(0))?)
+        } else {
+            None
+        };
         let mut ids = Vec::new();
         for t in targets {
-            ids.push(tx.query_row("INSERT INTO configs(id,root,package,bin,manifest) VALUES(?,?,?,?,?)
-                ON CONFLICT(root,package,bin) DO UPDATE SET manifest=excluded.manifest RETURNING id",
-                params![id(), t.root, t.package, t.bin, t.manifest], |r| r.get(0))?);
+            let (project, config) = register(&tx, t, &id(), None)?;
+            if let Some(group) = &group {
+                tx.execute(
+                    "INSERT INTO members(group_id,project_id) VALUES(?,?) ON CONFLICT DO NOTHING",
+                    params![group, project],
+                )?;
+            }
+            ids.push(config);
         }
         tx.commit()?;
-        Ok(ids)
+        Ok((ids, group))
     }
 
     pub fn ids(&self) -> Result<Vec<String>> {
         let db = self.0.lock().unwrap();
-        let mut q = db.prepare("SELECT id FROM configs ORDER BY root,package,bin")?;
+        let mut q = db.prepare("SELECT id FROM configs ORDER BY manifest,bin")?;
         Ok(q.query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn config(&self, id: &str) -> Result<Config> {
         let db = self.0.lock().unwrap();
-        let (root, package, bin, manifest, args): (String, String, String, String, String) = db
+        let (root, package, bin, manifest, project_id, kind, args, args_source) = db
             .query_row(
-                "SELECT root,package,bin,manifest,args FROM configs WHERE id=?",
+                "SELECT c.root,c.package,c.bin,c.manifest,p.id,p.kind,COALESCE(c.args,p.args,d.args,'[]'),
+                    CASE WHEN c.args IS NOT NULL THEN 'target' WHEN p.args IS NOT NULL THEN 'project'
+                         WHEN d.args IS NOT NULL THEN 'type' ELSE 'default' END
+                 FROM configs c JOIN projects p ON p.id=c.project_id LEFT JOIN defaults d ON d.kind=p.kind WHERE c.id=?",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get::<_,String>(6)?,r.get(7)?)),
             )
             .optional()?
             .ok_or(Fault("NOT_FOUND", "配置不存在".into()))?;
@@ -115,15 +175,18 @@ impl Store {
             package,
             bin,
             manifest,
+            project_id,
+            kind,
+            args_source,
             args: serde_json::from_str(&args)?,
             current_run,
         })
     }
 
-    pub fn configure(&self, id: &str, args: &[String]) -> Result<()> {
+    pub fn configure(&self, id: &str, args: Option<&[String]>) -> Result<()> {
         if self.0.lock().unwrap().execute(
             "UPDATE configs SET args=? WHERE id=?",
-            params![serde_json::to_string(args)?, id],
+            params![args.map(serde_json::to_string).transpose()?, id],
         )? == 0
         {
             return Err(Fault("NOT_FOUND", "配置不存在".into()).into());
@@ -183,5 +246,225 @@ impl Store {
         )?;
         Ok(q.query_map([config_id], read_run)?
             .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+fn register(
+    db: &Connection,
+    t: &Target,
+    config_id: &str,
+    args: Option<&str>,
+) -> Result<(String, String)> {
+    let project: String = db.query_row(
+        "INSERT INTO projects(id,path,name,kind) VALUES(?,?,?,?)
+        ON CONFLICT(path,kind) DO UPDATE SET name=excluded.name RETURNING id",
+        params![id(), utf8(t.directory())?, t.package, t.kind],
+        |r| r.get(0),
+    )?;
+    let config = db.query_row("INSERT INTO configs(id,project_id,root,package,bin,manifest,args) VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(project_id,root,package,bin) DO UPDATE SET manifest=excluded.manifest RETURNING id",
+        params![config_id, project, t.root, t.package, t.bin, t.manifest, args], |r| r.get(0))?;
+    Ok((project, config))
+}
+
+#[derive(Serialize)]
+pub struct Project {
+    id: String,
+    path: String,
+    name: String,
+    kind: String,
+    targets: Vec<Entry>,
+}
+
+#[derive(Serialize)]
+struct Entry {
+    config_id: String,
+    name: String,
+}
+
+#[derive(Serialize)]
+pub struct Group {
+    id: String,
+    name: String,
+    root: Option<String>,
+    projects: Vec<Project>,
+}
+
+fn projects(db: &Connection, group: Option<&str>, path: Option<&str>) -> Result<Vec<Project>> {
+    let mut query = db.prepare(
+        "SELECT p.id,p.path,p.name,p.kind,c.id,c.bin FROM projects p JOIN configs c ON c.project_id=p.id
+         WHERE (?1 IS NULL OR p.id IN (SELECT project_id FROM members WHERE group_id=?1))
+         AND (?2 IS NULL OR p.path=?2) ORDER BY p.path,p.kind,c.bin"
+    )?;
+    let mut rows = query.query(params![group, path])?;
+    let mut result: Vec<Project> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        if result.last().is_none_or(|p| p.id != id) {
+            result.push(Project {
+                id,
+                path: row.get(1)?,
+                name: row.get(2)?,
+                kind: row.get(3)?,
+                targets: Vec::new(),
+            });
+        }
+        result.last_mut().unwrap().targets.push(Entry {
+            config_id: row.get(4)?,
+            name: row.get(5)?,
+        });
+    }
+    Ok(result)
+}
+
+fn group(db: &Connection, id: &str) -> Result<Group> {
+    let (name, root) = db
+        .query_row("SELECT name,root FROM groups WHERE id=?", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?
+        .ok_or(Fault("NOT_FOUND", "项目组不存在".into()))?;
+    Ok(Group {
+        id: id.into(),
+        name,
+        root,
+        projects: projects(db, Some(id), None)?,
+    })
+}
+
+impl Store {
+    pub fn projects(&self) -> Result<Vec<Project>> {
+        projects(&self.0.lock().unwrap(), None, None)
+    }
+
+    pub fn groups(&self) -> Result<Vec<Group>> {
+        let db = self.0.lock().unwrap();
+        let mut q = db.prepare("SELECT id FROM groups ORDER BY name,id")?;
+        q.query_map([], |r| r.get::<_, String>(0))?
+            .map(|row| group(&db, &row?))
+            .collect()
+    }
+
+    pub fn group(&self, id: &str) -> Result<Group> {
+        group(&self.0.lock().unwrap(), id)
+    }
+
+    pub fn edit_group(
+        &self,
+        existing: Option<&str>,
+        name: Option<&str>,
+        ids: &[String],
+        add: bool,
+    ) -> Result<Group> {
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction()?;
+        let group_id = existing.map(str::to_owned).unwrap_or_else(id);
+        if let Some(name) = name {
+            let name = name.trim();
+            anyhow::ensure!(!name.is_empty(), invalid("项目组名称为空"));
+            tx.execute(
+                "INSERT INTO groups(id,name) VALUES(?,?)",
+                params![group_id, name],
+            )?;
+        }
+        for project in ids {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)",
+                [project],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                return Err(Fault("NOT_FOUND", "项目不存在".into()).into());
+            }
+        }
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM groups WHERE id=?)",
+            [&group_id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(Fault("NOT_FOUND", "项目组不存在".into()).into());
+        }
+        for project in ids {
+            let sql = if add {
+                "INSERT INTO members(group_id,project_id) VALUES(?,?) ON CONFLICT DO NOTHING"
+            } else {
+                "DELETE FROM members WHERE group_id=? AND project_id=?"
+            };
+            tx.execute(sql, params![group_id, project])?;
+        }
+        let result = group(&tx, &group_id)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub fn resolve(&self, path: &Path) -> Result<serde_json::Value> {
+        anyhow::ensure!(path.is_absolute(), invalid("需要绝对路径"));
+        let path = path.canonicalize().map_err(invalid)?;
+        let db = self.0.lock().unwrap();
+        for ancestor in path.ancestors() {
+            let path = utf8(ancestor)?;
+            let matched = projects(&db, None, Some(path))?;
+            if matched.is_empty() {
+                let id: Option<String> = db
+                    .query_row("SELECT id FROM groups WHERE root=?", [path], |r| r.get(0))
+                    .optional()?;
+                if let Some(id) = id {
+                    return Ok(serde_json::json!({"projects":[], "groups":[group(&db,&id)?]}));
+                }
+                continue;
+            }
+            let mut q = db.prepare(
+                "SELECT DISTINCT g.id,g.name FROM groups g JOIN members m ON m.group_id=g.id
+                JOIN projects p ON p.id=m.project_id WHERE p.path=? ORDER BY g.name,g.id",
+            )?;
+            let groups = q
+                .query_map([path], |r| r.get::<_, String>(0))?
+                .map(|row| group(&db, &row?))
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(serde_json::json!({"projects":matched,"groups":groups}));
+        }
+        Err(Fault("NOT_FOUND", "路径不属于已登记的项目".into()).into())
+    }
+
+    pub fn project_args(&self, id: &str) -> Result<Option<Vec<String>>> {
+        let db = self.0.lock().unwrap();
+        let value: Option<String> = db
+            .query_row("SELECT args FROM projects WHERE id=?", [id], |r| r.get(0))
+            .optional()?
+            .ok_or(Fault("NOT_FOUND", "项目不存在".into()))?;
+        Ok(value.as_deref().map(serde_json::from_str).transpose()?)
+    }
+
+    pub fn set_project_args(&self, id: &str, args: Option<&[String]>) -> Result<()> {
+        let args = args.map(serde_json::to_string).transpose()?;
+        if self
+            .0
+            .lock()
+            .unwrap()
+            .execute("UPDATE projects SET args=? WHERE id=?", params![args, id])?
+            == 0
+        {
+            return Err(Fault("NOT_FOUND", "项目不存在".into()).into());
+        }
+        Ok(())
+    }
+
+    pub fn type_args(&self, kind: &str) -> Result<Vec<String>> {
+        let db = self.0.lock().unwrap();
+        let value: Option<String> = db
+            .query_row("SELECT args FROM defaults WHERE kind=?", [kind], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(serde_json::from_str(value.as_deref().unwrap_or("[]"))?)
+    }
+
+    pub fn set_type_args(&self, kind: &str, args: &[String]) -> Result<()> {
+        self.0.lock().unwrap().execute(
+            "INSERT INTO defaults(kind,args) VALUES(?,?)
+                ON CONFLICT(kind) DO UPDATE SET args=excluded.args",
+            params![kind, serde_json::to_string(args)?],
+        )?;
+        Ok(())
     }
 }

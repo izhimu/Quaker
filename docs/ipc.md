@@ -1,21 +1,47 @@
 # 本地后台接口 v1
 
-第一阶段交付 Cargo 工作区的可运行 bin。桌面端连接 `$XDG_RUNTIME_DIR/quaker/control.sock`，连接缺失时由同一 `quaker` 可执行文件以 `--daemon` 模式启动后台。并发打开窗口时按用户运行目录串行激活；重连会复用或重新启动后台。开发者仍可单独运行 `quakerd`。客户端在后台线程进行 I/O，每次打开一个 Unix stream，写入一行 UTF-8 JSON 并读取一行响应。
+后台管理项目组、源码项目和启动入口。桌面端连接 `$XDG_RUNTIME_DIR/quaker/control.sock`，连接缺失时由同一 `quaker` 可执行文件以 `--daemon` 模式启动后台。并发打开窗口时按用户运行目录串行激活；重连会复用或重新启动后台。开发者仍可单独运行 `quakerd`。客户端在后台线程进行 I/O，每次打开一个 Unix stream，写入一行 UTF-8 JSON 并读取一行响应。
 
-请求外层为 `{"version":1,"method":"list","params":{}}`。成功为 `{"ok":true,"data":...}`，失败为 `{"ok":false,"error":{"code":"...","message":"..."}}`。本版为本机桌面 IPC。启动、停止返回时动作已完成；耗时构建期间其他连接仍能查询状态。
+请求外层为 `{"version":1,"method":"list","params":{}}`。成功为 `{"ok":true,"data":...}`，失败为 `{"ok":false,"error":{"code":"...","message":"..."}}`。桌面和 MCP 桥接共享这份本机接口。启动、停止返回时动作已完成；耗时构建期间其他连接仍能查询状态。
 
 | method | params 字段 | 成功时的 data |
 | --- | --- | --- |
 | list | 无 | Config 数组 |
-| import | path: string，用户选择且信任的 Cargo 目录 | 本次发现或复用的 Config 数组，每个 package/bin 一份 |
-| configure | config_id: string，args: string[] | 修改后的 Config，参数逐项传递到下一次启动 |
+| import | path: string，用户选定的受信任目录（绝对路径） | 本次发现或复用的 Config 数组，每个 bin 或启动脚本一份；项目可独立存在 |
+| configure | config_id: string，args: string[] 或 null | 修改后的 Config，参数逐项传递到下一次启动 |
 | start | config_id: string | Run |
 | stop | config_id: string，run_id: string（用户当时看到的活跃实例） | Run |
 | runs | config_id: string | Run 数组，新到旧 |
 | logs | run_id: string，stream: stdout 或 stderr 或 build | {"text":string,"truncated":bool}，最近 64 KiB |
 
-Config 包含 id、name、root、package、bin（均为字符串），args（字符串数组）和 current_run（Run 或 null）。Run 包含 id、config_id、status（building / starting / running / stopping / exited / failed / unknown）、detail（字符串）。current_run 仅在配置被占用时存在；历史可通过 runs 查询。构建失败时在历史中保留 run 及 build 输出。空列表显示真实空态。错误码包括 INVALID、NOT_FOUND、BUSY、STALE_RUN、BUILD_FAILED、SYSTEM、INTERNAL。
+## 项目组和源码目录
 
-单个请求含换行最多 256 KiB。重复导入同一 workspace 的 package/bin 保留其配置 ID 和参数。重复启动已运行的配置返回现有实例，同一工作区在构建或启动过程中再次提交构建返回 BUSY。后台先构建所选 Cargo bin，再由 systemd 用户管理器托管该可执行文件；工作目录为该包的清单目录。自然退出且 unit 已回收时显示“退出码未知”。当前日志只限单次读取大小，尚未实现磁盘保留期限。
+| method | params 字段 | 成功时的 data |
+| --- | --- | --- |
+| projects | 无 | 全部 Project 数组，包括尚未分组的项目 |
+| groups | 无 | Group 数组，各组含成员 |
+| group | group_id: string | Group |
+| scan_group | path: string，受信任目录 | Group；部分目录或清单读取失败时另含 warnings 数组，每项含 path、message |
+| create_group | name: string，project_ids: string[]（可省略） | 创建的 Group，可为空组 |
+| add_to_group / remove_from_group | group_id: string，project_ids: string[] | 更新后的 Group。批量操作在单一事务中完成，重复成员 ID 会去重 |
+| resolve_path | path: string，已存在的绝对路径 | 含 projects 与 groups 两个数组，各组包含完整成员 |
+| type_settings / type_configure | kind: cargo 或 node；写入时另传 args: string[] | {kind, args} |
+| project_settings / project_configure | project_id: string；写入时另传 args: string[] 或 null | {project_id, args} |
+
+**Project** 包含字符串 id、path（源码包的规范化绝对目录）、name、kind，以及 targets 数组。每个入口返回 config_id 和 name。Cargo workspace 成员的 path 指向包目录，Config.root 则指向构建使用的 workspace。Node 项目以含启动脚本的包目录为单位，Vue 和 React 均使用 node 类型。相同目录可包含不同类型的项目。
+
+**Group** 包含 id、name、root 和 projects。手动组的 root 为 null，扫描组的 root 为所选目录的规范化绝对路径。重复扫描按 root 复用同一组，合入新发现的成员，保留原有成员和手动添加的跨目录成员。移除成员只解除该组的关系。批量请求中遇到未知项目 ID 时，整批回滚。
+
+**目录导入。** 单目录 import 检查该目录的清单，Cargo workspace 可返回多个可运行包。scan_group 还遍历子目录，跳过隐藏目录、目录符号链接、target、node_modules、dist、build、out、vendor 和 coverage。Cargo 入口取自 metadata 的 bin；Node 入口取自 package.json 中非空的 dev、start、serve 脚本。库和仅含构建脚本的包不会单独登记。扫描没有发现可运行入口时返回 INVALID，保留原有数据。
+
+**按路径查找。** 从规范化的文件或目录向上取最近登记的项目，返回该项目及它所属每个组的成员。路径最近匹配到扫描组目录时，可直接返回该组，此时 projects 为空。独立项目的 groups 为空。存在但无匹配的路径返回 NOT_FOUND。
+
+**参数优先级。** 从高到低为启动入口、项目、类型和内置空列表。args 按整组替换，显式传 [] 表示无参数，入口和项目传 null 恢复继承。list 和 configure 返回的 Config.args 为下次启动的有效参数，args_source 标识 target、project、type 或 default。旧数据库升级保留 config_id、运行历史和已有非空参数；旧版未区分显式空数组与默认空数组，升级时统一按继承处理。
+
+## 运行与日志
+
+Config 包含 id、project_id、kind、args_source、name、root、package、bin（均为字符串），args（字符串数组）和 current_run（Run 或 null）。Run 包含 id、config_id、status（building / starting / running / stopping / exited / failed / unknown）、detail（字符串）。current_run 仅在配置被占用时存在；历史可通过 runs 查询。构建失败时在历史中保留 run 及 build 输出。空列表显示真实空态。错误码包括 INVALID、NOT_FOUND、BUSY、STALE_RUN、BUILD_FAILED、SYSTEM、INTERNAL。
+
+单个请求含换行最多 256 KiB。重复导入同一 workspace 的 package/bin 保留其配置 ID 和参数。重复启动已运行的配置返回现有实例，同一工作区在构建或启动过程中再次提交构建返回 BUSY。后台先构建所选 Cargo bin，再由 systemd 用户管理器托管该可执行文件；工作目录为该包的清单目录。Node 通过包管理器执行所选脚本，优先读取包或祖先目录的 packageManager 或锁文件，缺省使用 npm。运行前需已安装对应工具及项目依赖。自然退出且 unit 已回收时显示“退出码未知”。当前日志只限单次读取大小，尚未实现磁盘保留期限。
 
 集成验证先运行 `cargo build --locked`，再运行 `QUAKER_TEST_SYSTEMD=1 python3 tests/backend.py -v`。测试使用临时状态库、Unix socket 和独立命名的用户服务，并通过 IPC 实际启动本仓库编译的程序。

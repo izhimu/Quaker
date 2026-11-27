@@ -19,7 +19,13 @@ fn diagnostic(out: &Output) -> String {
         .collect()
 }
 
-pub fn launch(run: &Run, cfg: &Config, executable: &Path, logs: &Path) -> Result<()> {
+pub fn launch(
+    run: &Run,
+    cfg: &Config,
+    executable: &Path,
+    prefix: &[String],
+    logs: &Path,
+) -> Result<()> {
     // Transient unit properties are passed over the user bus as literal paths.
     let stdio = |name: &str| logs.join(name).display().to_string();
     let result = Command::new("systemd-run")
@@ -47,6 +53,7 @@ pub fn launch(run: &Run, cfg: &Config, executable: &Path, logs: &Path) -> Result
         ))
         .arg("--")
         .arg(executable)
+        .args(prefix)
         .args(&cfg.args)
         .output()
         .context("调用 systemd-run")?;

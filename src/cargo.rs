@@ -1,4 +1,4 @@
-use crate::store::Config;
+use crate::{catalog::Target, store::Config};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
@@ -27,13 +27,6 @@ struct Binary {
     name: String,
     kind: Vec<String>,
 }
-pub struct Target {
-    pub root: String,
-    pub package: String,
-    pub bin: String,
-    pub manifest: String,
-}
-
 pub fn discover(path: &Path) -> Result<Vec<Target>> {
     let path = path.canonicalize()?;
     ensure!(path.join("Cargo.toml").is_file(), "所选目录缺少 Cargo.toml");
@@ -65,10 +58,11 @@ pub fn discover(path: &Path) -> Result<Vec<Target>> {
             .filter(|t| t.kind.iter().any(|k| k == "bin"))
         {
             targets.push(Target {
+                kind: "cargo",
                 root: metadata.workspace_root.clone(),
                 package: package.name.clone(),
                 bin: target.name,
-                manifest: package.manifest_path.clone(),
+                manifest: crate::catalog::utf8(&manifest)?.into(),
             });
         }
     }

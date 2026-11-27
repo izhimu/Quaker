@@ -77,6 +77,149 @@ class CargoIPC(unittest.TestCase):
         self.assertTrue(reply["ok"], reply)
         return reply["data"]
 
+    def node_project(self, directory, scripts=None):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "package.json").write_text(json.dumps({
+            "name": "web-client", "scripts": scripts or {"dev": "node server.js"},
+        }))
+        (directory / "server.js").write_text(
+            'console.log(JSON.stringify(process.argv.slice(2))); setInterval(() => {}, 1000);'
+        )
+        return directory
+
+    def test_groups_discovery_and_mcp(self):
+        src = self.root / "sources"
+        web = self.node_project(src / "web")
+        self.node_project(src / "node_modules" / "discard")
+        self.node_project(src / "library", {"build": "echo building"})
+        self.project.rename(src / "api")
+        self.project = src / "api"
+        (src / "cycle").symlink_to(src, target_is_directory=True)
+        alias = self.root / "linked-api"
+        alias.symlink_to(self.project, target_is_directory=True)
+        api, = self.call("import", path=str(alias))
+        frontend, = self.call("import", path=str(web))
+        self.assertEqual(self.call("groups"), [])
+        members = [api["project_id"], frontend["project_id"]]
+        group = self.call("scan_group", path=str(src))
+        self.assertCountEqual([p["id"] for p in group["projects"]], members)
+        self.assertEqual(group, self.call("scan_group", path=str(src)))
+        team = self.call("create_group", name="联调")
+        gid = team["id"]
+        err = self.rpc("add_to_group", group_id=gid, project_ids=[members[0], "missing"])
+        self.assertEqual(err["error"]["code"], "NOT_FOUND")
+        self.assertEqual(self.call("group", group_id=gid)["projects"], [])
+        team = self.call("add_to_group", group_id=gid, project_ids=members + members)
+        self.assertEqual(len(team["projects"]), 2)
+        lookup_path = str(alias / "src/main.rs")
+        ctx = self.call("resolve_path", path=lookup_path)
+        self.assertEqual(ctx["projects"][0]["id"], members[0])
+        self.assertCountEqual([g["id"] for g in ctx["groups"]], [gid, group["id"]])
+        self.assertEqual(self.call("resolve_path", path=str(src))["groups"], [group])
+        self.assertEqual(self.rpc("resolve_path", path=str(self.runtime))["error"]["code"], "NOT_FOUND")
+        self.call("configure", config_id=api["id"], args=["private-test-value"])
+        binary = os.getenv("QUAKER_TEST_MCP_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quakerd"
+        messages = [
+            {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                                                         "clientInfo": {"name": "integration", "version": "1"}}},
+            {"method": "notifications/initialized"},
+            {"id": 2, "method": "tools/list"},
+            {"id": 3, "method": "tools/call", "params": {"name": "quaker_resolve_path", "arguments": {"path": lookup_path}}},
+            {"id": 4, "method": "tools/call", "params": {"name": "quaker_group_projects", "arguments": {"group_id": gid}}},
+            {"id": 5, "method": "tools/call", "params": {"name": "start", "arguments": {"config_id": api["id"]}}},
+        ]
+        proc = subprocess.run([binary, "mcp", "--stdio"], env=dict(os.environ, XDG_RUNTIME_DIR=str(self.runtime)),
+                              input="".join(json.dumps(dict(jsonrpc="2.0", **m)) + "\n" for m in messages),
+                              text=True, capture_output=True, timeout=15, check=True)
+        self.assertNotIn("private-test-value", proc.stdout)
+        replies = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertEqual([r["id"] for r in replies], [1, 2, 3, 4, 5])
+        self.assertEqual(len(replies[1]["result"]["tools"]), 2)
+        self.assertEqual(replies[2]["result"]["structuredContent"], ctx)
+        self.assertEqual(replies[3]["result"]["structuredContent"], team)
+        self.assertEqual(replies[4]["error"]["code"], -32602)
+        self.call("remove_from_group", group_id=gid, project_ids=[members[1]])
+        self.end_daemon(self.daemon)
+        self.launch_daemon()
+        self.assertEqual(len(self.call("group", group_id=gid)["projects"]), 1)
+        self.assertEqual(self.call("group", group_id=group["id"]), group)
+
+    def test_partial_scan_and_empty_scan(self):
+        broken = self.project / "broken"
+        broken.mkdir()
+        (broken / "package.json").write_text("{invalid")
+        self.assertEqual(self.rpc("scan_group", path=str(broken))["error"]["code"], "INVALID")
+        self.assertEqual(self.call("groups"), [])
+        group = self.call("scan_group", path=str(self.project))
+        self.assertEqual(len(group["projects"]), 1)
+        self.assertEqual(group["warnings"][0]["path"], str(broken / "package.json"))
+        self.assertEqual(self.rpc("import", path=str(broken))["error"]["code"], "INVALID")
+
+    def test_settings_inheritance(self):
+        (self.project / "src/bin").mkdir()
+        (self.project / "src/bin/extra.rs").write_text("fn main() {}")
+        configs = self.call("import", path=str(self.project))
+        first, second = configs
+        project = first["project_id"]
+        self.assertEqual(project, second["project_id"])
+        self.call("type_configure", kind="cargo", args=["global"])
+        self.assertEqual(self.call("type_settings", kind="cargo")["args"], ["global"])
+        self.assertEqual(self.call("type_settings", kind="node")["args"], [])
+        self.assertTrue(all(c["args"] == ["global"] for c in self.call("list")))
+        self.call("project_configure", project_id=project, args=["project"])
+        self.assertEqual(self.call("project_settings", project_id=project)["args"], ["project"])
+        self.assertEqual(self.call("configure", config_id=first["id"], args=[])["args_source"], "target")
+        self.call("type_configure", kind="cargo", args=["updated"])
+        self.assertEqual([c["args"] for c in self.call("list")], [[], ["project"]])
+        restored = self.call("configure", config_id=first["id"], args=None)
+        self.assertEqual(restored["args"], ["project"])
+        self.assertEqual(restored["args_source"], "project")
+        self.call("project_configure", project_id=project, args=None)
+        self.assertTrue(all(c["args"] == ["updated"] and c["args_source"] == "type" for c in self.call("list")))
+        self.assertEqual(self.rpc("project_configure", project_id=project, args=["\x00"])["error"]["code"], "INVALID")
+
+    def test_migrates_existing_cargo_history(self):
+        import sqlite3
+        self.end_daemon(self.daemon)
+        path = self.root / "%n state/quaker/state.db"
+        path.rename(path.with_suffix(".fresh"))
+        with sqlite3.connect(path) as db:
+            db.executescript("""
+                CREATE TABLE configs (id TEXT PRIMARY KEY, root TEXT NOT NULL, package TEXT NOT NULL,
+                    bin TEXT NOT NULL, manifest TEXT NOT NULL, args TEXT NOT NULL DEFAULT '[]', UNIQUE(root,package,bin));
+                CREATE TABLE runs (id TEXT PRIMARY KEY, config_id TEXT NOT NULL REFERENCES configs(id),
+                    status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', invocation TEXT);
+                CREATE UNIQUE INDEX active_run ON runs(config_id) WHERE status NOT IN ('exited','failed');
+            """)
+            db.execute("INSERT INTO configs VALUES(?,?,?,?,?,?)",
+                       ("saved", str(self.project), "ipc-test", "ipc-test", str(self.project / "Cargo.toml"), '["kept"]'))
+            db.execute("INSERT INTO runs VALUES('old-run','saved','exited','finished',NULL)")
+        self.launch_daemon()
+        cfg, = self.call("import", path=str(self.project))
+        self.assertEqual((cfg["id"], cfg["args"]), ("saved", ["kept"]))
+        self.assertEqual(self.call("runs", config_id="saved")[0]["id"], "old-run")
+        self.assertEqual(self.call("resolve_path", path=str(self.project))["projects"][0]["id"], cfg["project_id"])
+
+    @unittest.skipUnless(os.getenv("QUAKER_TEST_SYSTEMD") == "1", "requires systemd user manager")
+    def test_node_group_member_launch(self):
+        web = self.node_project(self.project / "web")
+        group = self.call("scan_group", path=str(self.project))
+        frontend, = [p for p in group["projects"] if p["kind"] == "node"]
+        self.assertEqual(frontend["path"], str(web))
+        args = ["two words", "$HOME", "%n", "--port=0"]
+        self.call("type_configure", kind="node", args=args)
+        cid = frontend["targets"][0]["config_id"]
+        run = self.call("start", config_id=cid)
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", f"quaker-{run['id']}.service"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(100):
+            output = self.call("logs", run_id=run["id"], stream="stdout")["text"]
+            if json.dumps(args, separators=(",", ":")) in output:
+                break
+            time.sleep(.04)
+        self.assertIn(json.dumps(args, separators=(",", ":")), output)
+        self.assertEqual(self.call("stop", config_id=cid, run_id=run["id"])["status"], "exited")
+
     def test_import_and_failed_build(self):
         self.assertEqual(self.call("list"), [])
         cfg, = self.call("import", path=str(self.project))
