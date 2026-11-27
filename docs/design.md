@@ -43,7 +43,7 @@ flowchart LR
 | `desktop` | GPUI 窗口、配置草稿、状态投影和日志虚拟列表。按钮可用性取自后台能力结果 |
 | `mcp` | 协议协商、工具注册、参数校验、输出限流，将工具调用映射为后台请求 |
 
-桌面端与 MCP 桥接均可触发用户级 socket 激活。后台端点位于 `$XDG_RUNTIME_DIR/quaker/`，目录权限 0700，校验 socket 对端 UID。IPC 带协议版本、请求 ID 和客户端来源；版本不兼容时在入口提示升级。每次连接先取状态快照及其事件序号，再订阅增量；积压超过有界缓存或后台重启时重新取快照。关闭窗口或 stdio EOF 仅释放对应订阅。GPUI 的后台任务负责 IPC 和日志分页，UI 线程仅合并可见状态并重绘；实现阶段固定经过验证的 GPUI 版本或提交。[GPUI 项目说明](https://github.com/zed-industries/zed/blob/main/crates/gpui/README.md)
+桌面和后台在独立 crate 中开发，对外打包为一个 `quaker` 可执行文件。桌面连接本地 socket 时按需启动同一程序的无窗口后台模式；后续 MCP 桥接可复用这套激活流程。后台端点位于 `$XDG_RUNTIME_DIR/quaker/`，目录权限 0700，校验 socket 对端 UID。IPC 带协议版本、请求 ID 和客户端来源；版本不兼容时在入口提示升级。每次连接先取状态快照及其事件序号，再订阅增量；积压超过有界缓存或后台重启时重新取快照。关闭窗口或 stdio EOF 仅释放对应订阅。GPUI 的后台任务负责 IPC 和日志分页，UI 线程仅合并可见状态并重绘；实现阶段固定经过验证的 GPUI 版本或提交。[GPUI 项目说明](https://github.com/zed-industries/zed/blob/main/crates/gpui/README.md)
 
 ## 项目、配置与运行记录
 

@@ -1,6 +1,6 @@
 # 本地后台接口 v1
 
-第一阶段交付 Cargo 工作区的可运行 bin。桌面端连接 `$XDG_RUNTIME_DIR/quaker/control.sock`，后台命令为 `quakerd`。首次开发运行先启动后台；断线时提示用户重连。客户端在后台线程进行 I/O，每次打开一个 Unix stream，写入一行 UTF-8 JSON 并读取一行响应。
+第一阶段交付 Cargo 工作区的可运行 bin。桌面端连接 `$XDG_RUNTIME_DIR/quaker/control.sock`，连接缺失时由同一 `quaker` 可执行文件以 `--daemon` 模式启动后台。并发打开窗口时按用户运行目录串行激活；重连会复用或重新启动后台。开发者仍可单独运行 `quakerd`。客户端在后台线程进行 I/O，每次打开一个 Unix stream，写入一行 UTF-8 JSON 并读取一行响应。
 
 请求外层为 `{"version":1,"method":"list","params":{}}`。成功为 `{"ok":true,"data":...}`，失败为 `{"ok":false,"error":{"code":"...","message":"..."}}`。本版为本机桌面 IPC。启动、停止返回时动作已完成；耗时构建期间其他连接仍能查询状态。
 

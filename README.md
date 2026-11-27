@@ -5,23 +5,31 @@
 > [!NOTE]
 > Quaker 正在开发中。桌面端和后台已接通 Cargo 工作区导入、启动参数保存、进程启停和历史日志。JVM、前端开发服务器和 MCP 接入的计划见下方路线图。
 
-## 从源码启动
+## 运行 Quaker
 
-在有 systemd 用户会话的 Linux 机器上，从仓库根目录执行：
+解压 Linux 发行包，在解压目录中双击 `quaker` 或执行 `./quaker`。同一个可执行文件提供桌面和后台：打开窗口时自动连接当前用户的后台，首次使用会按需启动。关闭窗口后，运行中的项目和后台继续工作。
 
-```sh
-cargo run --locked --bin quakerd
-```
+在桌面中输入受信任的 Cargo 目录并导入，选择 bin，保存启动参数后点击启动。每次运行都有独立的构建输出、标准输出和标准错误。
 
-后台在当前终端运行，通过 `$XDG_RUNTIME_DIR/quaker/control.sock` 接收桌面请求。配置和运行历史默认存放在 `~/.local/state/quaker/`，也可使用 `XDG_STATE_HOME` 指定状态目录。关闭后台后，已启动的用户服务继续运行，下次连接可以查询状态与日志。当前要求 `systemd-run` 支持 `--expand-environment=no`，Cargo 在后台的 PATH 中可用。请求格式见[本地 IPC 接口](docs/ipc.md)。
+### 从源码启动
 
-在同一用户图形会话中另开终端，启动 GPUI 桌面端：
+在 Linux 图形会话中，从仓库根目录执行：
 
 ```sh
-cargo run --locked --manifest-path desktop/Cargo.toml
+cargo run --locked --manifest-path desktop/Cargo.toml --bin quaker
 ```
 
-输入受信任的 Cargo 项目目录并导入，选择具体的 bin，再逐项添加并保存参数。点击启动后，可在历史运行中切换构建输出、标准输出和标准错误。后台晚于窗口启动时，点击“刷新 / 重连”。
+### 打包
+
+```sh
+./scripts/package-linux.sh
+```
+
+脚本构建 Release 版本，在 `target/dist/` 生成 `quaker-<版本>-linux-<架构>.tar.gz`，其中包含一个可执行文件及第三方许可。运行环境需要兼容的 Linux 系统库和图形驱动；启动 Cargo 项目时需要 Cargo 和支持 `--expand-environment=no` 的 systemd 用户服务。
+
+### 分模块开发
+
+桌面 crate 位于 `desktop/`，后台 crate 位于仓库根目录。单独调试后台可执行 `cargo run --locked --bin quakerd`；随后打开 Quaker 会复用该实例。后台的 IPC 端点为 `$XDG_RUNTIME_DIR/quaker/control.sock`，自动启动日志位于同目录的 `daemon.log`。配置与运行历史按 `XDG_STATE_HOME` 保存，默认在 `~/.local/state/quaker/`。[本地 IPC 接口](docs/ipc.md)
 
 ## 主要功能
 

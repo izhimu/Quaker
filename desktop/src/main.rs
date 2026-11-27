@@ -12,6 +12,28 @@ use input::{
 };
 
 fn main() {
+    match std::env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => {}
+        [arg] if arg == "--daemon" => {
+            if let Err(error) = quaker_backend::run() {
+                eprintln!("Quaker: {error:#}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        [arg] if arg == "--version" => {
+            println!("Quaker {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        [arg] if arg == "--help" => {
+            println!("quaker [--help | --version]\nLaunch the Quaker desktop application.");
+            return;
+        }
+        _ => {
+            eprintln!("Unknown arguments. See quaker --help.");
+            std::process::exit(2);
+        }
+    }
     Application::new().run(|cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("backspace", Backspace, Some("TextInput")),

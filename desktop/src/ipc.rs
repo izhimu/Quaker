@@ -1,7 +1,6 @@
 use std::{
     env, fmt, fs,
     io::{BufRead, BufReader, Read, Write},
-    os::unix::net::UnixStream,
     path::PathBuf,
 };
 
@@ -186,12 +185,13 @@ impl IpcClient {
     }
 
     fn call<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T, IpcError> {
-        let mut stream = UnixStream::connect(&self.socket_path).map_err(|error| {
-            IpcError::transport(format!(
-                "无法连接 quakerd（{}）：{error}。请先启动后台，然后重连",
-                self.socket_path.display()
-            ))
-        })?;
+        let mut stream =
+            quaker_backend::launcher::connect_or_start(&self.socket_path).map_err(|error| {
+                IpcError::transport(format!(
+                    "无法连接 Quaker 后台（{}）：{error:#}。请检查启动日志后重连",
+                    self.socket_path.display()
+                ))
+            })?;
 
         let request = serde_json::to_vec(&Request {
             version: PROTOCOL_VERSION,
