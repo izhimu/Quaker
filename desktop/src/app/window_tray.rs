@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
 use futures_lite::future::race;
 use gpui::{
@@ -8,12 +8,12 @@ use gpui::{
 
 use super::{QuakerApp, Tab, TabPrev, navigate_modal};
 use crate::{
-    components::{primary_button, secondary_button},
+    components::{primary_button, secondary_button, svg_icon},
     motion::{
         DURATION_FAST, DURATION_MICRO, DURATION_STANDARD, animated_collapse, animated_presence,
-        lerp_px,
+        lerp_px, with_focus_visible,
     },
-    theme::{BORDER, DANGER, MUTED, PANEL, TEXT, ui_length},
+    theme::{ACCENT, BORDER, DANGER, HOVER, MUTED, PANEL, TEXT, WHITE, ui_length},
     tray,
 };
 
@@ -22,6 +22,8 @@ pub(super) struct ClosePrompt {
     previous_focus: Option<FocusHandle>,
     registration: Option<Task<()>>,
     tray_unavailable: bool,
+    visible: bool,
+    remember_choice: bool,
 }
 
 pub struct MinimizedWindow {
@@ -33,6 +35,7 @@ pub struct WindowResume {
     pub bounds: WindowBounds,
     selected_config: Option<String>,
     drafts: Vec<ArgumentDraftSnapshot>,
+    close_to_tray_without_prompt: bool,
 }
 
 struct ArgumentDraftSnapshot {
@@ -44,6 +47,7 @@ struct ArgumentDraftSnapshot {
 impl QuakerApp {
     pub(super) fn restore_window(&mut self, resume: WindowResume, cx: &mut Context<Self>) {
         self.open_config_after_refresh = resume.selected_config;
+        self.close_to_tray_without_prompt = resume.close_to_tray_without_prompt;
         for snapshot in resume.drafts {
             self.create_draft(snapshot.key.clone(), Some(snapshot.args), cx);
             if let Some(draft) = self.drafts.get_mut(&snapshot.key) {
@@ -70,20 +74,31 @@ impl QuakerApp {
         if self.close_prompt.is_some() {
             return;
         }
+        let skip_prompt = self.close_to_tray_without_prompt;
         let prompt = ClosePrompt {
             focus: cx.focus_handle(),
             previous_focus: window.focused(cx),
             registration: None,
             tray_unavailable: false,
+            visible: !skip_prompt,
+            remember_choice: skip_prompt,
         };
-        window.focus(&prompt.focus);
+        if prompt.visible {
+            window.focus(&prompt.focus);
+        }
         self.close_prompt = Some(prompt);
-        cx.notify();
+        if skip_prompt {
+            self.close_to_tray(window, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     pub(super) fn cancel_close_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(prompt) = self.close_prompt.take() {
-            window.focus(prompt.previous_focus.as_ref().unwrap_or(&self.tree_focus));
+            if prompt.visible {
+                window.focus(prompt.previous_focus.as_ref().unwrap_or(&self.tree_focus));
+            }
             cx.notify();
         }
     }
@@ -109,11 +124,17 @@ impl QuakerApp {
                         return;
                     };
                     if let Some(session) = session {
+                        view.close_to_tray_without_prompt = prompt.remember_choice;
                         view.send_to_tray(session, window, cx);
                         window.remove_window();
                     } else {
                         let _completed = prompt.registration.take();
                         prompt.tray_unavailable = true;
+                        if !prompt.visible {
+                            prompt.visible = true;
+                            prompt.previous_focus = window.focused(cx);
+                            window.focus(&prompt.focus);
+                        }
                         cx.notify();
                     }
                 });
@@ -123,35 +144,51 @@ impl QuakerApp {
     }
 
     pub(super) fn render_close_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let open = self.close_prompt.is_some();
+        let open = self
+            .close_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.visible);
         if let Some(prompt) = &self.close_prompt {
             self.last_close_prompt_unavailable
                 .set(prompt.tray_unavailable);
         }
-        let tray_unavailable = self
-            .close_prompt
-            .as_ref()
-            .map_or_else(|| self.last_close_prompt_unavailable.get(), |p| p.tray_unavailable);
+        let tray_unavailable = self.close_prompt.as_ref().map_or_else(
+            || self.last_close_prompt_unavailable.get(),
+            |p| p.tray_unavailable,
+        );
         let connecting = self
             .close_prompt
             .as_ref()
             .is_some_and(|prompt| prompt.registration.is_some());
-        let focus = self.close_prompt.as_ref().map(|prompt| prompt.focus.clone());
+        let focus = self
+            .close_prompt
+            .as_ref()
+            .map(|prompt| prompt.focus.clone());
+        let remember_choice = self
+            .close_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.remember_choice);
         let prefer_tray = self.prefer_tray && !tray_unavailable;
-        let on_tray = std::rc::Rc::new(cx.listener(|this, _, window, cx| this.close_to_tray(window, cx)));
-        let on_quit = std::rc::Rc::new(cx.listener(|this, _, window, _| {
+        let on_tray = Rc::new(cx.listener(|this, _, window, cx| this.close_to_tray(window, cx)));
+        let on_quit = Rc::new(cx.listener(|this, _, window, _| {
             this.close_prompt = None;
             window.remove_window();
         }));
-        let on_cancel = std::rc::Rc::new(cx.listener(|this, _, window, cx| {
+        let on_cancel = Rc::new(cx.listener(|this, _, window, cx| {
             this.cancel_close_prompt(window, cx);
         }));
-        let on_tab = std::rc::Rc::new(cx.listener(|this, _: &Tab, window, cx| {
+        let on_remember = Rc::new(cx.listener(|this, _: &ClickEvent, _, cx| {
+            if let Some(prompt) = &mut this.close_prompt {
+                prompt.remember_choice = !prompt.remember_choice;
+                cx.notify();
+            }
+        }));
+        let on_tab = Rc::new(cx.listener(|this, _: &Tab, window, cx| {
             if let Some(prompt) = &this.close_prompt {
                 navigate_modal(&prompt.focus, window, cx, false);
             }
         }));
-        let on_tab_prev = std::rc::Rc::new(cx.listener(|this, _: &TabPrev, window, cx| {
+        let on_tab_prev = Rc::new(cx.listener(|this, _: &TabPrev, window, cx| {
             if let Some(prompt) = &this.close_prompt {
                 navigate_modal(&prompt.focus, window, cx, true);
             }
@@ -163,11 +200,12 @@ impl QuakerApp {
             DURATION_STANDARD,
             DURATION_MICRO,
             move |progress, is_open| {
-                let on_tray = std::rc::Rc::clone(&on_tray);
-                let on_quit = std::rc::Rc::clone(&on_quit);
-                let on_cancel = std::rc::Rc::clone(&on_cancel);
-                let on_tab = std::rc::Rc::clone(&on_tab);
-                let on_tab_prev = std::rc::Rc::clone(&on_tab_prev);
+                let on_tray = Rc::clone(&on_tray);
+                let on_quit = Rc::clone(&on_quit);
+                let on_cancel = Rc::clone(&on_cancel);
+                let on_remember = Rc::clone(&on_remember);
+                let on_tab = Rc::clone(&on_tab);
+                let on_tab_prev = Rc::clone(&on_tab_prev);
                 let focus = focus.clone();
 
                 div()
@@ -215,12 +253,9 @@ impl QuakerApp {
                                     .text_color(rgb(TEXT))
                                     .child("关闭 Quaker"),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .child("收起后可从系统托盘恢复窗口。后台和已启动的项目会继续运行。"),
-                            )
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(
+                                "收起后可从系统托盘恢复窗口。后台和已启动的项目会继续运行。",
+                            ))
                             .child(animated_collapse(
                                 "close-prompt-tray-err",
                                 tray_unavailable,
@@ -230,6 +265,11 @@ impl QuakerApp {
                                     .text_color(rgb(DANGER))
                                     .child("无法连接系统托盘。可以重试，或选择退出 Quaker。"),
                             ))
+                            .child(div().flex().child(remember_close_checkbox(
+                                remember_choice,
+                                is_open,
+                                move |event, window, cx| on_remember(event, window, cx),
+                            )))
                             .child(
                                 div()
                                     .flex()
@@ -289,9 +329,59 @@ impl QuakerApp {
                 bounds: window.window_bounds(),
                 selected_config: self.selected_config_id.clone(),
                 drafts,
+                close_to_tray_without_prompt: self.close_to_tray_without_prompt,
             },
         });
     }
+}
+
+fn remember_close_checkbox(
+    checked: bool,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    with_focus_visible(move |show_focus| {
+        div()
+            .id("remember-close-choice")
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_1()
+            .py_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(rgba(0x00000000))
+            .text_xs()
+            .text_color(rgb(TEXT))
+            .when(enabled, |row| {
+                row.tab_index(0)
+                    .when(show_focus, |row| {
+                        row.focus(|style| style.border_color(rgb(ACCENT)))
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(HOVER)))
+                    .on_click(on_click)
+            })
+            .child(
+                div()
+                    .w(ui_length(14.))
+                    .h(ui_length(14.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(if checked { ACCENT } else { MUTED }))
+                    .when(checked, |box_el| {
+                        box_el
+                            .bg(rgb(ACCENT))
+                            .child(svg_icon("icons/check.svg", 10., WHITE))
+                    }),
+            )
+            .child("本次不再提醒")
+            .into_any_element()
+    })
 }
 
 fn close_choice_button(
