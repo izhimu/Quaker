@@ -234,7 +234,7 @@ impl QuakerApp {
         self.copy_text(text, message, cx);
     }
 
-    fn save_preferences(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn save_preferences(&mut self, cx: &mut Context<Self>) {
         self.settings_feedback = match self.write_ui_state() {
             Ok(()) => None,
             Err(error) => {

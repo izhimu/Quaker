@@ -47,7 +47,7 @@ GitHub Actions 接收 `vMAJOR.MINOR.PATCH` 标签，构建 Linux `x86_64` 和 `a
 
 - **按项目组组织源码。** 后台支持单独导入项目、扫描父目录自动建组，也支持多选已登记的项目加入同一组。一个项目可同时属于多个组。
 - **分层保存启动参数。** 为 Maven、Cargo 或 Node 设置全局默认参数，按项目或启动入口覆盖。恢复继承后，下次启动使用上层的最新值。
-- **按次管理进程和日志。** 从启动入口运行或停止服务，按运行记录读取构建输出、stdout 和 stderr。在「运行历史」中选中已结束或失败的记录，点击垃圾桶图标并确认，即可永久删除记录及日志。关闭窗口后，服务可继续运行。
+- **按次管理进程和日志。** 从启动入口运行或停止服务，按运行记录读取构建输出、stdout 和 stderr。日志默认跟随最新输出，可通过工具栏的「跟随」开关固定当前位置。在「运行历史」中选中已结束或失败的记录，点击垃圾桶图标并确认，即可永久删除记录及日志。关闭窗口后，服务可继续运行。
 - **软件设置。** 点击标题栏齿轮，调整界面动画、全局启动参数和日志刷新行为，获取 AI 接入资料，查看后台状态并复制诊断信息。
 
 ## 支持的项目
@@ -58,7 +58,7 @@ GitHub Actions 接收 `vMAJOR.MINOR.PATCH` 标签，构建 Linux `x86_64` 和 `a
 | Rust | 含 `Cargo.toml` 的包或工作区 | 选择 Cargo 报告的 bin。 |
 | Vue / React 等前端 | 含 `package.json` 的包、npm / Yarn workspace 或 pnpm 工作区根目录 | 选择 `dev`、`serve`、`start`、`preview` 或命名变体（例如 `dev:test`）。文件热更新由所选开发服务器提供。 |
 
-**Maven 启动参数。** 从「设置 → 全局启动参数 → Maven → JVM 参数」配置所有 Maven 项目的额外 JVM 参数。单独配置时，选中 Maven 启动入口，点击「配置参数」，切到「JVM 参数」并选择「项目」或「启动入口」。可以通过「批量粘贴」导入剪贴板中的整段 JVM 选项。Quaker 自带 14 项 `--add-opens`，默认 profile 为 `dev`。Spring Boot 的 `--server.port=8081` 等选项在「应用参数」里添加。保存的参数在下次启动时生效。
+**Maven 启动参数。** 从「设置 → 全局启动参数 → Maven → JVM 参数」配置所有 Maven 项目的额外 JVM 参数。单独配置时，选中 Maven 启动入口，点击「配置参数」，切到「JVM 参数」并选择「项目」或「启动入口」。可以通过「批量粘贴」导入剪贴板中的整段 JVM 选项。项目需要 `--add-opens` 时，可在 JVM 参数中显式配置。默认 profile 为 `dev`。Spring Boot 的 `--server.port=8081` 等选项在「应用参数」里添加。保存的参数在下次启动时生效。
 
 **Maven 运行环境。** Quaker 优先使用聚合根的 `mvnw`，其次使用 PATH 中的 Maven。需要指定 JDK、默认 profile 或环境变量时，可创建 `~/.config/quaker/maven.toml`（遵循 `XDG_CONFIG_HOME`）。在 `[global]` 或 `[programs."/模块绝对目录"]` 下可设置 `java_home`、`profile` 和 `env`。
 

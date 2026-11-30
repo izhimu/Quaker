@@ -4,11 +4,11 @@
 use std::{ops::Range, time::Instant};
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
-    fill, point, prelude::*, px, relative, rgb, rgba, size,
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    GlobalElementId, Hsla, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection,
+    UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -47,6 +47,7 @@ pub struct TextInput {
     is_selecting: bool,
     compact_borderless: bool,
     monospace: bool,
+    scroll_offset: Pixels,
     last_cursor_activity: Instant,
 }
 
@@ -64,6 +65,7 @@ impl TextInput {
             is_selecting: false,
             compact_borderless: false,
             monospace: false,
+            scroll_offset: px(0.),
             last_cursor_activity: Instant::now(),
         }
     }
@@ -236,7 +238,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        line.closest_index_for_x(position.x - bounds.left() + self.scroll_offset)
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -400,11 +402,13 @@ impl EntityInputHandler for TextInput {
         let range = self.range_from_utf16(range_utf16);
         Some(Bounds::from_corners(
             point(
-                bounds.left() + last_layout.x_for_index(range.start),
+                (bounds.left() + last_layout.x_for_index(range.start) - self.scroll_offset)
+                    .clamp(bounds.left(), bounds.right()),
                 bounds.top(),
             ),
             point(
-                bounds.left() + last_layout.x_for_index(range.end),
+                (bounds.left() + last_layout.x_for_index(range.end) - self.scroll_offset)
+                    .clamp(bounds.left(), bounds.right()),
                 bounds.bottom(),
             ),
         ))
@@ -416,12 +420,35 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        let line_point = self.last_bounds?.localize(&point)?;
+        let bounds = self.last_bounds?;
+        bounds.contains(&point).then_some(())?;
         let last_layout = self.last_layout.as_ref()?;
         assert_eq!(last_layout.text, self.content);
-        let utf8_index = last_layout.index_for_x(point.x - line_point.x)?;
+        let utf8_index =
+            last_layout.index_for_x(point.x - bounds.left() + self.scroll_offset)?;
         Some(self.offset_to_utf16(utf8_index))
     }
+}
+
+fn compute_horizontal_scroll(
+    cursor_x: Pixels,
+    text_width: Pixels,
+    viewport_width: Pixels,
+    prev_scroll: Pixels,
+) -> Pixels {
+    let caret_margin = px(2.);
+    if viewport_width <= caret_margin {
+        return px(0.);
+    }
+    let visible_right = viewport_width - caret_margin;
+    let max_scroll = (text_width + caret_margin - viewport_width).max(px(0.));
+    let mut scroll = prev_scroll.clamp(px(0.), max_scroll);
+    if cursor_x - scroll > visible_right {
+        scroll = (cursor_x - visible_right).min(max_scroll);
+    } else if cursor_x < scroll {
+        scroll = cursor_x.max(px(0.));
+    }
+    scroll
 }
 
 struct TextElement {
@@ -432,6 +459,7 @@ struct PrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
+    scroll_offset: Pixels,
 }
 
 impl IntoElement for TextElement {
@@ -521,16 +549,29 @@ impl Element for TextElement {
             vec![run]
         };
         let font_size = style.font_size.to_pixels(window.rem_size());
+        let focused = input.focus_handle.is_focused(window);
+        let display_len = if content_is_empty(&input.content) {
+            0
+        } else {
+            display_text.len()
+        };
         let line = window
             .text_system()
             .shape_line(display_text, font_size, &runs, None);
         let cursor_pos = line.x_for_index(cursor);
+        let text_width = line.x_for_index(display_len);
+        let viewport_width = (bounds.right() - bounds.left()).max(px(0.));
+        let scroll_offset = if focused {
+            compute_horizontal_scroll(cursor_pos, text_width, viewport_width, input.scroll_offset)
+        } else {
+            px(0.)
+        };
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top()),
+                        point(bounds.left() + cursor_pos - scroll_offset, bounds.top()),
                         size(px(1.5), bounds.bottom() - bounds.top()),
                     ),
                     rgb(0xdfe1e5),
@@ -541,11 +582,11 @@ impl Element for TextElement {
                 Some(fill(
                     Bounds::from_corners(
                         point(
-                            bounds.left() + line.x_for_index(selected_range.start),
+                            bounds.left() + line.x_for_index(selected_range.start) - scroll_offset,
                             bounds.top(),
                         ),
                         point(
-                            bounds.left() + line.x_for_index(selected_range.end),
+                            bounds.left() + line.x_for_index(selected_range.end) - scroll_offset,
                             bounds.bottom(),
                         ),
                     ),
@@ -558,6 +599,7 @@ impl Element for TextElement {
             line: Some(line),
             cursor,
             selection,
+            scroll_offset,
         }
     }
 
@@ -577,36 +619,45 @@ impl Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        if let Some(selection) = prepaint.selection.take() {
-            window.paint_quad(selection);
-        }
         let line = prepaint.line.take().unwrap();
-        line.paint(bounds.origin, window.line_height(), window, cx)
-            .unwrap();
-        if focus_handle.is_focused(window)
-            && let Some(mut cursor) = prepaint.cursor.take()
-        {
-            if !motion::is_reduced(cx) {
-                let elapsed = self
-                    .input
-                    .read(cx)
-                    .last_cursor_activity
-                    .elapsed()
-                    .as_secs_f32();
-                let opacity = if elapsed < 0.45 {
-                    1.0
-                } else {
-                    let cycle = ((elapsed - 0.45) / 1.05) % 1.0;
-                    0.22 + 0.78 * (1.0 - motion::breathe(cycle))
-                };
-                cursor.background = Hsla::from(rgb(0xdfe1e5)).opacity(opacity).into();
-                window.request_animation_frame();
+        let scroll_offset = prepaint.scroll_offset;
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if let Some(selection) = prepaint.selection.take() {
+                window.paint_quad(selection);
             }
-            window.paint_quad(cursor);
-        }
+            line.paint(
+                point(bounds.left() - scroll_offset, bounds.top()),
+                window.line_height(),
+                window,
+                cx,
+            )
+            .unwrap();
+            if focus_handle.is_focused(window)
+                && let Some(mut cursor) = prepaint.cursor.take()
+            {
+                if !motion::is_reduced(cx) {
+                    let elapsed = self
+                        .input
+                        .read(cx)
+                        .last_cursor_activity
+                        .elapsed()
+                        .as_secs_f32();
+                    let opacity = if elapsed < 0.45 {
+                        1.0
+                    } else {
+                        let cycle = ((elapsed - 0.45) / 1.05) % 1.0;
+                        0.22 + 0.78 * (1.0 - motion::breathe(cycle))
+                    };
+                    cursor.background = Hsla::from(rgb(0xdfe1e5)).opacity(opacity).into();
+                    window.request_animation_frame();
+                }
+                window.paint_quad(cursor);
+            }
+        });
         self.input.update(cx, |input, _| {
             input.last_layout = Some(line);
             input.last_bounds = Some(bounds);
+            input.scroll_offset = scroll_offset;
         });
     }
 }
@@ -640,6 +691,8 @@ impl Render for TextInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .text_xs()
             .text_color(rgb(0xdfe1e5))
             .when(self.monospace, |this| this.font_family("monospace"));
@@ -662,6 +715,8 @@ impl Render for TextInput {
                     let bg = motion::lerp_color(rgb(0x1e1f22), rgb(0x212327), t);
                     div()
                         .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .h(ui_length(30.))
                         .px_2p5()
                         .flex()
@@ -681,8 +736,47 @@ impl Render for TextInput {
     }
 }
 
+fn content_is_empty(content: &SharedString) -> bool {
+    content.is_empty()
+}
+
 impl Focusable for TextInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_horizontal_scroll;
+    use gpui::px;
+
+    #[test]
+    fn horizontal_scroll_tracks_cursor_inside_viewport() {
+        // Fits completely: never scrolls
+        assert_eq!(
+            compute_horizontal_scroll(px(80.), px(100.), px(300.), px(0.)),
+            px(0.)
+        );
+        // Cursor near end beyond viewport scrolls right with 2px caret margin
+        assert_eq!(
+            compute_horizontal_scroll(px(500.), px(500.), px(300.), px(0.)),
+            px(202.)
+        );
+        // Moving cursor back left inside current window keeps scroll steady
+        assert_eq!(
+            compute_horizontal_scroll(px(350.), px(500.), px(300.), px(202.)),
+            px(202.)
+        );
+        // Moving cursor left past viewport start scrolls back left
+        assert_eq!(
+            compute_horizontal_scroll(px(120.), px(500.), px(300.), px(202.)),
+            px(120.)
+        );
+        // Shrinking text clamps stale scroll offset
+        assert_eq!(
+            compute_horizontal_scroll(px(100.), px(100.), px(300.), px(202.)),
+            px(0.)
+        );
     }
 }

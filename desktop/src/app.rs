@@ -33,7 +33,7 @@ use crate::{
         WindowControlKind, danger_button, empty_state, empty_state_loading, icon_button, key_hint,
         kind_badge, menu_item, primary_button, run_button, save_button, secondary_button,
         section_card_header, segmented_bar, segmented_tab, separator_v, spinning_icon_button,
-        status_badge, stop_button, svg_icon, vertical_nav_bar, window_control_button,
+        status_badge, stop_button, svg_icon, toggle_switch, vertical_nav_bar, window_control_button,
     },
     input::{InputChanged, TextInput},
     ipc::{Config, Group, IpcClient, IpcError, LogStream, Project, Run, ScanWarning},
@@ -205,6 +205,7 @@ pub struct QuakerApp {
     last_cli_check_banner: std::cell::RefCell<Option<(bool, String)>>,
     update_state: UpdateState,
     auto_poll_logs: bool,
+    follow_log_output: bool,
     auto_switch_stdout: bool,
     reduce_motion: bool,
     prefer_tray: bool,
@@ -326,6 +327,7 @@ impl QuakerApp {
             last_cli_check_banner: std::cell::RefCell::new(None),
             update_state: UpdateState::Idle,
             auto_poll_logs: ui_state.auto_poll_logs,
+            follow_log_output: ui_state.follow_log_output,
             auto_switch_stdout: ui_state.auto_switch_stdout,
             reduce_motion: ui_state.reduce_motion,
             prefer_tray: ui_state.prefer_tray,
@@ -752,6 +754,7 @@ impl QuakerApp {
             collapsed_groups: self.collapsed_groups.iter().cloned().collect(),
             collapsed_projects: self.collapsed_projects.iter().cloned().collect(),
             auto_poll_logs: self.auto_poll_logs,
+            follow_log_output: self.follow_log_output,
             auto_switch_stdout: self.auto_switch_stdout,
             reduce_motion: self.reduce_motion,
             prefer_tray: self.prefer_tray,
@@ -2082,6 +2085,14 @@ impl QuakerApp {
         cx.notify();
     }
 
+    fn toggle_log_follow(&mut self, cx: &mut Context<Self>) {
+        self.follow_log_output = !self.follow_log_output;
+        if self.follow_log_output && let Some(console) = &self.logs {
+            console.read(cx).scroll_handle().scroll_to_bottom();
+        }
+        self.save_preferences(cx);
+    }
+
     fn load_logs(&mut self, cx: &mut Context<Self>) {
         self.load_logs_internal(false, cx);
     }
@@ -2118,10 +2129,11 @@ impl QuakerApp {
                 match result {
                     Ok(logs) => {
                         this.connected = true;
+                        let follow = this.follow_log_output;
                         if let Some(console) = &this.logs {
-                            console.update(cx, |console, cx| console.set_output(logs, cx));
+                            console.update(cx, |console, cx| console.set_output(logs, follow, cx));
                         } else {
-                            this.logs = Some(cx.new(|cx| LogConsole::new(logs, cx)));
+                            this.logs = Some(cx.new(|cx| LogConsole::new(logs, follow, cx)));
                         }
                     }
                     Err(error) => {
@@ -5879,6 +5891,22 @@ impl QuakerApp {
                                                 ),
                                         )
                                     })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .child("跟随")
+                                            .child(toggle_switch(
+                                                "logs-follow-output",
+                                                self.follow_log_output,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.toggle_log_follow(cx);
+                                                }),
+                                            )),
+                                    )
                                     .child(icon_button(
                                         "copy-logs",
                                         "icons/copy.svg",
@@ -5968,6 +5996,7 @@ impl QuakerApp {
                         let logs_loading = self.logs_loading;
                         let has_run = self.selected_run_id.is_some();
                         let logs_data = self.logs.clone();
+                        let log_scroll = logs.map(|console| console.scroll_handle().clone());
                         animated_enter(pane_id, DURATION_FAST, ease_out_cubic, move |delta| {
                             div()
                                 .id("log-content")
@@ -5975,6 +6004,9 @@ impl QuakerApp {
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_scroll()
+                                .when_some(log_scroll.as_ref(), |container, handle| {
+                                    container.track_scroll(handle)
+                                })
                                 .p_3p5()
                                 .bg(rgb(CONSOLE_BG))
                                 .text_color(rgb(TEXT))
@@ -6328,7 +6360,7 @@ fn navigate_modal(focus: &FocusHandle, window: &mut Window, cx: &mut App, backwa
     cx.stop_propagation();
 }
 
-const JVM_ARGUMENTS_HINT: &str = "这里配置额外的 JVM 参数。Quaker 自动添加 14 个 --add-opens。可复制整段命令行选项后点击「批量粘贴」。";
+const JVM_ARGUMENTS_HINT: &str = "填写所需的 JVM 参数，或通过「批量粘贴」导入整段命令行选项。";
 
 fn argument_key(scope: &str, id: &str, kind: ArgumentKind) -> String {
     match kind {

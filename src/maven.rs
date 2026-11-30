@@ -308,23 +308,6 @@ pub fn validate_jvm_args(values: &[String]) -> Result<()> {
     Ok(())
 }
 
-const JAVA_OPENS: &[&str] = &[
-    "java.lang",
-    "java.lang.reflect",
-    "java.lang.invoke",
-    "java.math",
-    "sun.net.util",
-    "java.io",
-    "java.net",
-    "java.nio",
-    "java.security",
-    "java.text",
-    "java.time",
-    "java.util",
-    "java.util.concurrent",
-    "java.util.concurrent.atomic",
-];
-
 pub fn build(cfg: &Config, logs: &Path) -> Result<Launch> {
     let root = Path::new(&cfg.root);
     let module = Path::new(&cfg.manifest)
@@ -417,11 +400,7 @@ pub fn build(cfg: &Config, logs: &Path) -> Result<Launch> {
         std::iter::once(classes)
             .chain(env::split_paths(deps.trim()).filter(|p| !p.as_os_str().is_empty())),
     )?;
-    let mut argv: Vec<String> = JAVA_OPENS
-        .iter()
-        .map(|p| format!("--add-opens=java.base/{p}=ALL-UNNAMED"))
-        .collect();
-    argv.extend(cfg.jvm_args.iter().cloned());
+    let mut argv = cfg.jvm_args.clone();
     argv.extend([
         format!("-Dspring.profiles.active={profile}"),
         "-cp".into(),

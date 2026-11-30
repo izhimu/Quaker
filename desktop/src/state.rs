@@ -69,6 +69,8 @@ pub struct UiState {
     #[serde(default = "default_true")]
     pub auto_poll_logs: bool,
     #[serde(default = "default_true")]
+    pub follow_log_output: bool,
+    #[serde(default = "default_true")]
     pub auto_switch_stdout: bool,
     #[serde(default)]
     pub reduce_motion: bool,
@@ -88,6 +90,7 @@ impl Default for UiState {
             collapsed_groups: Vec::new(),
             collapsed_projects: Vec::new(),
             auto_poll_logs: true,
+            follow_log_output: true,
             auto_switch_stdout: true,
             reduce_motion: false,
             prefer_tray: true,
@@ -181,6 +184,7 @@ mod tests {
                 collapsed_groups: vec!["g-2".into(), "g-1".into()],
                 collapsed_projects: vec!["p-b".into(), "p-a".into()],
                 auto_poll_logs: false,
+                follow_log_output: false,
                 auto_switch_stdout: true,
                 reduce_motion: true,
                 prefer_tray: false,
@@ -195,6 +199,7 @@ mod tests {
         assert_eq!(loaded.collapsed_groups, vec!["g-1", "g-2"]);
         assert_eq!(loaded.collapsed_projects, vec!["p-a", "p-b"]);
         assert!(!loaded.auto_poll_logs);
+        assert!(!loaded.follow_log_output);
         assert!(loaded.auto_switch_stdout);
         assert!(loaded.reduce_motion);
         assert!(!loaded.prefer_tray);
@@ -211,6 +216,7 @@ mod tests {
         fs::write(&path, r#"{"auto_poll_logs":false,"sidebar_width":340}"#).unwrap();
         let loaded = load_from(&path);
         assert!(!loaded.auto_poll_logs);
+        assert!(loaded.follow_log_output);
         assert_eq!(loaded.sidebar_width, 340);
         assert_eq!(loaded.appearance, AppearancePreferences::default());
 

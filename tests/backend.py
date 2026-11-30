@@ -291,7 +291,7 @@ QUAKER_APP_ENV = "from module"
         run = self.call("start", config_id=cfg["id"])
         self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", f"quaker-{run['id']}.service"],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        expected = "shared|test|two words|from module|jvm value|true|true"
+        expected = "shared|test|two words|from module|jvm value|true|false"
         for _ in range(100):
             text = self.call("logs", run_id=run["id"], stream="stdout")["text"]
             if expected in text:

@@ -2,7 +2,7 @@ use std::{borrow::Cow, ops::Range, sync::LazyLock};
 
 use gpui::{
     ClipboardItem, Context, CursorStyle, FocusHandle, HighlightStyle, MouseButton, MouseDownEvent,
-    Pixels, Point, SharedString, StyledText, TextLayout, UnderlineStyle, Window,
+    Pixels, Point, ScrollHandle, SharedString, StyledText, TextLayout, UnderlineStyle, Window,
     combine_highlights, div, prelude::*, px, rgb,
 };
 use regex::Regex;
@@ -43,6 +43,7 @@ struct SelectionDrag {
 
 pub(super) struct LogConsole {
     focus: FocusHandle,
+    scroll_handle: ScrollHandle,
     text: SharedString,
     pub(super) truncated: bool,
     highlights: Vec<Highlight>,
@@ -53,9 +54,10 @@ pub(super) struct LogConsole {
 }
 
 impl LogConsole {
-    pub(super) fn new(output: LogOutput, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(output: LogOutput, follow: bool, cx: &mut Context<Self>) -> Self {
         let mut console = Self {
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            scroll_handle: ScrollHandle::new(),
             text: SharedString::default(),
             truncated: false,
             highlights: Vec::new(),
@@ -64,11 +66,11 @@ impl LogConsole {
             drag: None,
             hovering_link: false,
         };
-        console.set_output(output, cx);
+        console.set_output(output, follow, cx);
         console
     }
 
-    pub(super) fn set_output(&mut self, output: LogOutput, cx: &mut Context<Self>) {
+    pub(super) fn set_output(&mut self, output: LogOutput, follow: bool, cx: &mut Context<Self>) {
         self.truncated = output.truncated;
         let text = match SGR.replace_all(&output.text, "") {
             Cow::Borrowed(_) => output.text,
@@ -85,7 +87,14 @@ impl LogConsole {
         self.hovering_link = false;
         (self.highlights, self.links) = parse(&text);
         self.text = text.into();
+        if follow {
+            self.scroll_handle.scroll_to_bottom();
+        }
         cx.notify();
+    }
+
+    pub(super) fn scroll_handle(&self) -> &ScrollHandle {
+        &self.scroll_handle
     }
 
     pub(super) fn text(&self) -> &str {
