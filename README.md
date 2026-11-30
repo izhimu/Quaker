@@ -66,9 +66,9 @@ GitHub Actions 接收 `vMAJOR.MINOR.PATCH` 标签，构建 Linux `x86_64` 和 `a
 
 ## AI 接入
 
-在「设置 → AI 接入」点击「安装 Skill」，即可安装到 `~/.agents/skills/quaker-projects/SKILL.md`。使用其他 Skill 目录的客户端可从设置页复制内容后手动安装。将 `quaker` 加到客户端的 `PATH`，或把设置页显示的可执行文件路径提供给客户端。 [项目查询 Skill](skills/quaker-projects/SKILL.md)
+在「设置 → AI 接入」可检查 Skill 安装状态并一键安装或更新到 `~/.agents/skills/quaker/SKILL.md`。使用其他 Skill 目录的客户端可从设置页复制内容后手动安装，或通过 `quaker skill status` / `quaker skill install` 管理。将 `quaker` 加到客户端的 `PATH`，或把设置页显示的可执行文件路径提供给客户端。 [Quaker Skill](skills/quaker/SKILL.md)
 
-在后端模块下可以问 AI「和这个服务同组的前端源码在哪里？」。Skill 使用 `quaker resolve-path <绝对路径>` 查找已登记的项目、项目组和组内成员，使用 `quaker group-projects <组ID>` 查询已知项目组。这两条命令在 stdout 返回目录和启动入口的 JSON，失败时在 stderr 给出原因并以非零状态退出。首次查询会按需启动后台。`quaker check` 返回已登记项目数，`quaker skill` 输出可安装的 `SKILL.md`。 [本地 IPC 接口](docs/ipc.md)
+在项目中可让 AI 查询同组前后端目录与启动入口、列出配置与实时状态（`list` / `dashboard` / `status`）、启停或重启服务（`start` / `stop` / `restart`）、排查构建与运行日志（`runs` / `logs`），以及导入目录、管理分组或调整启动参数。所有命令在 stdout 返回 JSON（`quaker skill` 输出原始 `SKILL.md`），失败时在 stderr 给出原因并以非零状态退出。首次查询会按需启动后台。`quaker check` 返回已登记项目数。 [本地 IPC 接口](docs/ipc.md)
 
 已有的 `quaker mcp --stdio` 配置可以继续查询项目组。
 

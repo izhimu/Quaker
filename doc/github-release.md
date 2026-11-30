@@ -15,7 +15,7 @@ Quaker 通过推送 `vMAJOR.MINOR.PATCH` 标签触发 GitHub Actions。两种 Li
   ./scripts/package-linux.sh v0.1.0
   ```
 
-- 审查并提交发行内容。版本变更涉及 `Cargo.toml`、`Cargo.lock`、`desktop/Cargo.toml` 和 `desktop/Cargo.lock`。首次发布还要确认目标提交包含 `.github/workflows/release.yml`、`scripts/package-linux.sh` 和 `skills/quaker-projects/SKILL.md`，以及本次要交付的全部源码和资源。把发行提交合入 GitHub 的 `main` 后再打标签。
+- 审查并提交发行内容。版本变更涉及 `Cargo.toml`、`Cargo.lock`、`desktop/Cargo.toml` 和 `desktop/Cargo.lock`。首次发布还要确认目标提交包含 `.github/workflows/release.yml`、`scripts/package-linux.sh` 和 `skills/quaker/SKILL.md`，以及本次要交付的全部源码和资源。把发行提交合入 GitHub 的 `main` 后再打标签。
 
 本地包会生成在 `target/dist/`。GitHub Actions 会从标签指向的提交重新构建两个架构的发行包。
 

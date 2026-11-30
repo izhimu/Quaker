@@ -13,7 +13,7 @@
 ```mermaid
 flowchart LR
     UI["Rust / GPUI 桌面端"] -->|本机 socket| D["quakerd"]
-    AI["AI 客户端 + quaker-projects Skill"] <-->|命令行 / JSON| CLI["quaker CLI"]
+    AI["AI 客户端 + quaker Skill"] <-->|命令行 / JSON| CLI["quaker CLI"]
     CLI -->|本机 socket| D
     D --> DB["SQLite 配置、运行和操作记录"]
     D --> A["JVM（Maven、Gradle） / Cargo / Node 包脚本"]
@@ -142,7 +142,7 @@ Rust 的更新操作为“构建并重启”。可选文件监听覆盖目标及
 
 ## AI 控制协议
 
-当前采用 `quaker-projects` Skill 和本地 CLI。`quaker resolve-path <绝对路径>` 与 `quaker group-projects <组ID>` 查询当前用户已登记的项目和组，返回项目元数据和启动入口。`quaker check` 检查后台连接。CLI 成功时在 stdout 返回 JSON，失败时以非零状态退出并在 stderr 给出错误。已有 MCP 配置可继续使用兼容入口。下表的运行控制、配置权限和日志查询属于后续设计。 [项目查询 Skill](../skills/quaker-projects/SKILL.md)
+当前采用 `quaker` Skill 和本地 CLI。`quaker` CLI 已支持项目与组查询（`resolve-path`、`group-projects`、`groups`、`projects`、`list`、`dashboard`、`status`）、服务启停（`start`、`stop`、`restart`）、运行记录与日志读取（`runs`、`logs`、`delete-run`）、导入与分组/参数管理，以及 `check` 与 `skill [status|install|update]`。CLI 成功时在 stdout 返回 JSON（`skill` 原文输出），失败时以非零状态退出并在 stderr 给出错误。已有 MCP 配置可继续使用兼容入口。下表的异步 operation 队列与细粒度授权属于后续设计。 [Quaker Skill](../skills/quaker/SKILL.md)
 
 | 拟定 CLI 命令 | 输入 | 结果 |
 | --- | --- | --- |

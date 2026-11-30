@@ -2,23 +2,18 @@ mod font_picker;
 
 pub(super) use font_picker::TerminalFontPicker;
 
-use std::{
-    env, fs,
-    io::{ErrorKind, Write},
-    ops::RangeInclusive,
-    path::PathBuf,
-    process::Command,
-    rc::Rc,
-};
+use std::{ops::RangeInclusive, path::PathBuf, process::Command, rc::Rc};
 
-use anyhow::{Context as _, Result, ensure};
 use gpui::{
     Context, Entity, Focusable, KeyDownEvent, SharedString, Subscription, TextSystem, Window, div,
     font, prelude::*, px, rgb,
 };
 use quaker_backend::{
     ArgumentKind,
-    cli::{Check, SKILL},
+    cli::{
+        Check, SKILL, SkillInstallAction, SkillInstallState, SkillStatusReport,
+        install_skill as install_quaker_skill, skill_install_path, skill_status,
+    },
 };
 
 use super::{
@@ -44,34 +39,8 @@ use crate::{
     update::{self, Check as UpdateCheck},
 };
 
+const SKILL_CHECK_KEY: &str = "settings:skill-check";
 const SKILL_INSTALL_KEY: &str = "settings:skill-install";
-
-fn install_project_skill() -> Result<PathBuf> {
-    let directory = env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .context("无法定位主目录")?
-        .join(".agents/skills/quaker-projects");
-    let path = directory.join("SKILL.md");
-    fs::create_dir_all(&directory).with_context(|| format!("无法创建 {}", directory.display()))?;
-    let mut staged = tempfile::NamedTempFile::new_in(&directory)?;
-    staged.write_all(SKILL.as_bytes())?;
-    match staged.persist_noclobber(&path) {
-        Ok(_) => Ok(path),
-        Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
-            let existing = fs::symlink_metadata(&path)?;
-            ensure!(
-                existing.is_file()
-                    && existing.len() == SKILL.len() as u64
-                    && fs::read(&path)? == SKILL.as_bytes(),
-                "{} 已有其他内容，请先备份并移走现有文件",
-                path.display(),
-            );
-            Ok(path)
-        }
-        Err(error) => Err(error).with_context(|| format!("无法写入 {}", path.display())),
-    }
-}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum SettingsTab {
@@ -225,6 +194,8 @@ impl QuakerApp {
         self.settings_feedback = None;
         if tab == SettingsTab::TypeDefaults {
             self.ensure_settings_type_editor(cx);
+        } else if tab == SettingsTab::Ai {
+            self.check_skill_status(cx);
         }
         cx.notify();
     }
@@ -435,27 +406,75 @@ impl QuakerApp {
         .detach();
     }
 
+    fn check_skill_status(&mut self, cx: &mut Context<Self>) {
+        if !self.pending.insert(SKILL_CHECK_KEY.into()) {
+            return;
+        }
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async { skill_status().map_err(|error| format!("{error:#}")) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.pending.remove(SKILL_CHECK_KEY);
+                this.skill_status = Some(result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn install_skill(&mut self, cx: &mut Context<Self>) {
         if !self.pending.insert(SKILL_INSTALL_KEY.into()) {
             return;
         }
         self.settings_feedback = None;
         cx.notify();
-        let task = cx.background_executor().spawn(async { install_project_skill() });
+        let task = cx
+            .background_executor()
+            .spawn(async { install_quaker_skill().map_err(|error| format!("{error:#}")) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.pending.remove(SKILL_INSTALL_KEY);
-                this.settings_feedback = Some(match result {
-                    Ok(path) => (
-                        NotificationKind::Info,
-                        format!("Skill 已安装到 {}", path.display()),
-                    ),
-                    Err(error) => (
-                        NotificationKind::Error,
-                        format!("安装 Skill 失败：{error:#}"),
-                    ),
-                });
+                match result {
+                    Ok(report) => {
+                        let legacy_note = if report.removed_legacy {
+                            "（已清理旧版 quaker-projects Skill）"
+                        } else {
+                            ""
+                        };
+                        let message = match report.action {
+                            SkillInstallAction::Installed => {
+                                format!("Skill 已安装到 {}{legacy_note}", report.path.display())
+                            }
+                            SkillInstallAction::Updated => {
+                                format!("Skill 已更新到 {}{legacy_note}", report.path.display())
+                            }
+                            SkillInstallAction::Unchanged => {
+                                format!(
+                                    "Skill 已是最新版本（{}）{legacy_note}",
+                                    report.path.display()
+                                )
+                            }
+                        };
+                        this.skill_status = Some(Ok(SkillStatusReport {
+                            name: report.name,
+                            path: report.path,
+                            status: report.status,
+                            legacy_path: None,
+                        }));
+                        this.settings_feedback = Some((NotificationKind::Info, message));
+                        this.check_skill_status(cx);
+                    }
+                    Err(error) => {
+                        this.settings_feedback = Some((
+                            NotificationKind::Error,
+                            format!("安装/更新 Skill 失败：{error}"),
+                        ));
+                    }
+                }
                 cx.notify();
             });
         })
@@ -1340,7 +1359,96 @@ impl QuakerApp {
             Err(error) => format!("无法定位：{error}"),
         };
         let checking = self.pending.contains("settings:cli-check");
+        let checking_skill = self.pending.contains(SKILL_CHECK_KEY);
         let installing = self.pending.contains(SKILL_INSTALL_KEY);
+        let skill_path_display = self
+            .skill_status
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .map(|report| report.path.display().to_string())
+            .or_else(|| skill_install_path().ok().map(|p| p.display().to_string()))
+            .unwrap_or_else(|| "~/.agents/skills/quaker/SKILL.md".into());
+        let (skill_badge_label, skill_badge_color, skill_banner) = if checking_skill {
+            ("正在检查…", WARNING, None)
+        } else {
+            match &self.skill_status {
+                Some(Ok(report)) => {
+                    let legacy_hint = if report.legacy_path.is_some() {
+                        " 检测到旧版 quaker-projects Skill，安装或更新时将自动清理。"
+                    } else {
+                        ""
+                    };
+                    match report.status {
+                        SkillInstallState::NotInstalled => (
+                            "未安装",
+                            MUTED,
+                            Some((
+                                false,
+                                format!("尚未安装 quaker Skill，点击「安装 Skill」即可部署。{legacy_hint}"),
+                            )),
+                        ),
+                        SkillInstallState::Installed => (
+                            "已安装",
+                            SUCCESS_BRIGHT,
+                            Some((
+                                false,
+                                if report.legacy_path.is_some() {
+                                    format!("已安装最新版本的 quaker Skill。{legacy_hint}")
+                                } else {
+                                    "已安装最新版本的 quaker Skill。".into()
+                                },
+                            )),
+                        ),
+                        SkillInstallState::UpdateAvailable => (
+                            "可更新",
+                            WARNING,
+                            Some((
+                                false,
+                                format!(
+                                    "检测到本地 Skill 与当前 Quaker 版本不一致，点击「更新 Skill」即可升级。{legacy_hint}"
+                                ),
+                            )),
+                        ),
+                    }
+                }
+                Some(Err(error)) => (
+                    "检查失败",
+                    DANGER,
+                    Some((true, format!("检查 Skill 状态失败：{error}"))),
+                ),
+                None => ("待检查", MUTED, None),
+            }
+        };
+        let (install_btn_label, install_btn_enabled) = if installing {
+            let is_update = matches!(
+                &self.skill_status,
+                Some(Ok(report)) if report.status == SkillInstallState::UpdateAvailable
+            );
+            (
+                if is_update {
+                    "正在更新…"
+                } else {
+                    "正在安装…"
+                },
+                false,
+            )
+        } else {
+            match &self.skill_status {
+                Some(Ok(report))
+                    if report.status == SkillInstallState::Installed
+                        && report.legacy_path.is_none() =>
+                {
+                    ("已安装", false)
+                }
+                Some(Ok(report))
+                    if report.status == SkillInstallState::UpdateAvailable
+                        || report.legacy_path.is_some() =>
+                {
+                    ("更新 Skill", !checking_skill)
+                }
+                _ => ("安装 Skill", !checking_skill),
+            }
+        };
 
         div()
             .flex()
@@ -1348,7 +1456,7 @@ impl QuakerApp {
             .gap_5()
             .child(settings_page_header(
                 "AI 接入",
-                "配置 quaker-projects Skill 与本地 CLI，使 AI 助手能够检索同组项目的源码目录与启动入口。",
+                "配置 quaker Skill 与本地 CLI，使 AI 助手能够查询项目组、监控运行状态、启停服务并排查日志。",
                 None,
             ))
             .child(
@@ -1425,21 +1533,71 @@ impl QuakerApp {
                     }),
             )
             .child(
-                settings_card("Agent Skill（quaker-projects/SKILL.md）")
+                settings_card("Agent Skill（quaker/SKILL.md）")
                     .child(settings_detail(
-                        "默认安装到 ~/.agents/skills/quaker-projects/SKILL.md。AI 客户端可通过 PATH 或上方的路径调用 quaker。",
+                        "默认安装到 ~/.agents/skills/quaker/SKILL.md。支持查询项目组与运行状态、启停/重启服务、读取构建与运行日志及管理参数。",
                     ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(BACKGROUND))
+                            .border_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family("monospace")
+                                    .text_xs()
+                                    .text_color(rgb(TEXT))
+                                    .truncate()
+                                    .child(skill_path_display),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(with_opacity(skill_badge_color, 0.14))
+                                    .border_1()
+                                    .border_color(with_opacity(skill_badge_color, 0.35))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(skill_badge_color))
+                                    .child(skill_badge_label),
+                            ),
+                    )
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap_3()
+                            .gap_2()
+                            .child(spinning_secondary_button(
+                                "settings-check-skill",
+                                "icons/refresh.svg",
+                                if checking_skill {
+                                    "正在检查…"
+                                } else {
+                                    "检查状态"
+                                }
+                                .into(),
+                                !checking_skill && !installing,
+                                checking_skill,
+                                cx.listener(|this, _, _, cx| this.check_skill_status(cx)),
+                            ))
                             .child(primary_button(
                                 "settings-install-skill",
                                 None,
-                                if installing { "正在安装…" } else { "安装 Skill" }.into(),
-                                !installing,
+                                install_btn_label.into(),
+                                install_btn_enabled,
                                 cx.listener(|this, _, _, cx| this.install_skill(cx)),
                             ))
                             .child(secondary_button(
@@ -1452,6 +1610,9 @@ impl QuakerApp {
                                 }),
                             )),
                     )
+                    .when_some(skill_banner, |card, (is_error, message)| {
+                        card.child(settings_notice_banner(is_error, message))
+                    })
                     .child(
                         div()
                             .id("settings-skill-preview")

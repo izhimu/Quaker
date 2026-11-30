@@ -1,47 +1,519 @@
-//! Headless commands used by the Quaker project discovery skill.
+//! Headless commands and skill installation management for Quaker.
 
+use crate::ArgumentKind;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     env,
     ffi::OsString,
-    io::{self, BufRead, BufReader, Read, Write},
-    path::PathBuf,
+    fs,
+    io::{self, BufRead, BufReader, ErrorKind, Read, Write},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     time::Duration,
 };
+use uuid::Uuid;
 
-pub const SKILL: &str = include_str!("../skills/quaker-projects/SKILL.md");
-pub const HELP: &str = "  resolve-path <absolute-path>  Find the registered project and its groups\n  group-projects <group-id>     List a group's projects and launch entries\n  check                         Check the local backend connection\n  skill                         Print the Quaker project discovery SKILL.md";
+pub const SKILL_NAME: &str = "quaker";
+pub const SKILL: &str = include_str!("../skills/quaker/SKILL.md");
+pub const HELP: &str = concat!(
+    "  resolve-path <absolute-path>  Find the registered project and its groups\n",
+    "  group-projects <group-id>     List a group's projects and launch entries\n",
+    "  groups                        List all project groups\n",
+    "  projects                      List all registered projects\n",
+    "  list                          List all launch configs and active runs\n",
+    "  dashboard                     Show live runtime instances, ports, and system metrics\n",
+    "  status <config-id>            Show one launch config and its live runtime status\n",
+    "  start <config-id>             Build (if needed) and start a launch config\n",
+    "  stop <config-id> [run-id]     Stop a running instance\n",
+    "  restart <config-id> [run-id]  Stop any active instance, rebuild, and start again\n",
+    "  runs <config-id>              List run history for a launch config\n",
+    "  logs <run-id> [--stream S]    Read logs (stream: stdout | stderr | build)\n",
+    "  delete-run <config-id> <run-id>\n",
+    "                                Delete an exited or failed run and its logs\n",
+    "  import <absolute-path>        Import a Maven, Cargo, or Node project directory\n",
+    "  scan-group <absolute-path>    Scan a parent directory and create/update a group\n",
+    "  create-group <name> [id...]   Create a project group\n",
+    "  add-to-group <group-id> <project-id>...\n",
+    "                                Add projects to a group\n",
+    "  remove-from-group <group-id> <project-id>...\n",
+    "                                Remove projects from a group\n",
+    "  configure <config-id> [--jvm] (--inherit | --empty | -- [arg...])\n",
+    "                                Configure or reset target-level arguments\n",
+    "  project-settings <project-id> [--jvm]\n",
+    "                                Read project-level argument overrides\n",
+    "  project-configure <project-id> [--jvm] (--inherit | --empty | -- [arg...])\n",
+    "                                Configure or reset project-level arguments\n",
+    "  type-settings <kind> [--jvm]  Read type-level argument overrides (maven|cargo|node)\n",
+    "  type-configure <kind> [--jvm] (--inherit | --empty | -- [arg...])\n",
+    "                                Configure or reset type-level arguments\n",
+    "  check                         Check the local backend connection\n",
+    "  skill [status|install|update] Print SKILL.md, or check/install/update ~/.agents/skills/quaker",
+);
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Check {
     pub registered_projects: usize,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillInstallState {
+    NotInstalled,
+    Installed,
+    UpdateAvailable,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillInstallAction {
+    Installed,
+    Updated,
+    Unchanged,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SkillStatusReport {
+    pub name: String,
+    pub path: PathBuf,
+    pub status: SkillInstallState,
+    pub legacy_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SkillInstallReport {
+    pub name: String,
+    pub path: PathBuf,
+    pub status: SkillInstallState,
+    pub action: SkillInstallAction,
+    pub removed_legacy: bool,
+}
+
+fn home_dir() -> Result<PathBuf> {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .context("无法定位主目录")
+}
+
+pub fn skill_install_path() -> Result<PathBuf> {
+    Ok(skill_install_path_in(&home_dir()?))
+}
+
+fn skill_install_path_in(home: &Path) -> PathBuf {
+    home.join(".agents/skills")
+        .join(SKILL_NAME)
+        .join("SKILL.md")
+}
+
+fn legacy_skill_path_in(home: &Path) -> PathBuf {
+    home.join(".agents/skills/quaker-projects/SKILL.md")
+}
+
+pub fn skill_status() -> Result<SkillStatusReport> {
+    skill_status_in(&home_dir()?)
+}
+
+fn skill_status_in(home: &Path) -> Result<SkillStatusReport> {
+    let path = skill_install_path_in(home);
+    let legacy = legacy_skill_path_in(home);
+    let legacy_path = match fs::symlink_metadata(&legacy) {
+        Ok(_) => Some(legacy),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error).with_context(|| format!("无法检查 {}", legacy.display())),
+    };
+
+    let status = match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => SkillInstallState::NotInstalled,
+        Err(error) => return Err(error).with_context(|| format!("无法检查 {}", path.display())),
+        Ok(meta) => {
+            ensure!(
+                !meta.is_dir(),
+                "{} 是目录，无法作为 Skill 文件",
+                path.display()
+            );
+            let existing =
+                fs::read(&path).with_context(|| format!("无法读取 {}", path.display()))?;
+            if existing == SKILL.as_bytes() {
+                SkillInstallState::Installed
+            } else {
+                SkillInstallState::UpdateAvailable
+            }
+        }
+    };
+
+    Ok(SkillStatusReport {
+        name: SKILL_NAME.to_owned(),
+        path,
+        status,
+        legacy_path,
+    })
+}
+
+pub fn install_skill() -> Result<SkillInstallReport> {
+    install_skill_in(&home_dir()?)
+}
+
+fn install_skill_in(home: &Path) -> Result<SkillInstallReport> {
+    let current = skill_status_in(home)?;
+    let path = current.path;
+    let directory = path.parent().context("无效的 Skill 目录")?;
+
+    let action = match current.status {
+        SkillInstallState::Installed => SkillInstallAction::Unchanged,
+        SkillInstallState::NotInstalled | SkillInstallState::UpdateAvailable => {
+            fs::create_dir_all(directory)
+                .with_context(|| format!("无法创建 {}", directory.display()))?;
+            let temp_path = directory.join(format!(".SKILL.md.tmp.{}", Uuid::new_v4()));
+            let write_result = (|| -> Result<()> {
+                fs::write(&temp_path, SKILL.as_bytes())
+                    .with_context(|| format!("无法写入 {}", temp_path.display()))?;
+                fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o644))?;
+                fs::rename(&temp_path, &path)
+                    .with_context(|| format!("无法更新 {}", path.display()))?;
+                Ok(())
+            })();
+            if let Err(error) = write_result {
+                let _ = fs::remove_file(&temp_path);
+                return Err(error);
+            }
+            if current.status == SkillInstallState::NotInstalled {
+                SkillInstallAction::Installed
+            } else {
+                SkillInstallAction::Updated
+            }
+        }
+    };
+
+    let removed_legacy = match current.legacy_path {
+        Some(legacy) => cleanup_legacy_skill(&legacy)?,
+        None => false,
+    };
+
+    Ok(SkillInstallReport {
+        name: SKILL_NAME.to_owned(),
+        path,
+        status: SkillInstallState::Installed,
+        action,
+        removed_legacy,
+    })
+}
+
+fn cleanup_legacy_skill(legacy_file: &Path) -> Result<bool> {
+    let Ok(meta) = fs::symlink_metadata(legacy_file) else {
+        return Ok(false);
+    };
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    let Ok(content) = fs::read_to_string(legacy_file) else {
+        return Ok(false);
+    };
+    if !(content.contains("name: quaker-projects") && content.contains("quaker resolve-path")) {
+        return Ok(false);
+    }
+    fs::remove_file(legacy_file)
+        .with_context(|| format!("无法移除旧版 Skill {}", legacy_file.display()))?;
+    if let Some(dir) = legacy_file.parent() {
+        let _ = fs::remove_dir(dir);
+    }
+    Ok(true)
+}
+
 /// Return None for arguments owned by the desktop or daemon entry point.
 pub fn dispatch(args: &[OsString]) -> Option<Result<()>> {
     let command = args.first()?.to_str()?;
     match command {
-        "resolve-path" | "group-projects" | "check" | "skill" => Some(run(command, &args[1..])),
+        "resolve-path" | "group-projects" | "groups" | "projects" | "list" | "dashboard"
+        | "status" | "start" | "stop" | "restart" | "runs" | "logs" | "delete-run" | "import"
+        | "scan-group" | "create-group" | "add-to-group" | "remove-from-group" | "configure"
+        | "project-settings" | "project-configure" | "type-settings" | "type-configure"
+        | "check" | "skill" => Some(run(command, &args[1..])),
         _ => None,
     }
 }
 
+fn utf8_arg<'a>(arg: &'a OsString, name: &str) -> Result<&'a str> {
+    arg.to_str()
+        .filter(|value| !value.trim().is_empty())
+        .with_context(|| format!("INVALID: 需要有效的 {name}"))
+}
+
+fn absolute_utf8_path(arg: &OsString) -> Result<&str> {
+    let path = Path::new(arg);
+    ensure!(path.is_absolute(), "INVALID: 需要绝对路径");
+    path.to_str().context("INVALID: 路径必须是有效的 UTF-8")
+}
+
+fn parse_logs_args(args: &[OsString]) -> Result<(&str, &str)> {
+    let mut run_id: Option<&str> = None;
+    let mut stream: Option<&str> = None;
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx]
+            .to_str()
+            .context("INVALID: 参数必须是有效的 UTF-8")?;
+        if arg == "--stream" {
+            idx += 1;
+            let value = args
+                .get(idx)
+                .context("INVALID: --stream 缺少参数值")?
+                .to_str()
+                .context("INVALID: 日志流名称无效")?;
+            ensure!(stream.is_none(), "INVALID: 重复指定了 --stream");
+            stream = Some(value);
+        } else if let Some(value) = arg.strip_prefix("--stream=") {
+            ensure!(stream.is_none(), "INVALID: 重复指定了 --stream");
+            stream = Some(value);
+        } else if run_id.is_none() {
+            ensure!(!arg.trim().is_empty(), "INVALID: 需要有效的 run_id");
+            run_id = Some(arg);
+        } else if stream.is_none() {
+            stream = Some(arg);
+        } else {
+            bail!("参数无效，请使用 --help");
+        }
+        idx += 1;
+    }
+    let run_id = run_id.context("INVALID: 缺少 run_id")?;
+    let stream = stream.unwrap_or("stdout");
+    ensure!(
+        matches!(stream, "stdout" | "stderr" | "build"),
+        "INVALID: 日志流仅支持 stdout、stderr 或 build"
+    );
+    Ok((run_id, stream))
+}
+
+fn parse_settings_target(args: &[OsString], target_name: &str) -> Result<(String, ArgumentKind)> {
+    let mut target: Option<String> = None;
+    let mut argument_kind = ArgumentKind::App;
+    for arg in args {
+        let s = arg.to_str().context("INVALID: 参数必须是有效的 UTF-8")?;
+        if s == "--jvm" {
+            argument_kind = ArgumentKind::Jvm;
+        } else if s.starts_with('-') {
+            bail!("INVALID: 未知选项 {s}");
+        } else if target.is_none() {
+            ensure!(!s.trim().is_empty(), "INVALID: 需要有效的 {target_name}");
+            target = Some(s.to_owned());
+        } else {
+            bail!("参数无效，请使用 --help");
+        }
+    }
+    let target = target.with_context(|| format!("INVALID: 缺少 {target_name}"))?;
+    Ok((target, argument_kind))
+}
+
+fn parse_configure_args(
+    args: &[OsString],
+    target_name: &str,
+) -> Result<(String, ArgumentKind, Option<Vec<String>>)> {
+    let mut target: Option<String> = None;
+    let mut argument_kind = ArgumentKind::App;
+    let mut mode: Option<Option<Vec<String>>> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        let s = args[idx]
+            .to_str()
+            .context("INVALID: 参数必须是有效的 UTF-8")?;
+        if s == "--" {
+            ensure!(mode.is_none(), "INVALID: 参数模式不能重复指定");
+            let collected = args[idx + 1..]
+                .iter()
+                .map(|item| {
+                    item.to_str()
+                        .map(str::to_owned)
+                        .context("INVALID: 启动参数必须是有效的 UTF-8")
+                })
+                .collect::<Result<Vec<_>>>()?;
+            mode = Some(Some(collected));
+            break;
+        } else if s == "--jvm" {
+            argument_kind = ArgumentKind::Jvm;
+        } else if s == "--inherit" {
+            ensure!(mode.is_none(), "INVALID: 参数模式不能重复指定");
+            mode = Some(None);
+        } else if s == "--empty" {
+            ensure!(mode.is_none(), "INVALID: 参数模式不能重复指定");
+            mode = Some(Some(Vec::new()));
+        } else if s.starts_with('-') {
+            bail!("INVALID: 未知选项 {s}");
+        } else if target.is_none() {
+            ensure!(!s.trim().is_empty(), "INVALID: 需要有效的 {target_name}");
+            target = Some(s.to_owned());
+        } else {
+            bail!("参数无效，请使用 --help");
+        }
+        idx += 1;
+    }
+
+    let target = target.with_context(|| format!("INVALID: 缺少 {target_name}"))?;
+    let values = mode.context("INVALID: 请指定 --inherit、--empty 或 -- [arg...]")?;
+    Ok((target, argument_kind, values))
+}
+
+fn active_run_id_for(config_id: &str) -> Result<Option<String>> {
+    let configs = lookup("list", &json!({}))?;
+    let list = configs.as_array().context("配置列表响应格式无效")?;
+    let config = list
+        .iter()
+        .find(|item| item["id"].as_str() == Some(config_id))
+        .context("NOT_FOUND: 配置不存在")?;
+    Ok(config["current_run"]["id"].as_str().map(str::to_owned))
+}
+
 fn run(command: &str, args: &[OsString]) -> Result<()> {
     let result = match (command, args) {
-        ("resolve-path", [path]) => {
-            let path = PathBuf::from(path);
-            ensure!(path.is_absolute(), "INVALID: 需要绝对路径");
-            let path = path.to_str().context("INVALID: 路径必须是有效的 UTF-8")?;
-            lookup("resolve_path", &json!({"path": path}))?
-        }
+        ("resolve-path", [path]) => lookup("resolve_path", &json!({"path": absolute_utf8_path(path)?}))?,
         ("group-projects", [group_id]) => {
-            let group_id = group_id
-                .to_str()
-                .filter(|id| !id.trim().is_empty())
-                .context("INVALID: 需要有效的项目组 ID")?;
-            lookup("group", &json!({"group_id": group_id}))?
+            lookup("group", &json!({"group_id": utf8_arg(group_id, "项目组 ID")?}))?
+        }
+        ("groups", []) => lookup("groups", &json!({}))?,
+        ("projects", []) => lookup("projects", &json!({}))?,
+        ("list", []) => lookup("list", &json!({}))?,
+        ("dashboard", []) => lookup("runtime_dashboard", &json!({}))?,
+        ("status", [config_id]) => {
+            let config_id = utf8_arg(config_id, "config_id")?;
+            let configs = lookup("list", &json!({}))?;
+            let config = configs
+                .as_array()
+                .context("配置列表响应格式无效")?
+                .iter()
+                .find(|item| item["id"].as_str() == Some(config_id))
+                .cloned()
+                .context("NOT_FOUND: 配置不存在")?;
+            let instance = if config["current_run"].is_null() {
+                Value::Null
+            } else {
+                let dashboard = lookup("runtime_dashboard", &json!({}))?;
+                dashboard["instances"]
+                    .as_array()
+                    .and_then(|items| {
+                        items
+                            .iter()
+                            .find(|item| item["config_id"].as_str() == Some(config_id))
+                            .cloned()
+                    })
+                    .unwrap_or(Value::Null)
+            };
+            json!({ "config": config, "instance": instance })
+        }
+        ("start", [config_id]) => {
+            lookup("start", &json!({"config_id": utf8_arg(config_id, "config_id")?}))?
+        }
+        ("stop", [config_id]) => {
+            let config_id = utf8_arg(config_id, "config_id")?;
+            let run_id = active_run_id_for(config_id)?
+                .context("INVALID: 该配置当前没有运行中的实例")?;
+            lookup("stop", &json!({"config_id": config_id, "run_id": run_id}))?
+        }
+        ("stop", [config_id, run_id]) => lookup(
+            "stop",
+            &json!({
+                "config_id": utf8_arg(config_id, "config_id")?,
+                "run_id": utf8_arg(run_id, "run_id")?,
+            }),
+        )?,
+        ("restart", [config_id]) => {
+            let config_id = utf8_arg(config_id, "config_id")?;
+            if let Some(run_id) = active_run_id_for(config_id)? {
+                lookup("stop", &json!({"config_id": config_id, "run_id": run_id}))?;
+            }
+            lookup("start", &json!({"config_id": config_id}))?
+        }
+        ("restart", [config_id, run_id]) => {
+            let config_id = utf8_arg(config_id, "config_id")?;
+            let run_id = utf8_arg(run_id, "run_id")?;
+            lookup("stop", &json!({"config_id": config_id, "run_id": run_id}))?;
+            lookup("start", &json!({"config_id": config_id}))?
+        }
+        ("runs", [config_id]) => {
+            lookup("runs", &json!({"config_id": utf8_arg(config_id, "config_id")?}))?
+        }
+        ("logs", rest) => {
+            let (run_id, stream) = parse_logs_args(rest)?;
+            lookup("logs", &json!({"run_id": run_id, "stream": stream}))?
+        }
+        ("delete-run", [config_id, run_id]) => lookup(
+            "delete_run",
+            &json!({
+                "config_id": utf8_arg(config_id, "config_id")?,
+                "run_id": utf8_arg(run_id, "run_id")?,
+            }),
+        )?,
+        ("import", [path]) => lookup("import", &json!({"path": absolute_utf8_path(path)?}))?,
+        ("scan-group", [path]) => {
+            lookup("scan_group", &json!({"path": absolute_utf8_path(path)?}))?
+        }
+        ("create-group", [name, rest @ ..]) => {
+            let name = utf8_arg(name, "项目组名称")?;
+            let project_ids = rest
+                .iter()
+                .map(|id| utf8_arg(id, "project_id").map(str::to_owned))
+                .collect::<Result<Vec<_>>>()?;
+            lookup(
+                "create_group",
+                &json!({"name": name, "project_ids": project_ids}),
+            )?
+        }
+        ("add-to-group", [group_id, first_project, rest @ ..]) => {
+            let group_id = utf8_arg(group_id, "group_id")?;
+            let mut project_ids = vec![utf8_arg(first_project, "project_id")?.to_owned()];
+            for id in rest {
+                project_ids.push(utf8_arg(id, "project_id")?.to_owned());
+            }
+            lookup(
+                "add_to_group",
+                &json!({"group_id": group_id, "project_ids": project_ids}),
+            )?
+        }
+        ("remove-from-group", [group_id, first_project, rest @ ..]) => {
+            let group_id = utf8_arg(group_id, "group_id")?;
+            let mut project_ids = vec![utf8_arg(first_project, "project_id")?.to_owned()];
+            for id in rest {
+                project_ids.push(utf8_arg(id, "project_id")?.to_owned());
+            }
+            lookup(
+                "remove_from_group",
+                &json!({"group_id": group_id, "project_ids": project_ids}),
+            )?
+        }
+        ("configure", rest) => {
+            let (config_id, argument_kind, values) = parse_configure_args(rest, "config_id")?;
+            lookup(
+                "configure",
+                &json!({"config_id": config_id, "argument_kind": argument_kind, "args": values}),
+            )?
+        }
+        ("project-settings", rest) => {
+            let (project_id, argument_kind) = parse_settings_target(rest, "project_id")?;
+            lookup(
+                "project_settings",
+                &json!({"project_id": project_id, "argument_kind": argument_kind}),
+            )?
+        }
+        ("project-configure", rest) => {
+            let (project_id, argument_kind, values) = parse_configure_args(rest, "project_id")?;
+            lookup(
+                "project_configure",
+                &json!({"project_id": project_id, "argument_kind": argument_kind, "args": values}),
+            )?
+        }
+        ("type-settings", rest) => {
+            let (kind, argument_kind) = parse_settings_target(rest, "kind")?;
+            lookup(
+                "type_settings",
+                &json!({"kind": kind, "argument_kind": argument_kind}),
+            )?
+        }
+        ("type-configure", rest) => {
+            let (kind, argument_kind, values) = parse_configure_args(rest, "kind")?;
+            lookup(
+                "type_configure",
+                &json!({"kind": kind, "argument_kind": argument_kind, "args": values}),
+            )?
         }
         ("check", []) => {
             let projects = lookup("projects", &json!({}))?;
@@ -54,6 +526,12 @@ fn run(command: &str, args: &[OsString]) -> Result<()> {
             io::stdout().lock().write_all(SKILL.as_bytes())?;
             return Ok(());
         }
+        ("skill", [sub]) if sub == "status" || sub == "check" => {
+            serde_json::to_value(skill_status()?)?
+        }
+        ("skill", [sub]) if sub == "install" || sub == "update" => {
+            serde_json::to_value(install_skill()?)?
+        }
         _ => bail!("参数无效，请使用 --help"),
     };
     let mut out = io::stdout().lock();
@@ -62,12 +540,20 @@ fn run(command: &str, args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
+fn timeout_for(method: &str) -> Duration {
+    match method {
+        "start" => Duration::from_secs(300),
+        "stop" | "import" | "scan_group" => Duration::from_secs(30),
+        _ => Duration::from_secs(15),
+    }
+}
+
 pub(crate) fn lookup(method: &str, params: &Value) -> Result<Value> {
     let socket = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").context("缺少 XDG_RUNTIME_DIR")?)
         .join("quaker/control.sock");
     ensure!(socket.is_absolute(), "XDG_RUNTIME_DIR 必须为绝对路径");
     let mut stream = crate::launcher::connect_or_start(&socket)?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_read_timeout(Some(timeout_for(method)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     serde_json::to_writer(
         &mut stream,
@@ -95,4 +581,112 @@ pub(crate) fn lookup(method: &str, params: &Value) -> Result<Value> {
             .unwrap_or("后台响应格式无效")
     );
     reply.get("data").cloned().context("后台成功响应缺少 data")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_home(label: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("quaker-cli-test-{label}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn skill_lifecycle_covers_not_installed_installed_and_update() {
+        let home = temp_home("lifecycle");
+        let report = skill_status_in(&home).unwrap();
+        assert_eq!(report.name, "quaker");
+        assert_eq!(report.status, SkillInstallState::NotInstalled);
+        assert_eq!(report.legacy_path, None);
+
+        let installed = install_skill_in(&home).unwrap();
+        assert_eq!(installed.action, SkillInstallAction::Installed);
+        assert_eq!(installed.status, SkillInstallState::Installed);
+        assert!(!installed.removed_legacy);
+        assert_eq!(fs::read_to_string(&installed.path).unwrap(), SKILL);
+
+        let status = skill_status_in(&home).unwrap();
+        assert_eq!(status.status, SkillInstallState::Installed);
+
+        let unchanged = install_skill_in(&home).unwrap();
+        assert_eq!(unchanged.action, SkillInstallAction::Unchanged);
+
+        fs::write(&installed.path, "outdated skill content").unwrap();
+        let outdated = skill_status_in(&home).unwrap();
+        assert_eq!(outdated.status, SkillInstallState::UpdateAvailable);
+
+        let updated = install_skill_in(&home).unwrap();
+        assert_eq!(updated.action, SkillInstallAction::Updated);
+        assert_eq!(updated.status, SkillInstallState::Installed);
+        assert_eq!(fs::read_to_string(&updated.path).unwrap(), SKILL);
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn install_skill_cleans_up_legacy_quaker_projects_only_when_matching() {
+        let home = temp_home("legacy");
+        let legacy_dir = home.join(".agents/skills/quaker-projects");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_file = legacy_dir.join("SKILL.md");
+        fs::write(&legacy_file, "---\nname: quaker-projects\n---\nquaker resolve-path\n").unwrap();
+
+        let status = skill_status_in(&home).unwrap();
+        assert_eq!(status.status, SkillInstallState::NotInstalled);
+        assert_eq!(status.legacy_path.as_deref(), Some(legacy_file.as_path()));
+
+        let installed = install_skill_in(&home).unwrap();
+        assert_eq!(installed.action, SkillInstallAction::Installed);
+        assert!(installed.removed_legacy);
+        assert!(!legacy_file.exists());
+        assert!(!legacy_dir.exists());
+
+        // Custom file in legacy dir is left untouched.
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(&legacy_file, "custom user skill").unwrap();
+        let second = install_skill_in(&home).unwrap();
+        assert!(!second.removed_legacy);
+        assert!(legacy_file.exists());
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn parses_logs_and_configure_arguments() {
+        let os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(parse_logs_args(&os(&["run-1"])).unwrap(), ("run-1", "stdout"));
+        assert_eq!(
+            parse_logs_args(&os(&["run-1", "--stream", "build"])).unwrap(),
+            ("run-1", "build")
+        );
+        assert_eq!(
+            parse_logs_args(&os(&["--stream=stderr", "run-1"])).unwrap(),
+            ("run-1", "stderr")
+        );
+        assert!(parse_logs_args(&os(&["run-1", "unknown"])).is_err());
+
+        assert_eq!(
+            parse_configure_args(&os(&["cfg-1", "--inherit"]), "config_id").unwrap(),
+            ("cfg-1".into(), ArgumentKind::App, None)
+        );
+        assert_eq!(
+            parse_configure_args(&os(&["cfg-1", "--jvm", "--empty"]), "config_id").unwrap(),
+            ("cfg-1".into(), ArgumentKind::Jvm, Some(vec![]))
+        );
+        assert_eq!(
+            parse_configure_args(
+                &os(&["cfg-1", "--jvm", "--", "-Xmx512m", "--add-opens"]),
+                "config_id"
+            )
+            .unwrap(),
+            (
+                "cfg-1".into(),
+                ArgumentKind::Jvm,
+                Some(vec!["-Xmx512m".into(), "--add-opens".into()])
+            )
+        );
+        assert!(parse_configure_args(&os(&["cfg-1", "--inherit", "--empty"]), "config_id").is_err());
+    }
 }

@@ -123,12 +123,56 @@ class CargoIPC(unittest.TestCase):
         for command, expected in (
             (["resolve-path", lookup_path], ctx),
             (["group-projects", gid], team),
+            (["groups"], self.call("groups")),
+            (["projects"], self.call("projects")),
+            (["list"], self.call("list")),
+            (["status", api["id"]], {"config": self.call("list")[0], "instance": None}),
             (["check"], {"registered_projects": 2}),
         ):
             proc = subprocess.run([cli, *command], env=cli_env, text=True, capture_output=True, timeout=15, check=True)
             self.assertEqual(proc.stderr, "")
-            self.assertNotIn("private-test-value", proc.stdout)
+            if command[0] in ("resolve-path", "group-projects", "check"):
+                self.assertNotIn("private-test-value", proc.stdout)
             self.assertEqual(json.loads(proc.stdout), expected)
+        skill_home = self.root / "skill-home"
+        skill_env = dict(cli_env, HOME=str(skill_home))
+        skill_file = skill_home / ".agents/skills/quaker/SKILL.md"
+        self.assertEqual(
+            json.loads(subprocess.check_output([cli, "skill", "status"], env=skill_env, text=True))["status"],
+            "not_installed",
+        )
+        installed = json.loads(subprocess.check_output([cli, "skill", "install"], env=skill_env, text=True))
+        self.assertEqual(installed["action"], "installed")
+        self.assertEqual(
+            json.loads(subprocess.check_output([cli, "skill", "status"], env=skill_env, text=True))["status"],
+            "installed",
+        )
+        skill_file.write_text("stale skill")
+        self.assertEqual(
+            json.loads(subprocess.check_output([cli, "skill", "status"], env=skill_env, text=True))["status"],
+            "update_available",
+        )
+        updated = json.loads(subprocess.check_output([cli, "skill", "install"], env=skill_env, text=True))
+        self.assertEqual(updated["action"], "updated")
+        self.assertEqual(skill_file.read_text(), subprocess.check_output([cli, "skill"], env=skill_env, text=True))
+
+        # CLI settings configuration (--, --empty, --inherit)
+        configured = json.loads(subprocess.check_output(
+            [cli, "configure", api["id"], "--", "--cli-flag", "two words"], env=cli_env, text=True
+        ))
+        self.assertEqual(configured["args"], ["--cli-flag", "two words"])
+        emptied = json.loads(subprocess.check_output(
+            [cli, "configure", api["id"], "--empty"], env=cli_env, text=True
+        ))
+        self.assertEqual(emptied["args"], [])
+        inherited = json.loads(subprocess.check_output(
+            [cli, "configure", api["id"], "--inherit"], env=cli_env, text=True
+        ))
+        self.assertEqual(inherited["args_source"], "default")
+        subprocess.run(
+            [cli, "configure", api["id"], "--", "private-test-value"],
+            env=cli_env, text=True, check=True, capture_output=True,
+        )
         missing = subprocess.run([cli, "resolve-path", str(self.runtime)], env=cli_env, text=True,
                                  capture_output=True, timeout=15)
         self.assertNotEqual(missing.returncode, 0)
@@ -534,6 +578,63 @@ QUAKER_APP_ENV = "from module"
         reply = self.rpc("stop", config_id=cfg["id"], run_id=run["id"])
         self.assertEqual(reply["error"]["code"], "STALE_RUN")
         subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit], check=True)
+
+    @unittest.skipUnless(os.getenv("QUAKER_TEST_SYSTEMD") == "1", "requires systemd user manager")
+    def test_cli_lifecycle_and_logs(self):
+        cli = os.getenv("QUAKER_TEST_CLI_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quakerd"
+        cli_env = dict(os.environ, XDG_RUNTIME_DIR=str(self.runtime))
+        cfg, = json.loads(subprocess.check_output(
+            [cli, "import", str(self.project)], env=cli_env, text=True
+        ))
+        subprocess.check_output(
+            [cli, "configure", cfg["id"], "--", "cli-arg-1"], env=cli_env, text=True
+        )
+        run = json.loads(subprocess.check_output(
+            [cli, "start", cfg["id"]], env=cli_env, text=True
+        ))
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", f"quaker-{run['id']}.service"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.assertEqual(run["status"], "running", run)
+
+        for _ in range(50):
+            out = json.loads(subprocess.check_output(
+                [cli, "logs", run["id"], "--stream", "stdout"], env=cli_env, text=True
+            ))
+            if "cli-arg-1" in out["text"]:
+                break
+            time.sleep(0.04)
+        self.assertIn("cli-arg-1", out["text"])
+        err_log = json.loads(subprocess.check_output(
+            [cli, "logs", run["id"], "--stream", "stderr"], env=cli_env, text=True
+        ))
+        self.assertIn("test service started", err_log["text"])
+
+        status = json.loads(subprocess.check_output(
+            [cli, "status", cfg["id"]], env=cli_env, text=True
+        ))
+        self.assertEqual(status["config"]["current_run"]["id"], run["id"])
+        self.assertEqual(status["instance"]["run_id"], run["id"])
+
+        restarted = json.loads(subprocess.check_output(
+            [cli, "restart", cfg["id"]], env=cli_env, text=True
+        ))
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", f"quaker-{restarted['id']}.service"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.assertNotEqual(restarted["id"], run["id"])
+        self.assertEqual(restarted["status"], "running")
+
+        stopped = json.loads(subprocess.check_output(
+            [cli, "stop", cfg["id"]], env=cli_env, text=True
+        ))
+        self.assertEqual(stopped["status"], "exited")
+        runs = json.loads(subprocess.check_output(
+            [cli, "runs", cfg["id"]], env=cli_env, text=True
+        ))
+        self.assertEqual(len(runs), 2)
+        deleted = json.loads(subprocess.check_output(
+            [cli, "delete-run", cfg["id"], run["id"]], env=cli_env, text=True
+        ))
+        self.assertFalse(deleted["cleanup_pending"])
 
 
 if __name__ == "__main__":

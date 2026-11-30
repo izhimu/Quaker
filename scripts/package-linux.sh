@@ -49,7 +49,7 @@ if [[ $release_build == deb ]]; then
     install -Dm644 "$assets/quaker-icon-stack.svg" "$root/usr/share/icons/hicolor/scalable/apps/$app_id.svg"
     install -Dm644 "$assets/quaker-icon-stack.png" "$root/usr/share/icons/hicolor/512x512/apps/$app_id.png"
     install -Dm644 desktop/licenses/gpui-input-APACHE-2.0.txt "$root/usr/share/doc/quaker/gpui-input-APACHE-2.0.txt"
-    install -Dm644 skills/quaker-projects/SKILL.md "$root/usr/share/quaker/skills/quaker-projects/SKILL.md"
+    install -Dm644 skills/quaker/SKILL.md "$root/usr/share/quaker/skills/quaker/SKILL.md"
 
     installed_size=$(du -sk "$root" | cut -f1)
     install -d -m755 "$root/DEBIAN"
@@ -86,7 +86,7 @@ name="quaker-$version-linux-$(uname -m)"
 install -Dm755 "$binary" "$stage/$name/quaker"
 strip --strip-unneeded "$stage/$name/quaker"
 install -Dm644 desktop/licenses/gpui-input-APACHE-2.0.txt "$stage/$name/licenses/gpui-input-APACHE-2.0.txt"
-install -Dm644 skills/quaker-projects/SKILL.md "$stage/$name/skills/quaker-projects/SKILL.md"
+install -Dm644 skills/quaker/SKILL.md "$stage/$name/skills/quaker/SKILL.md"
 tar -czf "$stage/package.tar.gz" -C "$stage" "$name"
 mv -- "$stage/package.tar.gz" "$dest/$name.tar.gz"
 printf '%s\n' "$dest/$name.tar.gz"
