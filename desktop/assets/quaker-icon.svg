@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title description">
+  <title id="title">Quaker</title>
+  <desc id="description">Four project tiles form a Q on an indigo background.</desc>
+  <defs>
+    <linearGradient id="surface" x1="32" y1="14" x2="224" y2="250" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4145b9"/>
+      <stop offset="1" stop-color="#1b215e"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#surface)"/>
+  <path d="M55 73a18 18 0 0 1 18-18h35a9 9 0 0 1 9 9v44a9 9 0 0 1-9 9H64a9 9 0 0 1-9-9z" fill="#eff3ff"/>
+  <path d="M131 64a9 9 0 0 1 9-9h35a18 18 0 0 1 18 18v35a9 9 0 0 1-9 9h-44a9 9 0 0 1-9-9z" fill="#c4d2ff"/>
+  <path d="M55 140a9 9 0 0 1 9-9h44a9 9 0 0 1 9 9v44a9 9 0 0 1-9 9H73a18 18 0 0 1-18-18z" fill="#c4d2ff"/>
+  <path d="M140 131h44a9 9 0 0 1 9 9v33l15 15a14 14 0 0 1-20 20l-15-15h-33a9 9 0 0 1-9-9v-44a9 9 0 0 1 9-9z" fill="#eff3ff"/>
+</svg>

@@ -1,16 +1,18 @@
 //! Adapted from Zed's GPUI 0.2.2 `examples/input.rs` for Quaker's editable
 //! argument fields. See `licenses/gpui-input-APACHE-2.0.txt`.
 
-use std::ops::Range;
+use std::{ops::Range, time::Instant};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
+    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
     ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
-    fill, hsla, point, prelude::*, px, relative, rgb, rgba, size,
+    fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
+
+use crate::{motion, theme::ui_length};
 
 actions!(
     text_input,
@@ -43,6 +45,9 @@ pub struct TextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    compact_borderless: bool,
+    monospace: bool,
+    last_cursor_activity: Instant,
 }
 
 impl TextInput {
@@ -57,11 +62,43 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            compact_borderless: false,
+            monospace: false,
+            last_cursor_activity: Instant::now(),
         }
+    }
+
+    pub fn borderless(cx: &mut Context<Self>, content: &str, placeholder: &str) -> Self {
+        let mut input = Self::new(cx, content, placeholder);
+        input.compact_borderless = true;
+        input
+    }
+
+    pub fn monospace(cx: &mut Context<Self>, content: &str, placeholder: &str) -> Self {
+        let mut input = Self::new(cx, content, placeholder);
+        input.monospace = true;
+        input
     }
 
     pub fn text(&self) -> String {
         self.content.to_string()
+    }
+
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.set_text("", cx);
+    }
+
+    pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.content.as_ref() == text {
+            return;
+        }
+        self.content = text.to_owned().into();
+        self.selected_range = text.len()..text.len();
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.last_cursor_activity = Instant::now();
+        cx.emit(InputChanged);
+        cx.notify();
     }
 
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
@@ -173,6 +210,7 @@ impl TextInput {
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
+        self.last_cursor_activity = Instant::now();
         cx.notify();
     }
 
@@ -316,6 +354,7 @@ impl EntityInputHandler for TextInput {
                 .into();
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.marked_range.take();
+        self.last_cursor_activity = Instant::now();
         cx.emit(InputChanged);
         cx.notify();
     }
@@ -345,6 +384,7 @@ impl EntityInputHandler for TextInput {
             .map(|selected| self.range_from_utf16(selected))
             .map(|selected| range.start + selected.start..range.start + selected.end)
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        self.last_cursor_activity = Instant::now();
         cx.emit(InputChanged);
         cx.notify();
     }
@@ -442,7 +482,7 @@ impl Element for TextElement {
         let cursor = input.cursor_offset();
         let style = window.text_style();
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), hsla(0., 0., 0.62, 1.))
+            (input.placeholder.clone(), rgb(0x6f737a).into())
         } else {
             (content, style.color)
         };
@@ -491,9 +531,9 @@ impl Element for TextElement {
                 Some(fill(
                     Bounds::new(
                         point(bounds.left() + cursor_pos, bounds.top()),
-                        size(px(2.), bounds.bottom() - bounds.top()),
+                        size(px(1.5), bounds.bottom() - bounds.top()),
                     ),
-                    gpui::blue(),
+                    rgb(0xdfe1e5),
                 )),
             )
         } else {
@@ -509,7 +549,7 @@ impl Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x3311ff30),
+                    rgba(0x2e436eaa),
                 )),
                 None,
             )
@@ -544,8 +584,24 @@ impl Element for TextElement {
         line.paint(bounds.origin, window.line_height(), window, cx)
             .unwrap();
         if focus_handle.is_focused(window)
-            && let Some(cursor) = prepaint.cursor.take()
+            && let Some(mut cursor) = prepaint.cursor.take()
         {
+            if !motion::is_reduced(cx) {
+                let elapsed = self
+                    .input
+                    .read(cx)
+                    .last_cursor_activity
+                    .elapsed()
+                    .as_secs_f32();
+                let opacity = if elapsed < 0.45 {
+                    1.0
+                } else {
+                    let cycle = ((elapsed - 0.45) / 1.05) % 1.0;
+                    0.22 + 0.78 * (1.0 - motion::breathe(cycle))
+                };
+                cursor.background = Hsla::from(rgb(0xdfe1e5)).opacity(opacity).into();
+                window.request_animation_frame();
+            }
             window.paint_quad(cursor);
         }
         self.input.update(cx, |input, _| {
@@ -560,8 +616,9 @@ impl EventEmitter<InputChanged> for TextInput {}
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.focus_handle(cx).is_focused(window);
-        div()
+        let base = div()
             .flex()
+            .items_center()
             .key_context("TextInput")
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
@@ -583,20 +640,44 @@ impl Render for TextInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
-            .h(px(36.))
-            .px_3()
-            .py_2()
-            .bg(rgb(0x1e1f22))
-            .border_1()
-            .border_color(if is_focused {
-                rgb(0x3574f0)
-            } else {
-                rgb(0x393b40)
-            })
-            .rounded_lg()
-            .text_sm()
-            .when(is_focused, |this| this.shadow_sm())
-            .child(TextElement { input: cx.entity() })
+            .text_xs()
+            .text_color(rgb(0xdfe1e5))
+            .when(self.monospace, |this| this.font_family("monospace"));
+
+        if self.compact_borderless {
+            base.h(ui_length(24.))
+                .px_1()
+                .child(TextElement { input: cx.entity() })
+                .into_any_element()
+        } else {
+            let entity = cx.entity();
+            let anim_id = ("input-focus", cx.entity_id());
+            base.child(motion::animated_bool(
+                anim_id,
+                is_focused,
+                motion::DURATION_MICRO,
+                motion::ease_out_cubic,
+                move |t| {
+                    let border = motion::lerp_color(rgb(0x393b40), rgb(0x3574f0), t);
+                    let bg = motion::lerp_color(rgb(0x1e1f22), rgb(0x212327), t);
+                    div()
+                        .w_full()
+                        .h(ui_length(30.))
+                        .px_2p5()
+                        .flex()
+                        .items_center()
+                        .bg(bg)
+                        .border_1()
+                        .border_color(border)
+                        .rounded_md()
+                        .child(TextElement {
+                            input: entity.clone(),
+                        })
+                        .into_any_element()
+                },
+            ))
+            .into_any_element()
+        }
     }
 }
 

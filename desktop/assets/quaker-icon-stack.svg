@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title description">
+  <title id="title">Quaker — Project Stack</title>
+  <desc id="description">Three centered ice-blue layers on a navy tile.</desc>
+  <defs>
+    <linearGradient id="surface" x1="22" y1="10" x2="234" y2="246" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#283e5b"/>
+      <stop offset="1" stop-color="#111d33"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#surface)"/>
+  <path d="M128 55l69 39-69 39-69-39z M59 126l69 39 69-39 M59 158l69 39 69-39"
+        fill="none" stroke="#a7d8ff" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title description">
+  <title id="title">Quaker — Connected Projects</title>
+  <desc id="description">Two matching rounded paths interlock at the center of a deep teal tile.</desc>
+  <defs>
+    <radialGradient id="surface" cx="128" cy="128" r="166" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#246960"/>
+      <stop offset="1" stop-color="#123833"/>
+    </radialGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#surface)"/>
+  <path d="M123 64H94a30 30 0 0 0-30 30v22a30 30 0 0 0 30 30h48
+           M133 192h29a30 30 0 0 0 30-30v-22a30 30 0 0 0-30-30h-48"
+        fill="none" stroke="#ccfae8" stroke-width="24" stroke-linecap="round"/>
+</svg>

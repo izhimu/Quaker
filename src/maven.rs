@@ -205,14 +205,12 @@ pub fn discover(dir: &Path, descend_modules: bool) -> Result<Vec<Target>> {
 struct Settings {
     java_home: Option<PathBuf>,
     profile: Option<String>,
-    jvm_args: Option<Vec<String>>,
-    app_args: Option<Vec<String>>,
     #[serde(default)]
     env: BTreeMap<String, String>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct Jdock {
+struct MavenSettings {
     global: Settings,
     programs: BTreeMap<PathBuf, Settings>,
 }
@@ -223,20 +221,18 @@ fn settings(module: &Path) -> Result<Settings> {
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
         .context("缺少配置目录")?
-        .join("jdock/config.toml");
+        .join("quaker/maven.toml");
     let text = match fs::read_to_string(&config) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Settings::default()),
         result => result.with_context(|| config.display().to_string())?,
     };
     // TOML diagnostics can contain environment values. Keep those out of IPC and logs.
-    let mut cfg: Jdock =
+    let mut cfg: MavenSettings =
         toml::from_str(&text).map_err(|_| anyhow::anyhow!("无法解析 {}", config.display()))?;
     let mut global = cfg.global;
     if let Some(local) = cfg.programs.remove(module) {
         global.java_home = local.java_home.or(global.java_home);
         global.profile = local.profile.or(global.profile);
-        global.jvm_args = local.jvm_args.or(global.jvm_args);
-        global.app_args = local.app_args.or(global.app_args);
         global.env.extend(local.env);
     }
     global.validate()?;
@@ -247,67 +243,69 @@ impl Settings {
     fn validate(&self) -> Result<()> {
         ensure!(
             !self.env.contains_key("JAVA_HOME"),
-            "请通过 JDock java_home 设置 JDK"
+            "请在 Quaker 的 maven.toml 中通过 java_home 设置 JDK"
         );
         ensure!(
             self.profile
                 .as_ref()
                 .is_none_or(|p| !p.trim().is_empty() && !p.contains(['\0', '\r', '\n'])),
-            "无效的 JDock profile"
+            "无效的 Maven 应用 profile"
         );
-        ensure!(
-            self.app_args.iter().flatten().all(|s| !s.contains('\0')),
-            "JDock 应用参数包含 NUL"
-        );
-        let mut args = self.jvm_args.iter().flatten();
-        while let Some(arg) = args.next() {
-            let option = arg.split('=').next().unwrap_or(arg);
-            ensure!(
-                arg.starts_with('-')
-                    && !arg.contains('\0')
-                    && !matches!(
-                        option,
-                        "-jar"
-                            | "-cp"
-                            | "-classpath"
-                            | "--class-path"
-                            | "-m"
-                            | "--module"
-                            | "--source"
-                            | "--dry-run"
-                            | "-version"
-                            | "--version"
-                            | "-help"
-                            | "--help"
-                            | "-h"
-                            | "-?"
-                            | "-X"
-                            | "-Dspring.profiles.active"
-                    ),
-                "JDock jvm_args 中包含改变启动入口、profile 或退出 JVM 的参数"
-            );
-            if matches!(
-                arg.as_str(),
-                "--add-opens"
-                    | "--add-exports"
-                    | "--add-reads"
-                    | "--add-modules"
-                    | "--limit-modules"
-                    | "--patch-module"
-                    | "--module-path"
-                    | "-p"
-                    | "--upgrade-module-path"
-                    | "--enable-native-access"
-            ) {
-                ensure!(
-                    args.next()
-                        .is_some_and(|v| !v.is_empty() && !v.starts_with('-') && !v.contains('\0')),
-                    "JDock JVM 参数缺少有效值"
-                );
-            }
-        }
         Ok(())
     }
+}
+
+pub fn validate_jvm_args(values: &[String]) -> Result<()> {
+    let mut args = values.iter();
+    while let Some(arg) = args.next() {
+        let option = arg.split('=').next().unwrap_or(arg);
+        ensure!(
+            arg.starts_with('-')
+                && !arg.contains('\0')
+                && !(arg.starts_with("--") && option.contains(char::is_whitespace))
+                && !matches!(
+                    option,
+                    "-jar"
+                        | "-cp"
+                        | "-classpath"
+                        | "--class-path"
+                        | "-m"
+                        | "--module"
+                        | "--source"
+                        | "--dry-run"
+                        | "-version"
+                        | "--version"
+                        | "-help"
+                        | "--help"
+                        | "-h"
+                        | "-?"
+                        | "-X"
+                        | "-Dspring.profiles.active"
+                ),
+            "无效的 JVM 参数；请按 argv 项填写，启动入口和应用 profile 由 Quaker 管理"
+        );
+        if matches!(
+            arg.as_str(),
+            "--add-opens"
+                | "--add-exports"
+                | "--add-reads"
+                | "--add-modules"
+                | "--limit-modules"
+                | "--patch-module"
+                | "--module-path"
+                | "-p"
+                | "--upgrade-module-path"
+                | "--enable-native-access"
+        ) {
+            ensure!(
+                args.next().is_some_and(|v| !v.trim().is_empty()
+                    && !v.starts_with(['-', '@'])
+                    && !v.contains('\0')),
+                "JVM 参数缺少有效值"
+            );
+        }
+    }
+    Ok(())
 }
 
 const JAVA_OPENS: &[&str] = &[
@@ -339,12 +337,8 @@ pub fn build(cfg: &Config, logs: &Path) -> Result<Launch> {
         "Maven 模块或主类已变更，请重新导入"
     );
     let mut opts = settings(module)?;
-    let args = if cfg.args_source == "default" {
-        opts.app_args.take().unwrap_or_default()
-    } else {
-        cfg.args.clone()
-    };
-    let profile = args
+    let profile = cfg
+        .args
         .iter()
         .rev()
         .find_map(|a| a.strip_prefix("--spring.profiles.active="))
@@ -367,7 +361,7 @@ pub fn build(cfg: &Config, logs: &Path) -> Result<Launch> {
     for (key, value) in &opts.env {
         ensure!(
             !key.is_empty() && !key.contains(['=', '\0']) && !value.contains('\0'),
-            "无效的 JDock 环境变量"
+            "无效的 Maven 环境变量"
         );
     }
     let wrapper = root.join("mvnw");
@@ -386,13 +380,13 @@ pub fn build(cfg: &Config, logs: &Path) -> Result<Launch> {
     if module != root {
         mvn.arg("-pl").arg(module.strip_prefix(root)?).arg("-am");
     }
-    // Use JDock's reactor lock so the two tools cannot compile into the same classes concurrently.
+    // Protect reactor output from concurrent Quaker builds across backend processes.
     fs::create_dir_all(root.join("target"))?;
     let lock = fs::File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(root.join("target/.jdock.lock"))?;
+        .open(root.join("target/.quaker-maven.lock"))?;
     lock.try_lock().context("Maven 工作区正在构建")?;
     let status = mvn
         .arg(format!("-Dprofiles.active={profile}"))
@@ -427,7 +421,7 @@ pub fn build(cfg: &Config, logs: &Path) -> Result<Launch> {
         .iter()
         .map(|p| format!("--add-opens=java.base/{p}=ALL-UNNAMED"))
         .collect();
-    argv.extend(opts.jvm_args.unwrap_or_default());
+    argv.extend(cfg.jvm_args.iter().cloned());
     argv.extend([
         format!("-Dspring.profiles.active={profile}"),
         "-cp".into(),
@@ -435,7 +429,7 @@ pub fn build(cfg: &Config, logs: &Path) -> Result<Launch> {
             .map_err(|_| anyhow::anyhow!("classpath 需要 UTF-8"))?,
         cfg.bin.clone(),
     ]);
-    argv.extend(args);
+    argv.extend(cfg.args.iter().cloned());
     Ok(Launch {
         executable: java,
         args: argv,

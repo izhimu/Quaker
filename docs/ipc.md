@@ -2,16 +2,18 @@
 
 后台管理项目组、源码项目和启动入口。桌面端连接 `$XDG_RUNTIME_DIR/quaker/control.sock`，连接缺失时由同一 `quaker` 可执行文件以 `--daemon` 模式启动后台。并发打开窗口时按用户运行目录串行激活；重连会复用或重新启动后台。开发者仍可单独运行 `quakerd`。客户端在后台线程进行 I/O，每次打开一个 Unix stream，写入一行 UTF-8 JSON 并读取一行响应。
 
-请求外层为 `{"version":1,"method":"list","params":{}}`。成功为 `{"ok":true,"data":...}`，失败为 `{"ok":false,"error":{"code":"...","message":"..."}}`。桌面和 MCP 桥接共享这份本机接口。启动、停止返回时动作已完成；耗时构建期间其他连接仍能查询状态。
+请求外层为 `{"version":1,"method":"list","params":{}}`。成功为 `{"ok":true,"data":...}`，失败为 `{"ok":false,"error":{"code":"...","message":"..."}}`。桌面和查询 CLI 共享这份本机接口。启动、停止返回时动作已完成；耗时构建期间其他连接仍能查询状态。
 
 | method | params 字段 | 成功时的 data |
 | --- | --- | --- |
 | list | 无 | Config 数组 |
+| runtime_dashboard | 无 | {instances, interfaces, disks}，包含托管实例、本机网络接口和磁盘的采样数据 |
 | import | path: string，用户选定的受信任目录（绝对路径） | 本次发现或复用的 Config 数组，每个主类、bin 或启动脚本一份；项目可独立存在 |
 | configure | config_id: string，args: string[] 或 null | 修改后的 Config，参数逐项传递到下一次启动 |
 | start | config_id: string | Run |
 | stop | config_id: string，run_id: string（用户当时看到的活跃实例） | Run |
 | runs | config_id: string | Run 数组，新到旧 |
+| delete_run | config_id: string，run_id: string | {run_id, cleanup_pending}。删除该入口下已结束或失败的记录与日志。cleanup_pending 表示日志暂存目录待后台下次启动时清理 |
 | logs | run_id: string，stream: stdout 或 stderr 或 build | {"text":string,"truncated":bool}，最近 64 KiB |
 
 ## 项目组和源码目录
@@ -25,8 +27,10 @@
 | create_group | name: string，project_ids: string[]（可省略） | 创建的 Group，可为空组 |
 | add_to_group / remove_from_group | group_id: string，project_ids: string[] | 更新后的 Group。批量操作在单一事务中完成，重复成员 ID 会去重 |
 | resolve_path | path: string，已存在的绝对路径 | 含 projects 与 groups 两个数组，各组包含完整成员 |
-| type_settings / type_configure | kind: maven、cargo 或 node；写入时另传 args: string[] | {kind, args} |
+| type_settings / type_configure | kind: maven、cargo 或 node；写入时另传 args: string[] 或 null | {kind, args, configured}，args 始终为数组，configured 表示是否有保存的类型覆盖 |
 | project_settings / project_configure | project_id: string；写入时另传 args: string[] 或 null | {project_id, args} |
+
+早期 v1 后台的类型参数响应只有 kind 和 args。桌面端兼容这个格式。旧后台的空数组无法区分默认空值与显式空列表，恢复类型默认值需要支持 configured 字段的后台。
 
 **Project** 包含字符串 id、path（源码包的规范化绝对目录）、name、kind，以及 targets 数组。每个入口返回 config_id 和 name。Maven 项目的 path 为模块目录，Config.root 为聚合根，bin 为 JVM 主类。Cargo workspace 成员的 path 指向包目录，Config.root 则指向构建使用的 workspace。Node 项目以含启动脚本的包目录为单位，Vue 和 React 均使用 node 类型。相同目录可包含不同类型的项目。
 
@@ -36,12 +40,18 @@
 
 **按路径查找。** 从规范化的文件或目录向上取最近登记的项目，返回该项目及它所属每个组的成员。路径最近匹配到扫描组目录时，可直接返回该组，此时 projects 为空。独立项目的 groups 为空。存在但无匹配的路径返回 NOT_FOUND。
 
-**参数优先级。** 从高到低为启动入口、项目、类型和内置空列表。args 按整组替换，显式传 [] 表示无参数，入口和项目传 null 恢复继承。list 和 configure 返回的 Config.args 为 Quaker 层解析出的参数，args_source 标识 target、project、type 或 default。旧数据库升级保留 config_id、运行历史和已有非空参数；旧版未区分显式空数组与默认空数组，升级时统一按继承处理。
+**参数优先级。** 从高到低为启动入口、项目、类型和内置默认。同一分类的 args 按整组替换。显式传 [] 表示空列表。入口和项目传 null 恢复继承，类型传 null 移除类型覆盖。参数相关的读写方法支持可选字段 argument_kind，默认 app。对 Maven 传 jvm 可读写额外 JVM 参数。list 和 configure 返回的 args、jvm_args 分别是应用参数和额外 JVM 参数。args_source、jvm_args_source 分别标识 target、project、type 或 default。数据库升级保留已有入口、运行历史和应用参数。
 
 ## 运行与日志
 
-Config 包含 id、project_id、kind、args_source、name、root、package、bin（均为字符串），args（字符串数组）和 current_run（Run 或 null）。Run 包含 id、config_id、status（building / starting / running / stopping / exited / failed / unknown）、detail（字符串）。current_run 仅在配置被占用时存在；历史可通过 runs 查询。构建失败时在历史中保留 run 及 build 输出。空列表显示真实空态。错误码包括 INVALID、NOT_FOUND、BUSY、STALE_RUN、BUILD_FAILED、SYSTEM、INTERNAL。
+Config 包含 id、project_id、kind、args_source、jvm_args_source、name、root、package、bin（均为字符串），args 和 jvm_args（字符串数组）及 current_run（Run 或 null）。Run 包含 id、config_id、status（building / starting / running / stopping / exited / failed / unknown）、detail（字符串）。current_run 仅在配置被占用时存在，历史可通过 runs 查询。构建失败时在历史中保留 run 及 build 输出。空列表显示真实空态。错误码包括 INVALID、NOT_FOUND、BUSY、STALE_RUN、BUILD_FAILED、SYSTEM、INTERNAL。
 
-单个请求含换行最多 256 KiB。重复导入同一 workspace 的 package/bin 保留其配置 ID 和参数。重复启动已运行的配置返回现有实例，同一工作区在构建或启动过程中再次提交构建返回 BUSY。后台先构建所选 Cargo bin，再由 systemd 用户管理器托管该可执行文件；工作目录为该包的清单目录。Maven 执行 compile 和 dependency:build-classpath，构建日志包含 Maven 的完整输出。JVM 在聚合根运行，默认 profile 为 dev。args_source 为 default 时，已有 JDock 配置的 app_args 在启动时读取；其他来源的 args 整组覆盖它。Node 通过包管理器执行所选脚本，优先读取包或祖先目录的 packageManager 或锁文件，缺省使用 npm。运行前需已安装对应工具及项目依赖。自然退出且 unit 已回收时显示“退出码未知”。当前日志只限单次读取大小，尚未实现磁盘保留期限。
+运行看板的每条 instance 含 config_id、run_id、name、kind、status、pid 和 processes。后两项分别表示主进程 PID 和控制组内的进程数。listeners 返回实例进程持有的 TCP 监听、UDP 未连接绑定端点，字段为 protocol、address、port。listeners_complete 表示本轮扫描是否完整。
+
+cpu_usec、io.read、io.write、network.rx、network.tx 为累计计数，CPU 使用微秒，其余使用字节。memory_bytes 表示控制组当前占用字节数。无法获取的指标为 null。控制组未提供磁盘 I/O 时，process_io 可返回进程级计数，每项含 pid、start_ticks 和 counters（{read, write}）。disks 按本机整盘设备名返回 {read, write}。实例网络数据依赖 systemd 的 IP 记账，interfaces 则按本机接口名返回 {rx, tx}，含回环接口。桌面用相邻样本的计数差计算速率，进程级 I/O 速率要求两次采样的进程身份一致。
+
+删除运行记录前先暂存其日志，再提交记录删除。后台启动时恢复尚未提交删除的运行日志，并清理已删除记录的暂存日志。活动或状态未知的记录返回 BUSY。记录不存在或属于其他启动入口时返回 NOT_FOUND。
+
+单个请求含换行最多 256 KiB。重复导入同一 workspace 的 package/bin 保留其配置 ID 和参数。重复启动已运行的配置返回现有实例，同一工作区在构建或启动过程中再次提交构建返回 BUSY。后台先构建所选 Cargo bin，再由 systemd 用户管理器托管该可执行文件，工作目录为该包的清单目录。Maven 执行 compile 和 dependency:build-classpath，构建日志包含 Maven 的完整输出。JVM 在聚合根运行，默认 profile 为 dev；内置开放项和额外 JVM 参数在主类前传入，应用参数在主类后传入。Node 通过包管理器执行所选脚本，优先读取包或祖先目录的 packageManager 或锁文件，缺省使用 npm。运行前需已安装对应工具及项目依赖。自然退出且 unit 已回收时显示“退出码未知”。当前日志只限单次读取大小，尚未实现磁盘保留期限。
 
 集成验证先运行 `cargo build --locked`，再运行 `QUAKER_TEST_SYSTEMD=1 python3 tests/backend.py -v`。测试使用临时状态库、Unix socket 和独立命名的用户服务，并通过 IPC 实际启动本仓库编译的程序。

@@ -54,6 +54,9 @@ pub fn launch(run: &Run, plan: &Launch, logs: &Path) -> Result<()> {
             "--property=SendSIGKILL=no",
             "--property=TimeoutStopSec=10s",
             "--property=ExitType=cgroup",
+            "--property=MemoryAccounting=yes",
+            "--property=IOAccounting=yes",
+            "--property=IPAccounting=yes",
             "--unit",
             &unit(&run.id),
         ])
@@ -87,6 +90,9 @@ pub struct Observation {
     pub status: &'static str,
     pub detail: String,
     pub invocation: Option<String>,
+    pub control_group: Option<String>,
+    pub main_pid: Option<u32>,
+    pub network: Option<crate::runtime::NetworkCounters>,
 }
 
 pub fn observe(run: &Run) -> Result<Observation> {
@@ -94,7 +100,7 @@ pub fn observe(run: &Run) -> Result<Observation> {
         .args([
             "--user",
             "show",
-            "--property=LoadState,ActiveState,Result,ControlGroup,InvocationID,ExecMainStatus",
+            "--property=LoadState,ActiveState,Result,ControlGroup,InvocationID,ExecMainStatus,MainPID,IPIngressBytes,IPEgressBytes",
             &unit(&run.id),
         ])
         .output()
@@ -106,6 +112,9 @@ pub fn observe(run: &Run) -> Result<Observation> {
             status: "exited",
             detail: "服务已退出，退出码未知".into(),
             invocation: None,
+            control_group: None,
+            main_pid: None,
+            network: None,
         });
     }
     ensure!(
@@ -124,6 +133,9 @@ pub fn observe(run: &Run) -> Result<Observation> {
             status: "exited",
             detail: "unit 已被其他实例替换".into(),
             invocation: None,
+            control_group: None,
+            main_pid: None,
+            network: None,
         });
     }
     let state = fields.get("ActiveState").copied().unwrap_or("");
@@ -139,6 +151,9 @@ pub fn observe(run: &Run) -> Result<Observation> {
                     status: "unknown",
                     detail: "控制组仍有存活进程".into(),
                     invocation: None,
+                    control_group: None,
+                    main_pid: None,
+                    network: None,
                 });
             }
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
@@ -168,6 +183,24 @@ pub fn observe(run: &Run) -> Result<Observation> {
         status,
         detail,
         invocation: invocation.map(str::to_owned),
+        control_group: fields
+            .get("ControlGroup")
+            .filter(|path| !path.is_empty())
+            .map(|path| (*path).to_owned()),
+        main_pid: fields
+            .get("MainPID")
+            .and_then(|pid| pid.parse().ok())
+            .filter(|pid| *pid != 0),
+        network: fields
+            .get("IPIngressBytes")
+            .and_then(|value| value.parse::<u64>().ok())
+            .zip(
+                fields
+                    .get("IPEgressBytes")
+                    .and_then(|value| value.parse::<u64>().ok()),
+            )
+            .filter(|&(rx, tx)| rx != u64::MAX && tx != u64::MAX)
+            .map(|(rx, tx)| crate::runtime::NetworkCounters { rx, tx }),
     })
 }
 

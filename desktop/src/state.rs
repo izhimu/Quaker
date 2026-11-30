@@ -1,0 +1,237 @@
+use std::{
+    env, fs, io,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_sidebar_width() -> u32 {
+    288
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AppearancePreferences {
+    pub zoom_percent: u16,
+    pub ui_font_size: u16,
+    pub terminal_font_size: u16,
+    pub terminal_font_family: Option<String>,
+}
+
+impl AppearancePreferences {
+    pub const DEFAULT_UI_FONT_SIZE: u16 = 14;
+    pub const ZOOM_RANGE: std::ops::RangeInclusive<u16> = 75..=150;
+    pub const UI_FONT_RANGE: std::ops::RangeInclusive<u16> = 12..=18;
+    pub const TERMINAL_FONT_RANGE: std::ops::RangeInclusive<u16> = 8..=28;
+
+    pub fn zoom_factor(&self) -> f32 {
+        f32::from(self.zoom_percent) / 100.
+    }
+
+    fn normalize(&mut self) {
+        self.zoom_percent = clamp(self.zoom_percent, Self::ZOOM_RANGE);
+        self.ui_font_size = clamp(self.ui_font_size, Self::UI_FONT_RANGE);
+        self.terminal_font_size = clamp(self.terminal_font_size, Self::TERMINAL_FONT_RANGE);
+        self.terminal_font_family = self
+            .terminal_font_family
+            .take()
+            .map(|family| family.trim().to_owned())
+            .filter(|family| !family.is_empty());
+    }
+}
+
+impl Default for AppearancePreferences {
+    fn default() -> Self {
+        Self {
+            zoom_percent: 100,
+            ui_font_size: Self::DEFAULT_UI_FONT_SIZE,
+            terminal_font_size: 12,
+            terminal_font_family: None,
+        }
+    }
+}
+
+fn clamp(value: u16, range: std::ops::RangeInclusive<u16>) -> u16 {
+    value.clamp(*range.start(), *range.end())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct UiState {
+    #[serde(default)]
+    pub collapsed_groups: Vec<String>,
+    #[serde(default)]
+    pub collapsed_projects: Vec<String>,
+    #[serde(default = "default_true")]
+    pub auto_poll_logs: bool,
+    #[serde(default = "default_true")]
+    pub auto_switch_stdout: bool,
+    #[serde(default)]
+    pub reduce_motion: bool,
+    #[serde(default = "default_true", rename = "close_to_tray")]
+    pub prefer_tray: bool,
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: u32,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    #[serde(default)]
+    pub appearance: AppearancePreferences,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            collapsed_groups: Vec::new(),
+            collapsed_projects: Vec::new(),
+            auto_poll_logs: true,
+            auto_switch_stdout: true,
+            reduce_motion: false,
+            prefer_tray: true,
+            sidebar_width: default_sidebar_width(),
+            sidebar_collapsed: false,
+            appearance: AppearancePreferences::default(),
+        }
+    }
+}
+
+pub fn state_file_path() -> Option<PathBuf> {
+    let base = env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|dir| PathBuf::from(dir).join(".local/state")))
+        .filter(|path| path.is_absolute())?;
+    Some(base.join("quaker").join("desktop-state.json"))
+}
+
+pub fn load() -> UiState {
+    let Some(path) = state_file_path() else {
+        return UiState::default();
+    };
+    load_from(&path)
+}
+
+pub fn load_from(path: &Path) -> UiState {
+    let Ok(bytes) = fs::read(path) else {
+        return UiState::default();
+    };
+    let mut state: UiState = serde_json::from_slice(&bytes).unwrap_or_default();
+    state.appearance.normalize();
+    state
+}
+
+pub fn save(state: UiState) -> io::Result<()> {
+    let path = state_file_path()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "未定位到桌面状态目录"))?;
+    save_to(&path, state)
+}
+
+fn save_to(path: &Path, mut state: UiState) -> io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let created = !parent.exists();
+    fs::create_dir_all(parent)?;
+    if created {
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+
+    state.collapsed_groups.sort();
+    state.collapsed_projects.sort();
+    let payload = serde_json::to_vec_pretty(&state).map_err(io::Error::other)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::Write::write_all(&mut temporary, &payload)?;
+    temporary.persist(path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        process,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    fn temp_path(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        env::temp_dir()
+            .join(format!("quaker-desktop-test-{}-{nanos}", process::id()))
+            .join(name)
+    }
+
+    #[test]
+    fn roundtrips_sorted_collapse_and_preferences() {
+        let path = temp_path("desktop-state.json");
+        let appearance = AppearancePreferences {
+            zoom_percent: 125,
+            ui_font_size: 16,
+            terminal_font_size: 18,
+            terminal_font_family: Some("JetBrains Mono".into()),
+        };
+
+        save_to(
+            &path,
+            UiState {
+                collapsed_groups: vec!["g-2".into(), "g-1".into()],
+                collapsed_projects: vec!["p-b".into(), "p-a".into()],
+                auto_poll_logs: false,
+                auto_switch_stdout: true,
+                reduce_motion: true,
+                prefer_tray: false,
+                sidebar_width: 340,
+                sidebar_collapsed: true,
+                appearance: appearance.clone(),
+            },
+        )
+        .unwrap();
+        let loaded = load_from(&path);
+
+        assert_eq!(loaded.collapsed_groups, vec!["g-1", "g-2"]);
+        assert_eq!(loaded.collapsed_projects, vec!["p-a", "p-b"]);
+        assert!(!loaded.auto_poll_logs);
+        assert!(loaded.auto_switch_stdout);
+        assert!(loaded.reduce_motion);
+        assert!(!loaded.prefer_tray);
+        assert_eq!(loaded.sidebar_width, 340);
+        assert!(loaded.sidebar_collapsed);
+        assert_eq!(loaded.appearance, appearance);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn appearance_defaults_and_bounds_preserve_other_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-state.json");
+        fs::write(&path, r#"{"auto_poll_logs":false,"sidebar_width":340}"#).unwrap();
+        let loaded = load_from(&path);
+        assert!(!loaded.auto_poll_logs);
+        assert_eq!(loaded.sidebar_width, 340);
+        assert_eq!(loaded.appearance, AppearancePreferences::default());
+
+        fs::write(&path, r#"{"close_to_tray":false,"appearance":{"zoom_percent":999,"ui_font_size":1,"terminal_font_family":"  "}}"#).unwrap();
+        let loaded = load_from(&path);
+        assert!(!loaded.prefer_tray);
+        assert_eq!(loaded.appearance.zoom_percent, 150);
+        assert_eq!(loaded.appearance.ui_font_size, 12);
+        assert_eq!(loaded.appearance.terminal_font_size, 12);
+        assert_eq!(loaded.appearance.terminal_font_family, None);
+    }
+
+    #[test]
+    fn missing_or_corrupt_state_falls_back_to_default() {
+        let missing = temp_path("missing.json");
+        assert_eq!(load_from(&missing), UiState::default());
+
+        let corrupt = temp_path("corrupt.json");
+        fs::create_dir_all(corrupt.parent().unwrap()).unwrap();
+        fs::write(&corrupt, b"{not valid json").unwrap();
+        assert_eq!(load_from(&corrupt), UiState::default());
+        let _ = fs::remove_dir_all(corrupt.parent().unwrap());
+    }
+}

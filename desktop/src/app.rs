@@ -1,45 +1,133 @@
+mod log_console;
+mod run_history;
+mod runtime_dashboard;
+mod settings;
+mod window_tray;
+
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
+    rc::Rc,
+    sync::mpsc::Sender,
     time::Duration,
 };
 
+use log_console::LogConsole;
+use run_history::RunDeletion;
+use runtime_dashboard::RuntimeDashboard;
+use settings::{AppearanceInputs, SettingsTab, TerminalFontPicker, UpdateState};
+use window_tray::ClosePrompt;
+pub use window_tray::{MinimizedWindow, WindowResume};
+
 use gpui::{
-    Animation, AnimationExt, App, ClickEvent, ClipboardItem, Context, ElementId, Entity,
-    FocusHandle, KeyDownEvent, MouseButton, PathPromptOptions, SharedString, Subscription, Window,
-    WindowControlArea, actions, div, ease_in_out, hsla, prelude::*, px, rgb, svg,
+    App, ClickEvent, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Hsla, ImageSource,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathPromptOptions, Pixels, Point,
+    Resource, SharedString, Subscription, Window, WindowControlArea, actions, anchored, div, hsla,
+    img, point, prelude::*, px, rgb, rgba,
 };
+use quaker_backend::ArgumentKind;
 
 use crate::{
+    APP_ICON_PATH,
+    components::{
+        WindowControlKind, danger_button, empty_state, empty_state_loading, icon_button, key_hint,
+        kind_badge, menu_item, primary_button, run_button, save_button, secondary_button,
+        section_card_header, segmented_bar, segmented_tab, separator_v, spinning_icon_button,
+        status_badge, stop_button, svg_icon, vertical_nav_bar, window_control_button,
+    },
     input::{InputChanged, TextInput},
-    ipc::{Config, Group, IpcClient, IpcError, LogOutput, LogStream, Project, Run, ScanWarning},
+    ipc::{Config, Group, IpcClient, IpcError, LogStream, Project, Run, ScanWarning},
+    motion::{
+        DURATION_FAST, DURATION_MICRO, DURATION_STANDARD, animated_bool, animated_collapse,
+        animated_colors, animated_enter, animated_presence, attention_icon, ease_out_cubic,
+        is_keyboard_focus_visible, lerp_color, lerp_px, pulse_dot, rotating_chevron,
+        set_keyboard_focus_visible, set_reduced, spinning_icon, with_focus_visible,
+    },
+    state::{self, AppearancePreferences, UiState},
+    theme::{
+        ACCENT, BACKGROUND, BASE_REM_SIZE, BORDER, BORDER_SUBTLE, CONSOLE_BG, DANGER, HOVER, MUTED,
+        PANEL, SELECTION, SUBTLE_TEXT, SUCCESS_BRIGHT, SURFACE, TEXT, WARNING, WHITE,
+        is_active_status, kind_label, project_color, project_initials, status_indicator_color,
+        status_label, ui_length, with_opacity,
+    },
 };
 
-const BACKGROUND: u32 = 0x1e1f22;
-const PANEL: u32 = 0x2b2d30;
-const SURFACE: u32 = 0x242628;
-const BORDER: u32 = 0x393b40;
-const TEXT: u32 = 0xdfe1e5;
-const MUTED: u32 = 0x9da0a8;
-const ACCENT: u32 = 0x3574f0;
-const SUCCESS: u32 = 0x57965c;
-const WARNING: u32 = 0xc77d25;
-const DANGER: u32 = 0xdb5c5c;
-const WHITE: u32 = 0xffffff;
+fn compact_project_path(path: &str) -> String {
+    let shortened = if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+        && let Some(rest) = path.strip_prefix(&home)
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        format!("~{rest}")
+    } else {
+        path.to_string()
+    };
+    if shortened.chars().count() <= 24 {
+        return shortened;
+    }
+    let parts: Vec<&str> = shortened
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() >= 2 {
+        format!("…/{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else {
+        shortened
+    }
+}
+
 const MAX_NOTIFICATIONS: usize = 100;
+const SIDEBAR_DEFAULT_WIDTH: f32 = 288.;
+const SIDEBAR_MIN_WIDTH: f32 = 220.;
+const SIDEBAR_MAX_WIDTH: f32 = 480.;
+const HISTORY_WIDTH: f32 = 196.;
 
-actions!(quaker, [Tab, TabPrev]);
+actions!(quaker, [Tab, TabPrev, ToggleSidebar]);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum NotificationKind {
     Info,
+    Warn,
     Error,
 }
 
+impl NotificationKind {
+    fn color(self) -> u32 {
+        match self {
+            Self::Info => ACCENT,
+            Self::Warn => WARNING,
+            Self::Error => DANGER,
+        }
+    }
+
+    fn icon_path(self) -> &'static str {
+        match self {
+            Self::Info => "icons/check.svg",
+            Self::Warn | Self::Error => "icons/alert.svg",
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Notification {
     id: u64,
     kind: NotificationKind,
     message: String,
+}
+
+fn highest_unread_notification_kind(
+    notifications: &[Notification],
+    unread_count: usize,
+) -> Option<NotificationKind> {
+    let unread = unread_count.min(notifications.len());
+    if unread == 0 {
+        return None;
+    }
+    let start = notifications.len() - unread;
+    notifications[start..]
+        .iter()
+        .map(|notification| notification.kind)
+        .max()
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -63,6 +151,7 @@ enum TreeItem {
 }
 
 pub struct QuakerApp {
+    minimized_window: Sender<MinimizedWindow>,
     client: Option<IpcClient>,
     configs: Vec<Config>,
     open_config_after_refresh: Option<String>,
@@ -75,8 +164,9 @@ pub struct QuakerApp {
     selected_config_id: Option<String>,
     runs: Vec<Run>,
     selected_run_id: Option<String>,
+    run_deletion: Option<RunDeletion>,
     log_stream: LogStream,
-    logs: Option<LogOutput>,
+    logs: Option<Entity<LogConsole>>,
     connected: bool,
     error: Option<IpcError>,
     notifications: Vec<Notification>,
@@ -90,48 +180,112 @@ pub struct QuakerApp {
     logs_loading: bool,
     runs_generation: u64,
     logs_generation: u64,
+    polling_active: bool,
+    runtime_dashboard: Option<RuntimeDashboard>,
+    dashboard_focus: FocusHandle,
+    dashboard_trigger_focus: FocusHandle,
     editor_scope: EditorScope,
     editor_kind: String,
+    editor_argument_kind: ArgumentKind,
     scope_settings: HashMap<String, Option<Vec<String>>>,
+    legacy_type_settings: HashSet<String>,
     drafts: HashMap<String, ArgumentDraft>,
+    params_modal_open: bool,
+    params_focus: FocusHandle,
+    detail_info_open: bool,
+    detail_info_focus: FocusHandle,
+    settings_open: bool,
+    settings_tab: SettingsTab,
+    settings_kind: String,
+    settings_argument_kind: ArgumentKind,
+    settings_feedback: Option<(NotificationKind, String)>,
+    last_settings_feedback: std::cell::RefCell<Option<(NotificationKind, String)>>,
+    settings_focus: FocusHandle,
+    cli_check: Option<Result<quaker_backend::cli::Check, String>>,
+    last_cli_check_banner: std::cell::RefCell<Option<(bool, String)>>,
+    update_state: UpdateState,
+    auto_poll_logs: bool,
+    auto_switch_stdout: bool,
+    reduce_motion: bool,
+    prefer_tray: bool,
+    appearance: AppearancePreferences,
+    appearance_inputs: AppearanceInputs,
+    terminal_font_picker: TerminalFontPicker,
+    default_terminal_font: SharedString,
+    close_prompt: Option<ClosePrompt>,
+    last_close_prompt_unavailable: std::cell::Cell<bool>,
+    last_run_deletion: std::cell::RefCell<Option<(String, Option<String>)>>,
+    last_running_count: std::cell::Cell<usize>,
+    last_log_detail: std::cell::RefCell<String>,
     subscriptions: Vec<Subscription>,
-    add_menu_open: bool,
-    project_menu: Option<(String, Option<String>)>,
+    add_menu_anchor: Option<Point<Pixels>>,
+    last_add_menu_anchor: Option<Point<Pixels>>,
+    project_menu: Option<(String, Option<String>, Point<Pixels>)>,
+    last_project_menu: Option<(String, Option<String>, Point<Pixels>)>,
     scan_warnings: Vec<ScanWarning>,
     scan_in_progress: bool,
     warnings_open: bool,
     member_mode: bool,
     member_selected: HashSet<String>,
     member_target_group_id: Option<String>,
+    filter_input: Entity<TextInput>,
     new_group_input: Entity<TextInput>,
     remove_confirmation: Option<(String, String)>,
+    last_remove_confirmation: Option<(String, String)>,
     tree_focus: FocusHandle,
     tree_cursor: usize,
+    tree_keyboard_active: bool,
+    sidebar_width: f32,
+    sidebar_collapsed: bool,
+    sidebar_drag: Option<(f32, f32)>,
+    auto_follow_run: Option<(String, Option<String>)>,
     locate_run_after_load: Option<(String, String, LogStream)>,
 }
 
 impl QuakerApp {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        minimized_window: Sender<MinimizedWindow>,
+        resume: Option<WindowResume>,
+    ) -> Self {
         let (client, initial_error) = match IpcClient::from_runtime_dir() {
             Ok(client) => (Some(client), None),
             Err(error) => (None, Some(error)),
         };
         let tree_focus = cx.focus_handle();
         window.focus(&tree_focus);
-        let new_group_input = cx.new(|cx| TextInput::new(cx, "", "新项目组名称"));
+        let filter_input = cx.new(|cx| TextInput::borderless(cx, "", "搜索项目或入口…"));
+        let new_group_input = cx.new(|cx| TextInput::new(cx, "", "输入新项目组名称"));
+        let filter_sub = cx.subscribe(&filter_input, |_, _, _: &InputChanged, cx| {
+            cx.notify();
+        });
+        let mut ui_state = state::load();
+        let appearance_inputs = AppearanceInputs::new(&ui_state.appearance, window, cx);
+        let fonts = cx.text_system().all_font_names();
+        let default_terminal_font = settings::default_terminal_font(&fonts);
+        ui_state.appearance.terminal_font_family = ui_state
+            .appearance
+            .terminal_font_family
+            .as_deref()
+            .and_then(|name| settings::matching_font(cx.text_system(), name));
+        let terminal_font_picker = TerminalFontPicker::new(window, cx);
+        set_reduced(cx, ui_state.reduce_motion);
         let mut app = Self {
+            minimized_window,
             client,
             configs: Vec::new(),
             open_config_after_refresh: None,
             expand_project_after_refresh: None,
             projects: Vec::new(),
             groups: Vec::new(),
-            collapsed_groups: HashSet::new(),
-            collapsed_projects: HashSet::new(),
+            collapsed_groups: ui_state.collapsed_groups.into_iter().collect(),
+            collapsed_projects: ui_state.collapsed_projects.into_iter().collect(),
             selected_project_id: None,
             selected_config_id: None,
             runs: Vec::new(),
             selected_run_id: None,
+            run_deletion: None,
             log_stream: LogStream::Build,
             logs: None,
             connected: false,
@@ -147,28 +301,74 @@ impl QuakerApp {
             logs_loading: false,
             runs_generation: 0,
             logs_generation: 0,
+            polling_active: false,
+            runtime_dashboard: None,
+            dashboard_focus: cx.focus_handle(),
+            dashboard_trigger_focus: cx.focus_handle(),
             editor_scope: EditorScope::Target,
             editor_kind: "cargo".into(),
+            editor_argument_kind: ArgumentKind::App,
             scope_settings: HashMap::new(),
+            legacy_type_settings: HashSet::new(),
             drafts: HashMap::new(),
-            subscriptions: Vec::new(),
-            add_menu_open: false,
+            params_modal_open: false,
+            params_focus: cx.focus_handle(),
+            detail_info_open: false,
+            detail_info_focus: cx.focus_handle(),
+            settings_open: false,
+            settings_tab: SettingsTab::TypeDefaults,
+            settings_kind: "maven".into(),
+            settings_argument_kind: ArgumentKind::App,
+            settings_feedback: None,
+            last_settings_feedback: std::cell::RefCell::new(None),
+            settings_focus: cx.focus_handle(),
+            cli_check: None,
+            last_cli_check_banner: std::cell::RefCell::new(None),
+            update_state: UpdateState::Idle,
+            auto_poll_logs: ui_state.auto_poll_logs,
+            auto_switch_stdout: ui_state.auto_switch_stdout,
+            reduce_motion: ui_state.reduce_motion,
+            prefer_tray: ui_state.prefer_tray,
+            appearance: ui_state.appearance,
+            appearance_inputs,
+            terminal_font_picker,
+            default_terminal_font,
+            close_prompt: None,
+            last_close_prompt_unavailable: std::cell::Cell::new(false),
+            last_run_deletion: std::cell::RefCell::new(None),
+            last_running_count: std::cell::Cell::new(0),
+            last_log_detail: std::cell::RefCell::new(String::new()),
+            subscriptions: vec![filter_sub],
+            add_menu_anchor: None,
+            last_add_menu_anchor: None,
             project_menu: None,
+            last_project_menu: None,
             scan_warnings: Vec::new(),
             scan_in_progress: false,
             warnings_open: false,
             member_mode: false,
             member_selected: HashSet::new(),
             member_target_group_id: None,
+            filter_input,
             new_group_input,
             remove_confirmation: None,
+            last_remove_confirmation: None,
             tree_focus,
             tree_cursor: 0,
+            tree_keyboard_active: false,
+            sidebar_width: (ui_state.sidebar_width as f32).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
+            sidebar_collapsed: ui_state.sidebar_collapsed,
+            sidebar_drag: None,
+            auto_follow_run: None,
             locate_run_after_load: None,
         };
         if let Some(error) = initial_error {
             app.set_error(error);
         }
+        if let Some(resume) = resume {
+            app.restore_window(resume, cx);
+        }
+        Self::register_close_handler(window, cx);
         app.refresh(cx);
         app
     }
@@ -189,6 +389,121 @@ impl QuakerApp {
 
     fn is_pending(&self, kind: &str, id: &str) -> bool {
         self.pending.contains(&Self::operation_key(kind, id))
+    }
+
+    fn follow_config_run(&mut self, config_id: &str) {
+        let run_id = self
+            .configs
+            .iter()
+            .find(|config| config.id == config_id)
+            .and_then(|config| config.current_run.as_ref())
+            .map(|run| run.id.clone());
+        self.auto_follow_run = run_id
+            .map(|run_id| (config_id.to_string(), Some(run_id)))
+            .or_else(|| {
+                self.is_pending("start", config_id)
+                    .then_some((config_id.to_string(), None))
+            });
+    }
+
+    fn has_active_work(&self) -> bool {
+        self.configs
+            .iter()
+            .any(|config| config.current_run.is_some())
+            || self
+                .pending
+                .iter()
+                .any(|key| key.starts_with("start:") || key.starts_with("stop:"))
+    }
+
+    fn running_count(&self) -> usize {
+        self.configs
+            .iter()
+            .filter(|config| {
+                config
+                    .current_run
+                    .as_ref()
+                    .is_some_and(|run| is_active_status(&run.status))
+            })
+            .count()
+    }
+
+    fn close_overlays(&mut self) {
+        self.add_menu_anchor = None;
+        self.project_menu = None;
+        self.notifications_open = false;
+    }
+
+    fn has_any_overlay(&self) -> bool {
+        self.add_menu_anchor.is_some()
+            || self.project_menu.is_some()
+            || self.notifications_open
+            || self.remove_confirmation.is_some()
+            || self.settings_open
+            || self.runtime_dashboard.is_some()
+            || self.params_modal_open
+            || self.detail_info_open
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlays();
+        self.params_modal_open = false;
+        self.detail_info_open = false;
+        if let Some(config) = self.selected_config() {
+            self.settings_kind = config.kind.clone();
+            if self.settings_kind != "maven" {
+                self.settings_argument_kind = ArgumentKind::App;
+            }
+        }
+        self.settings_open = true;
+        window.focus(&self.settings_focus);
+        self.select_settings_tab(self.settings_tab, cx);
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        self.terminal_font_picker.close();
+        window.focus(&self.tree_focus);
+        cx.notify();
+    }
+
+    fn open_params_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlays();
+        self.detail_info_open = false;
+        self.params_modal_open = true;
+        window.focus(&self.params_focus);
+        self.ensure_active_editor(cx);
+        cx.notify();
+    }
+
+    fn close_params_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.params_modal_open = false;
+        window.focus(&self.tree_focus);
+        cx.notify();
+    }
+
+    fn open_detail_info(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlays();
+        self.params_modal_open = false;
+        self.detail_info_open = true;
+        window.focus(&self.detail_info_focus);
+        cx.notify();
+    }
+
+    fn close_detail_info(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.detail_info_open = false;
+        window.focus(&self.tree_focus);
+        cx.notify();
+    }
+
+    fn settings_editor_key(&self) -> String {
+        argument_key("type", &self.settings_kind, self.settings_argument_kind)
+    }
+
+    fn ensure_settings_type_editor(&mut self, cx: &mut Context<Self>) {
+        let kind = self.settings_kind.clone();
+        let key = self.settings_editor_key();
+        self.ensure_editor_for(key, EditorScope::Type, None, kind, cx);
     }
 
     fn push_notification(&mut self, kind: NotificationKind, message: String) {
@@ -222,18 +537,74 @@ impl QuakerApp {
         self.push_notification(NotificationKind::Info, notice.into());
     }
 
+    fn set_warning(&mut self, warning: impl Into<String>) {
+        self.push_notification(NotificationKind::Warn, warning.into());
+    }
+
+    fn highest_unread_notification_kind(&self) -> Option<NotificationKind> {
+        highest_unread_notification_kind(&self.notifications, self.unread_notifications)
+    }
+
     fn clear_error(&mut self) {
         self.error = None;
     }
 
+    fn ensure_live_polling(&mut self, cx: &mut Context<Self>) {
+        if !self.auto_poll_logs || self.polling_active || !self.connected || !self.has_active_work()
+        {
+            return;
+        }
+        self.polling_active = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1500))
+                    .await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if !this.auto_poll_logs || !this.connected || !this.has_active_work() {
+                            this.polling_active = false;
+                            return false;
+                        }
+                        if !this.list_loading {
+                            this.refresh_quiet(cx);
+                        }
+                        if this
+                            .selected_run()
+                            .is_some_and(|run| is_active_status(&run.status))
+                            && !this.logs_loading
+                        {
+                            this.load_logs_quiet(cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_internal(false, cx);
+    }
+
+    fn refresh_quiet(&mut self, cx: &mut Context<Self>) {
+        self.refresh_internal(true, cx);
+    }
+
+    fn refresh_internal(&mut self, quiet: bool, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
         self.list_generation += 1;
         let generation = self.list_generation;
-        self.list_loading = true;
-        cx.notify();
+        if !quiet {
+            self.list_loading = true;
+            cx.notify();
+        }
         let task = cx.background_executor().spawn(async move {
             let configs = client.list()?;
             let projects = client.projects()?;
@@ -255,9 +626,15 @@ impl QuakerApp {
                         }
                         this.projects = projects;
                         this.groups = groups;
+                        this.prune_tree_state();
                         this.replace_configs(configs, cx);
+                        this.ensure_live_polling(cx);
                     }
-                    Err(error) => this.set_error(error),
+                    Err(error) => {
+                        if !quiet || error.transport {
+                            this.set_error(error);
+                        }
+                    }
                 }
                 cx.notify();
             })
@@ -267,15 +644,62 @@ impl QuakerApp {
     }
 
     fn replace_configs(&mut self, configs: Vec<Config>, cx: &mut Context<Self>) {
-        let exited_run = self.selected_config().and_then(|config| {
-            let previous = config.current_run.as_ref()?;
-            let updated = configs.iter().find(|updated| updated.id == config.id)?;
-            (updated.current_run.is_none() && previous.status != "stopping")
-                .then(|| (config.id.clone(), previous.id.clone(), LogStream::Stderr))
+        let selected_config_id = self.selected_config_id.clone();
+        let previous_run = self
+            .selected_config()
+            .and_then(|config| config.current_run.as_ref());
+        let updated_run = selected_config_id
+            .as_ref()
+            .and_then(|id| configs.iter().find(|config| &config.id == id))
+            .and_then(|config| config.current_run.as_ref());
+        let follows_selected = selected_config_id.as_ref().is_some_and(|id| {
+            self.auto_follow_run
+                .as_ref()
+                .is_some_and(|(config_id, _)| config_id == id)
         });
+        let followed_run_id = self
+            .auto_follow_run
+            .as_ref()
+            .and_then(|(_, run_id)| run_id.as_deref());
+        let transition = if follows_selected {
+            match (previous_run, updated_run) {
+                (_, Some(run)) if followed_run_id != Some(run.id.as_str()) => {
+                    let stream = if run.status == "running" && self.auto_switch_stdout {
+                        LogStream::Stdout
+                    } else {
+                        LogStream::Build
+                    };
+                    Some((run.id.clone(), stream))
+                }
+                (_, Some(run))
+                    if self.auto_switch_stdout
+                        && run.status == "running"
+                        && self.log_stream != LogStream::Stdout =>
+                {
+                    Some((run.id.clone(), LogStream::Stdout))
+                }
+                (Some(previous), None)
+                    if previous.status != "stopping"
+                        && followed_run_id == Some(previous.id.as_str()) =>
+                {
+                    let stream = if previous.status == "building" {
+                        LogStream::Build
+                    } else {
+                        LogStream::Stderr
+                    };
+                    Some((previous.id.clone(), stream))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let follow_finished = transition.is_some() && updated_run.is_none();
         self.configs = configs;
-        if let Some(id) = self.expand_project_after_refresh.take() {
-            self.collapsed_projects.remove(&id);
+        if let Some(id) = self.expand_project_after_refresh.take()
+            && self.collapsed_projects.remove(&id)
+        {
+            self.save_tree_state();
         }
         if let Some(id) = self.open_config_after_refresh.take()
             && self.configs.iter().any(|config| config.id == id)
@@ -297,15 +721,98 @@ impl QuakerApp {
             self.runs.clear();
             self.selected_run_id = None;
             self.logs = None;
+            self.auto_follow_run = None;
+            self.locate_run_after_load = None;
             self.runs_generation += 1;
             self.logs_generation += 1;
         }
-        if let Some((config_id, run_id, stream)) = exited_run
+        if let Some((run_id, stream)) = transition
+            && let Some(config_id) = selected_config_id
             && self.selected_config_id.as_deref() == Some(config_id.as_str())
         {
+            self.auto_follow_run = if follow_finished {
+                None
+            } else {
+                Some((config_id.clone(), Some(run_id.clone())))
+            };
+            self.selected_run_id = Some(run_id.clone());
+            self.log_stream = stream;
+            self.logs = None;
             self.locate_run_after_load = Some((config_id, run_id, stream));
             self.load_runs(cx);
         }
+    }
+
+    fn save_tree_state(&self) {
+        let _ = self.write_ui_state();
+    }
+
+    fn write_ui_state(&self) -> std::io::Result<()> {
+        state::save(UiState {
+            collapsed_groups: self.collapsed_groups.iter().cloned().collect(),
+            collapsed_projects: self.collapsed_projects.iter().cloned().collect(),
+            auto_poll_logs: self.auto_poll_logs,
+            auto_switch_stdout: self.auto_switch_stdout,
+            reduce_motion: self.reduce_motion,
+            prefer_tray: self.prefer_tray,
+            sidebar_width: self
+                .sidebar_width
+                .round()
+                .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH) as u32,
+            sidebar_collapsed: self.sidebar_collapsed,
+            appearance: self.appearance.clone(),
+        })
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        self.sidebar_drag = None;
+        self.save_tree_state();
+        cx.notify();
+    }
+
+    fn prune_tree_state(&mut self) {
+        let group_ids: HashSet<&str> = self.groups.iter().map(|group| group.id.as_str()).collect();
+        let project_ids: HashSet<&str> = self
+            .projects
+            .iter()
+            .map(|project| project.id.as_str())
+            .collect();
+        let prev_groups = self.collapsed_groups.len();
+        let prev_projects = self.collapsed_projects.len();
+        self.collapsed_groups
+            .retain(|id| group_ids.contains(id.as_str()));
+        self.collapsed_projects
+            .retain(|id| project_ids.contains(id.as_str()));
+        if self.collapsed_groups.len() != prev_groups
+            || self.collapsed_projects.len() != prev_projects
+        {
+            self.save_tree_state();
+        }
+    }
+
+    fn toggle_project_collapse(&mut self, id: String, cx: &mut Context<Self>) {
+        if !self.collapsed_projects.remove(&id) {
+            self.collapsed_projects.insert(id);
+        }
+        self.save_tree_state();
+        cx.notify();
+    }
+
+    fn expand_all_tree(&mut self, cx: &mut Context<Self>) {
+        self.collapsed_groups.clear();
+        self.collapsed_projects.clear();
+        self.save_tree_state();
+        cx.notify();
+    }
+
+    fn collapse_all_tree(&mut self, cx: &mut Context<Self>) {
+        self.collapsed_groups
+            .extend(self.groups.iter().map(|group| group.id.clone()));
+        self.collapsed_projects
+            .extend(self.projects.iter().map(|project| project.id.clone()));
+        self.save_tree_state();
+        cx.notify();
     }
 
     fn select_project(&mut self, id: String, cx: &mut Context<Self>) {
@@ -327,7 +834,10 @@ impl QuakerApp {
         if !self.collapsed_projects.remove(&id) {
             self.collapsed_projects.insert(id);
         }
+        self.save_tree_state();
         self.selected_config_id = None;
+        self.auto_follow_run = None;
+        self.locate_run_after_load = None;
         self.runs.clear();
         self.selected_run_id = None;
         self.logs = None;
@@ -337,9 +847,11 @@ impl QuakerApp {
     }
 
     fn select_config(&mut self, id: String, cx: &mut Context<Self>) {
+        self.follow_config_run(&id);
         if self.selected_config_id.as_deref() == Some(id.as_str()) {
             return;
         }
+        self.locate_run_after_load = None;
         self.selected_config_id = Some(id.clone());
         self.selected_project_id = self
             .selected_config()
@@ -349,23 +861,96 @@ impl QuakerApp {
         self.logs = None;
         self.runs_generation += 1;
         self.logs_generation += 1;
-        if let Some(config) = self.selected_config() {
-            self.editor_kind = config.kind.clone();
+        if let Some((kind, status)) = self.selected_config().map(|config| {
+            (
+                config.kind.clone(),
+                config.current_run.as_ref().map(|run| run.status.clone()),
+            )
+        }) {
+            self.editor_kind = kind;
+            if self.editor_kind != "maven" {
+                self.editor_argument_kind = ArgumentKind::App;
+            }
+            match status.as_deref() {
+                Some("building" | "starting") => self.log_stream = LogStream::Build,
+                Some("running") if self.auto_switch_stdout => self.log_stream = LogStream::Stdout,
+                _ => {}
+            }
         }
+        self.detail_info_open = false;
         self.editor_scope = EditorScope::Target;
         self.ensure_active_editor(cx);
         self.load_runs(cx);
         cx.notify();
     }
 
-    fn tree_items(&self) -> Vec<TreeItem> {
+    fn filter_query(&self, cx: &App) -> String {
+        self.filter_input.read(cx).text().trim().to_lowercase()
+    }
+
+    fn project_matches_filter(&self, project: &Project, query: &str) -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        project.name.to_lowercase().contains(query)
+            || project.path.to_lowercase().contains(query)
+            || project.kind.to_lowercase().contains(query)
+            || project
+                .targets
+                .iter()
+                .any(|target| target.name.to_lowercase().contains(query))
+    }
+
+    fn project_has_active_run(&self, project: &Project) -> bool {
+        project.targets.iter().any(|target| {
+            self.configs.iter().any(|config| {
+                config.id == target.config_id
+                    && config
+                        .current_run
+                        .as_ref()
+                        .is_some_and(|run| is_active_status(&run.status))
+            })
+        })
+    }
+
+    fn group_has_active_run(&self, group: &Group) -> bool {
+        group
+            .projects
+            .iter()
+            .any(|project| self.project_has_active_run(project))
+    }
+
+    fn ungrouped_projects(&self) -> Vec<&Project> {
+        self.projects
+            .iter()
+            .filter(|project| {
+                !self
+                    .groups
+                    .iter()
+                    .any(|group| group.projects.iter().any(|member| member.id == project.id))
+            })
+            .collect()
+    }
+
+    fn tree_items(&self, query: &str) -> Vec<TreeItem> {
         let mut items = Vec::new();
         for group in &self.groups {
+            let group_matches = !query.is_empty() && group.name.to_lowercase().contains(query);
+            let visible_projects: Vec<&Project> = group
+                .projects
+                .iter()
+                .filter(|project| group_matches || self.project_matches_filter(project, query))
+                .collect();
+            if !query.is_empty() && !group_matches && visible_projects.is_empty() {
+                continue;
+            }
             items.push(TreeItem::Group(group.id.clone()));
-            if !self.collapsed_groups.contains(&group.id) {
-                for project in &group.projects {
+            if !self.collapsed_groups.contains(&group.id) || !query.is_empty() {
+                for project in visible_projects {
                     items.push(TreeItem::Project(project.id.clone()));
-                    if !self.member_mode && !self.collapsed_projects.contains(&project.id) {
+                    if !self.member_mode
+                        && (!self.collapsed_projects.contains(&project.id) || !query.is_empty())
+                    {
                         items.extend(
                             project
                                 .targets
@@ -376,14 +961,15 @@ impl QuakerApp {
                 }
             }
         }
-        for project in self.projects.iter().filter(|project| {
-            !self
-                .groups
-                .iter()
-                .any(|group| group.projects.iter().any(|member| member.id == project.id))
-        }) {
+        for project in self
+            .ungrouped_projects()
+            .into_iter()
+            .filter(|project| self.project_matches_filter(project, query))
+        {
             items.push(TreeItem::Project(project.id.clone()));
-            if !self.member_mode && !self.collapsed_projects.contains(&project.id) {
+            if !self.member_mode
+                && (!self.collapsed_projects.contains(&project.id) || !query.is_empty())
+            {
                 items.extend(
                     project
                         .targets
@@ -395,19 +981,30 @@ impl QuakerApp {
         items
     }
 
-    fn is_tree_cursor(&self, item: &TreeItem) -> bool {
-        self.tree_items().get(self.tree_cursor) == Some(item)
+    fn is_tree_cursor(&self, item: &TreeItem, cx: &App) -> bool {
+        let query = self.filter_query(cx);
+        self.tree_keyboard_active && self.tree_items(&query).get(self.tree_cursor) == Some(item)
     }
 
     fn on_tree_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let items = self.tree_items();
+        if self.settings_open
+            || self.params_modal_open
+            || self.runtime_dashboard.is_some()
+            || self.detail_info_open
+            || self.remove_confirmation.is_some()
+            || self.close_prompt.is_some()
+            || self.run_deletion.is_some()
+        {
+            return;
+        }
+        let query = self.filter_query(cx);
+        let items = self.tree_items(&query);
         let key = event.keystroke.key.as_str();
         if key == "escape" {
             if self.member_mode {
                 self.cancel_member_mode(cx);
             }
-            self.add_menu_open = false;
-            self.project_menu = None;
+            self.close_overlays();
             cx.notify();
             return;
         }
@@ -420,19 +1017,27 @@ impl QuakerApp {
             "down" => self.tree_cursor = (self.tree_cursor + 1).min(items.len() - 1),
             "left" => match &items[self.tree_cursor] {
                 TreeItem::Group(id) => {
-                    self.collapsed_groups.insert(id.clone());
+                    if self.collapsed_groups.insert(id.clone()) {
+                        self.save_tree_state();
+                    }
                 }
                 TreeItem::Project(id) => {
-                    self.collapsed_projects.insert(id.clone());
+                    if self.collapsed_projects.insert(id.clone()) {
+                        self.save_tree_state();
+                    }
                 }
                 TreeItem::Config(_) => {}
             },
             "right" => match &items[self.tree_cursor] {
                 TreeItem::Group(id) => {
-                    self.collapsed_groups.remove(id);
+                    if self.collapsed_groups.remove(id) {
+                        self.save_tree_state();
+                    }
                 }
                 TreeItem::Project(id) => {
-                    self.collapsed_projects.remove(id);
+                    if self.collapsed_projects.remove(id) {
+                        self.save_tree_state();
+                    }
                 }
                 TreeItem::Config(_) => {}
             },
@@ -446,15 +1051,16 @@ impl QuakerApp {
                     if !self.collapsed_groups.remove(&id) {
                         self.collapsed_groups.insert(id);
                     }
+                    self.save_tree_state();
                 }
                 TreeItem::Project(id) => self.select_project(id, cx),
                 TreeItem::Config(id) => self.select_config(id, cx),
             },
             _ => return,
         }
-        self.tree_cursor = self
-            .tree_cursor
-            .min(self.tree_items().len().saturating_sub(1));
+        self.tree_keyboard_active = true;
+        let updated_items = self.tree_items(&self.filter_query(cx));
+        self.tree_cursor = self.tree_cursor.min(updated_items.len().saturating_sub(1));
         cx.stop_propagation();
         cx.notify();
     }
@@ -549,11 +1155,11 @@ impl QuakerApp {
                             .flatten();
                         this.expand_project_after_refresh =
                             imported.first().map(|config| config.project_id.clone());
-                        this.set_notice(if imported.is_empty() {
-                            "未找到可启动入口，请改选目录".to_string()
+                        if imported.is_empty() {
+                            this.set_warning("未找到可启动入口，请改选目录");
                         } else {
-                            format!("本次导入或复用 {} 份配置", imported.len())
-                        });
+                            this.set_notice(format!("本次导入或复用 {} 份配置", imported.len()));
+                        }
                         this.refresh(cx);
                     }
                     Err(error) => this.set_error(error),
@@ -596,14 +1202,25 @@ impl QuakerApp {
                     Ok(group) => {
                         this.connected = true;
                         this.clear_error();
-                        this.collapsed_groups.remove(&group.id);
+                        if this.collapsed_groups.remove(&group.id) {
+                            this.save_tree_state();
+                        }
                         this.scan_warnings = group.warnings.clone();
                         this.warnings_open = !this.scan_warnings.is_empty();
-                        this.set_notice(format!(
-                            "项目组“{}”扫描完成，发现 {} 个项目",
-                            group.name,
-                            group.projects.len()
-                        ));
+                        if this.scan_warnings.is_empty() {
+                            this.set_notice(format!(
+                                "项目组“{}”扫描完成，发现 {} 个项目",
+                                group.name,
+                                group.projects.len()
+                            ));
+                        } else {
+                            this.set_warning(format!(
+                                "项目组“{}”扫描完成，发现 {} 个项目（{} 条警告）",
+                                group.name,
+                                group.projects.len(),
+                                this.scan_warnings.len()
+                            ));
+                        }
                         this.refresh(cx);
                     }
                     Err(error) => this.set_error(error),
@@ -617,10 +1234,11 @@ impl QuakerApp {
 
     fn start_member_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.member_mode = true;
+        self.tree_keyboard_active = true;
         self.tree_focus.focus(window);
         self.member_selected.clear();
         self.member_target_group_id = self.groups.first().map(|group| group.id.clone());
-        self.add_menu_open = false;
+        self.add_menu_anchor = None;
         cx.notify();
     }
 
@@ -683,7 +1301,10 @@ impl QuakerApp {
                         this.member_mode = false;
                         this.member_selected.clear();
                         this.member_target_group_id = None;
-                        this.collapsed_groups.remove(&group.id);
+                        this.new_group_input.update(cx, |input, cx| input.clear(cx));
+                        if this.collapsed_groups.remove(&group.id) {
+                            this.save_tree_state();
+                        }
                         this.set_notice(format!("已加入项目组“{}”", group.name));
                         this.refresh(cx);
                     }
@@ -732,11 +1353,16 @@ impl QuakerApp {
     }
 
     fn active_editor_key(&self) -> Option<String> {
-        match self.editor_scope {
-            EditorScope::Target => Some(format!("target:{}", self.selected_config_id.as_ref()?)),
-            EditorScope::Project => Some(format!("project:{}", self.selected_project_id.as_ref()?)),
-            EditorScope::Type => Some(format!("type:{}", self.editor_kind)),
-        }
+        self.editor_key(self.editor_argument_kind)
+    }
+
+    fn editor_key(&self, kind: ArgumentKind) -> Option<String> {
+        let (scope, id) = match self.editor_scope {
+            EditorScope::Target => ("target", self.selected_config_id.as_ref()?),
+            EditorScope::Project => ("project", self.selected_project_id.as_ref()?),
+            EditorScope::Type => ("type", &self.editor_kind),
+        };
+        Some(argument_key(scope, id, kind))
     }
 
     fn new_argument_input(
@@ -745,7 +1371,12 @@ impl QuakerApp {
         value: &str,
         cx: &mut Context<Self>,
     ) -> Entity<TextInput> {
-        let input = cx.new(|cx| TextInput::new(cx, value, "参数（可为空）"));
+        let placeholder = if argument_kind_from_key(key) == ArgumentKind::Jvm {
+            "例如 -Xmx2g"
+        } else {
+            "参数（可为空）"
+        };
+        let input = cx.new(|cx| TextInput::monospace(cx, value, placeholder));
         let key = key.to_string();
         self.subscriptions
             .push(cx.subscribe(&input, move |this, _, _: &InputChanged, cx| {
@@ -781,11 +1412,33 @@ impl QuakerApp {
         let Some(key) = self.active_editor_key() else {
             return;
         };
-        if self.editor_scope == EditorScope::Target {
+        let scope = self.editor_scope;
+        let project_id = self.selected_project_id.clone();
+        let kind = self.editor_kind.clone();
+        self.ensure_editor_for(key, scope, project_id, kind, cx);
+    }
+
+    fn ensure_editor_for(
+        &mut self,
+        key: String,
+        scope: EditorScope,
+        project_id: Option<String>,
+        kind: String,
+        cx: &mut Context<Self>,
+    ) {
+        let argument_kind = argument_kind_from_key(&key);
+        if argument_kind == ArgumentKind::Jvm
+            && !self.settings_open
+            && self.selected_config().is_some_and(|config| config.jvm_args_source.is_empty())
+        {
+            return;
+        }
+        if scope == EditorScope::Target {
             let Some(config) = self.selected_config() else {
                 return;
             };
-            let args = (config.args_source == "target").then(|| config.args.clone());
+            let (values, source) = config.arguments(argument_kind);
+            let args = (source == "target").then(|| values.to_vec());
             self.scope_settings.insert(key.clone(), args.clone());
             self.create_draft(key, args, cx);
             return;
@@ -801,19 +1454,24 @@ impl QuakerApp {
             return;
         };
         self.pending.insert(format!("settings:{key}"));
-        let task = if self.editor_scope == EditorScope::Project {
-            let project_id = self.selected_project_id.clone().unwrap();
+        let task = if scope == EditorScope::Project {
+            let Some(project_id) = project_id else {
+                self.pending.remove(&format!("settings:{key}"));
+                return;
+            };
             cx.background_executor().spawn(async move {
                 client
-                    .project_settings(project_id)
-                    .map(|settings| settings.args)
+                    .project_settings(project_id, argument_kind)
+                    .map(|settings| (settings.args, false))
             })
         } else {
-            let kind = self.editor_kind.clone();
             cx.background_executor().spawn(async move {
                 client
-                    .type_settings(kind)
-                    .map(|settings| settings.args.into())
+                    .type_settings(kind, argument_kind)
+                    .map(|settings| {
+                        let legacy = settings.configured.is_none();
+                        (settings.into_override(), legacy)
+                    })
             })
         };
         cx.spawn(async move |this, cx| {
@@ -821,10 +1479,23 @@ impl QuakerApp {
             this.update(cx, |this, cx| {
                 this.pending.remove(&format!("settings:{key}"));
                 match result {
-                    Ok(args) => {
+                    Ok((args, legacy)) => {
                         this.connected = true;
+                        if legacy {
+                            this.legacy_type_settings.insert(key.clone());
+                        } else {
+                            this.legacy_type_settings.remove(&key);
+                        }
                         this.scope_settings.insert(key.clone(), args.clone());
                         this.create_draft(key, args, cx);
+                    }
+                    Err(error)
+                        if !error.transport
+                            && this.settings_open
+                            && this.settings_tab == SettingsTab::TypeDefaults
+                            && key == this.settings_editor_key() =>
+                    {
+                        this.settings_feedback = Some((NotificationKind::Error, error.message));
                     }
                     Err(error) => this.set_error(error),
                 }
@@ -837,14 +1508,28 @@ impl QuakerApp {
 
     fn set_editor_scope(&mut self, scope: EditorScope, cx: &mut Context<Self>) {
         self.editor_scope = scope;
+        if !self.editor_supports_jvm() {
+            self.editor_argument_kind = ArgumentKind::App;
+        }
         self.ensure_active_editor(cx);
         cx.notify();
     }
 
     fn set_editor_kind(&mut self, kind: String, cx: &mut Context<Self>) {
         self.editor_kind = kind;
+        if !self.editor_supports_jvm() {
+            self.editor_argument_kind = ArgumentKind::App;
+        }
         self.ensure_active_editor(cx);
         cx.notify();
+    }
+
+    fn editor_supports_jvm(&self) -> bool {
+        if self.editor_scope == EditorScope::Type {
+            self.editor_kind == "maven"
+        } else {
+            self.selected_config().is_some_and(|config| config.kind == "maven")
+        }
     }
 
     fn active_draft_dirty(&self) -> bool {
@@ -854,11 +1539,14 @@ impl QuakerApp {
     }
 
     fn add_argument(&mut self, cx: &mut Context<Self>) {
-        let Some(key) = self.active_editor_key() else {
-            return;
-        };
-        let input = self.new_argument_input(&key, "", cx);
-        if let Some(draft) = self.drafts.get_mut(&key) {
+        if let Some(key) = self.active_editor_key() {
+            self.add_argument_for(&key, cx);
+        }
+    }
+
+    fn add_argument_for(&mut self, key: &str, cx: &mut Context<Self>) {
+        let input = self.new_argument_input(key, "", cx);
+        if let Some(draft) = self.drafts.get_mut(key) {
             draft.inherit = false;
             draft.inputs.push(input);
             draft.dirty = true;
@@ -866,11 +1554,37 @@ impl QuakerApp {
         cx.notify();
     }
 
-    fn remove_argument(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(key) = self.active_editor_key() else {
+    fn paste_jvm_arguments(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.set_warning("请先复制要粘贴的 JVM 参数");
+            cx.notify();
             return;
         };
-        if let Some(draft) = self.drafts.get_mut(&key)
+        let Some(values) = shlex::split(&text).filter(|values| !values.is_empty()) else {
+            self.set_warning("剪贴板中没有可读取的 JVM 参数，请检查引号是否成对");
+            cx.notify();
+            return;
+        };
+        let inputs: Vec<_> = values
+            .iter()
+            .map(|value| self.new_argument_input(key, value, cx))
+            .collect();
+        if let Some(draft) = self.drafts.get_mut(key) {
+            draft.inputs.extend(inputs);
+            draft.inherit = false;
+            draft.dirty = true;
+        }
+        cx.notify();
+    }
+
+    fn remove_argument(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(key) = self.active_editor_key() {
+            self.remove_argument_for(&key, index, cx);
+        }
+    }
+
+    fn remove_argument_for(&mut self, key: &str, index: usize, cx: &mut Context<Self>) {
+        if let Some(draft) = self.drafts.get_mut(key)
             && index < draft.inputs.len()
         {
             draft.inputs.remove(index);
@@ -887,7 +1601,7 @@ impl QuakerApp {
         if inherit {
             let values = self
                 .selected_config()
-                .map(|config| config.args.clone())
+                .map(|config| config.arguments(self.editor_argument_kind).0.to_vec())
                 .unwrap_or_default();
             let inputs = values
                 .iter()
@@ -908,9 +1622,23 @@ impl QuakerApp {
 
     fn discard_active_draft(&mut self, cx: &mut Context<Self>) {
         if let Some(key) = self.active_editor_key() {
-            self.drafts.remove(&key);
-            self.ensure_active_editor(cx);
+            let scope = self.editor_scope;
+            let project_id = self.selected_project_id.clone();
+            let kind = self.editor_kind.clone();
+            self.discard_draft_for(&key, scope, project_id, kind, cx);
         }
+    }
+
+    fn discard_draft_for(
+        &mut self,
+        key: &str,
+        scope: EditorScope,
+        project_id: Option<String>,
+        kind: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.drafts.remove(key);
+        self.ensure_editor_for(key.to_string(), scope, project_id, kind, cx);
         cx.notify();
     }
 
@@ -918,12 +1646,26 @@ impl QuakerApp {
         let Some(key) = self.active_editor_key() else {
             return;
         };
+        let scope = self.editor_scope;
+        let config_id = self.selected_config_id.clone();
+        let project_id = self.selected_project_id.clone();
+        let kind = self.editor_kind.clone();
+        self.save_editor_for(key, scope, config_id, project_id, kind, start_after, cx);
+    }
+
+    fn save_editor_for(
+        &mut self,
+        key: String,
+        scope: EditorScope,
+        config_id: Option<String>,
+        project_id: Option<String>,
+        kind: String,
+        start_after: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.pending.contains(&format!("configure:{key}")) {
             return;
         }
-        let Some(config_id) = self.selected_config_id.clone() else {
-            return;
-        };
         let start_config_id = config_id.clone();
         let Some(draft) = self.drafts.get(&key) else {
             return;
@@ -942,23 +1684,35 @@ impl QuakerApp {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let scope = self.editor_scope;
-        let project_id = self.selected_project_id.clone().unwrap();
-        let kind = self.editor_kind.clone();
         let operation_key = format!("configure:{key}");
+        let argument_kind = argument_kind_from_key(&key);
         self.pending.insert(operation_key.clone());
         self.clear_error();
         cx.notify();
         let task = cx.background_executor().spawn(async move {
             match scope {
-                EditorScope::Target => client
-                    .configure(config_id, args.clone())
-                    .map(|config| (key, args, Some(config))),
-                EditorScope::Project => client
-                    .project_configure(project_id, args.clone())
-                    .map(|_| (key, args, None)),
+                EditorScope::Target => {
+                    let config_id = config_id.ok_or_else(|| IpcError {
+                        code: "INVALID".into(),
+                        message: "未选中启动入口".into(),
+                        transport: false,
+                    })?;
+                    client
+                        .configure(config_id, argument_kind, args.clone())
+                        .map(|config| (key, args, Some(config)))
+                }
+                EditorScope::Project => {
+                    let project_id = project_id.ok_or_else(|| IpcError {
+                        code: "INVALID".into(),
+                        message: "未选中项目".into(),
+                        transport: false,
+                    })?;
+                    client
+                        .project_configure(project_id, argument_kind, args.clone())
+                        .map(|_| (key, args, None))
+                }
                 EditorScope::Type => client
-                    .type_configure(kind, args.clone().unwrap_or_default())
+                    .type_configure(kind, argument_kind, args.clone())
                     .map(|_| (key, args, None)),
             }
         });
@@ -970,13 +1724,40 @@ impl QuakerApp {
                     Ok((key, args, config)) => {
                         this.connected = true;
                         this.clear_error();
-                        this.scope_settings.insert(key.clone(), args);
                         if let Some(config) = config {
                             this.update_config(config);
                         }
                         if let Some(draft) = this.drafts.get_mut(&key) {
-                            draft.dirty = false;
+                            let unchanged = match &args {
+                                None => draft.inherit,
+                                Some(args) => {
+                                    !draft.inherit
+                                        && draft.inputs.len() == args.len()
+                                        && draft
+                                            .inputs
+                                            .iter()
+                                            .zip(args)
+                                            .all(|(input, arg)| input.read(cx).text() == *arg)
+                                }
+                            };
+                            if unchanged {
+                                draft.dirty = false;
+                                if scope == EditorScope::Type {
+                                    draft.inherit = false;
+                                }
+                            }
                         }
+                        if scope == EditorScope::Type
+                            && this.settings_open
+                            && this.settings_tab == SettingsTab::TypeDefaults
+                            && key == this.settings_editor_key()
+                        {
+                            this.settings_feedback = Some((
+                                NotificationKind::Info,
+                                "类型默认参数已保存，将在下次启动时生效".into(),
+                            ));
+                        }
+                        this.scope_settings.insert(key, args);
                         this.set_notice(match scope {
                             EditorScope::Target => "入口参数已保存，将在下次启动时生效",
                             EditorScope::Project => {
@@ -986,12 +1767,24 @@ impl QuakerApp {
                                 "类型默认参数已保存，继承它的入口将在下次启动时使用"
                             }
                         });
-                        if start_after {
+                        if start_after && let Some(start_config_id) = start_config_id {
                             this.start_config(start_config_id, cx);
                         }
-                        this.refresh(cx);
+                        this.refresh_quiet(cx);
                     }
-                    Err(error) => this.set_error(error),
+                    Err(error) => {
+                        if scope == EditorScope::Type
+                            && this.settings_open
+                            && this.settings_tab == SettingsTab::TypeDefaults
+                            && operation_key == format!("configure:{}", this.settings_editor_key())
+                        {
+                            this.settings_feedback = Some((
+                                NotificationKind::Error,
+                                format!("保存启动参数失败。{}", error.message),
+                            ));
+                        }
+                        this.set_error(error);
+                    }
                 }
                 cx.notify();
             })
@@ -1041,15 +1834,19 @@ impl QuakerApp {
         let operation_key = Self::operation_key("start", &config.id);
         let operation_config_id = config.id.clone();
         self.pending.insert(operation_key.clone());
+        self.auto_follow_run = Some((config.id.clone(), None));
+        self.locate_run_after_load = None;
         self.clear_error();
         self.set_notice(format!(
             "正在构建并启动 {}，可切换查看其他配置",
             config.name
         ));
+        self.ensure_live_polling(cx);
         cx.notify();
         let task = cx
             .background_executor()
             .spawn(async move { client.start(config.id.clone()) });
+        self.refresh_quiet(cx);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -1065,28 +1862,64 @@ impl QuakerApp {
                         {
                             config.current_run = Some(run.clone());
                         }
-                        if this.selected_config_id.as_deref() == Some(run.config_id.as_str()) {
+                        let should_follow = this.selected_config_id.as_deref()
+                            == Some(run.config_id.as_str())
+                            && this.auto_follow_run.as_ref().is_some_and(
+                                |(config_id, followed_run_id)| {
+                                    config_id == &run.config_id
+                                        && followed_run_id.as_ref().is_none_or(|id| id == &run.id)
+                                },
+                            );
+                        if should_follow {
+                            let stream = if run.status == "running" {
+                                LogStream::Stdout
+                            } else if is_active_status(&run.status) {
+                                LogStream::Build
+                            } else {
+                                LogStream::Stderr
+                            };
+                            this.auto_follow_run =
+                                Some((run.config_id.clone(), Some(run.id.clone())));
                             this.selected_run_id = Some(run.id.clone());
+                            this.log_stream = stream;
+                            this.logs = None;
+                            this.locate_run_after_load =
+                                Some((run.config_id.clone(), run.id.clone(), stream));
                         }
                         this.set_notice(format!("启动完成：{} · {}", run.id, run.status));
-                        this.refresh(cx);
+                        this.refresh_quiet(cx);
                         this.load_runs(cx);
+                        this.ensure_live_polling(cx);
                     }
                     Err(error) => {
-                        let should_reload_runs = error.code == "BUILD_FAILED";
-                        this.set_error(error);
-                        if should_reload_runs {
-                            this.locate_run_after_load = Some((
-                                operation_config_id.clone(),
-                                String::new(),
-                                LogStream::Build,
-                            ));
+                        let build_failed = error.code == "BUILD_FAILED";
+                        let config_is_selected = this.selected_config_id.as_deref()
+                            == Some(operation_config_id.as_str());
+                        let should_follow_failure = build_failed
+                            && config_is_selected
+                            && this
+                                .auto_follow_run
+                                .as_ref()
+                                .is_some_and(|(config_id, _)| config_id == &operation_config_id);
+                        if should_follow_failure {
+                            let run_id = this
+                                .auto_follow_run
+                                .as_ref()
+                                .and_then(|(_, run_id)| run_id.clone())
+                                .unwrap_or_default();
+                            this.locate_run_after_load =
+                                Some((operation_config_id.clone(), run_id, LogStream::Build));
                         }
-                        this.refresh(cx);
-                        if should_reload_runs
-                            && this.selected_config_id.as_deref()
-                                == Some(operation_config_id.as_str())
+                        if this
+                            .auto_follow_run
+                            .as_ref()
+                            .is_some_and(|(config_id, _)| config_id == &operation_config_id)
                         {
+                            this.auto_follow_run = None;
+                        }
+                        this.set_error(error);
+                        this.refresh_quiet(cx);
+                        if build_failed && config_is_selected {
                             this.load_runs(cx);
                         }
                     }
@@ -1116,6 +1949,8 @@ impl QuakerApp {
         };
         let operation_key = Self::operation_key("stop", &config.id);
         self.pending.insert(operation_key.clone());
+        self.auto_follow_run = None;
+        self.locate_run_after_load = None;
         self.clear_error();
         self.set_notice(format!("正在停止 {}（{}）", config.name, run.id));
         cx.notify();
@@ -1138,12 +1973,12 @@ impl QuakerApp {
                             config.current_run = None;
                         }
                         this.set_notice(format!("停止完成：{} · {}", run.id, run.status));
-                        this.refresh(cx);
+                        this.refresh_quiet(cx);
                         this.load_runs(cx);
                     }
                     Err(error) => {
                         this.set_error(error);
-                        this.refresh(cx);
+                        this.refresh_quiet(cx);
                     }
                 }
                 cx.notify();
@@ -1177,21 +2012,7 @@ impl QuakerApp {
                     Ok(runs) => {
                         this.connected = true;
                         this.runs = runs;
-                        let selection_is_valid = this
-                            .selected_run_id
-                            .as_ref()
-                            .is_some_and(|id| this.runs.iter().any(|run| &run.id == id));
-                        if !selection_is_valid {
-                            let current_id = this
-                                .selected_config()
-                                .and_then(|config| config.current_run.as_ref())
-                                .map(|run| run.id.clone());
-                            this.selected_run_id = current_id
-                                .filter(|id| this.runs.iter().any(|run| &run.id == id))
-                                .or_else(|| this.runs.first().map(|run| run.id.clone()));
-                            this.logs = None;
-                            this.load_logs(cx);
-                        }
+                        let mut should_load_logs = false;
                         if let Some((config_id, run_id, stream)) =
                             this.locate_run_after_load.clone()
                             && this.selected_config_id.as_deref() == Some(config_id.as_str())
@@ -1206,8 +2027,26 @@ impl QuakerApp {
                                 this.selected_run_id = Some(located);
                                 this.log_stream = stream;
                                 this.logs = None;
-                                this.load_logs(cx);
+                                should_load_logs = true;
                             }
+                        }
+                        let selection_is_valid = this
+                            .selected_run_id
+                            .as_ref()
+                            .is_some_and(|id| this.runs.iter().any(|run| &run.id == id));
+                        if !selection_is_valid {
+                            let current_id = this
+                                .selected_config()
+                                .and_then(|config| config.current_run.as_ref())
+                                .map(|run| run.id.clone());
+                            this.selected_run_id = current_id
+                                .filter(|id| this.runs.iter().any(|run| &run.id == id))
+                                .or_else(|| this.runs.first().map(|run| run.id.clone()));
+                            this.logs = None;
+                            should_load_logs = true;
+                        }
+                        if should_load_logs {
+                            this.load_logs(cx);
                         }
                     }
                     Err(error) => this.set_error(error),
@@ -1220,6 +2059,8 @@ impl QuakerApp {
     }
 
     fn select_run(&mut self, id: String, cx: &mut Context<Self>) {
+        self.auto_follow_run = None;
+        self.locate_run_after_load = None;
         if self.selected_run_id.as_deref() == Some(id.as_str()) {
             return;
         }
@@ -1230,6 +2071,8 @@ impl QuakerApp {
     }
 
     fn set_log_stream(&mut self, stream: LogStream, cx: &mut Context<Self>) {
+        self.auto_follow_run = None;
+        self.locate_run_after_load = None;
         if self.log_stream == stream {
             return;
         }
@@ -1240,6 +2083,14 @@ impl QuakerApp {
     }
 
     fn load_logs(&mut self, cx: &mut Context<Self>) {
+        self.load_logs_internal(false, cx);
+    }
+
+    fn load_logs_quiet(&mut self, cx: &mut Context<Self>) {
+        self.load_logs_internal(true, cx);
+    }
+
+    fn load_logs_internal(&mut self, quiet: bool, cx: &mut Context<Self>) {
         let Some(run_id) = self.selected_run_id.clone() else {
             self.logs = None;
             self.logs_loading = false;
@@ -1251,7 +2102,9 @@ impl QuakerApp {
         self.logs_generation += 1;
         let generation = self.logs_generation;
         let stream = self.log_stream;
-        self.logs_loading = true;
+        if !quiet {
+            self.logs_loading = true;
+        }
         let task = cx
             .background_executor()
             .spawn(async move { client.logs(run_id.clone(), stream) });
@@ -1265,11 +2118,17 @@ impl QuakerApp {
                 match result {
                     Ok(logs) => {
                         this.connected = true;
-                        this.logs = Some(logs);
+                        if let Some(console) = &this.logs {
+                            console.update(cx, |console, cx| console.set_output(logs, cx));
+                        } else {
+                            this.logs = Some(cx.new(|cx| LogConsole::new(logs, cx)));
+                        }
                     }
                     Err(error) => {
-                        this.logs = None;
-                        this.set_error(error);
+                        if !quiet {
+                            this.logs = None;
+                            this.set_error(error);
+                        }
                     }
                 }
                 cx.notify();
@@ -1279,12 +2138,54 @@ impl QuakerApp {
         .detach();
     }
 
+    fn copy_text(&mut self, text: String, notice: &'static str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.set_notice(notice);
+        cx.notify();
+    }
+
+    fn display_target_name(&self, config: &Config, project_name: &str) -> String {
+        let prefix = format!("{project_name} / ");
+        if let Some(stripped) = config.name.strip_prefix(&prefix)
+            && !stripped.is_empty()
+        {
+            stripped.to_string()
+        } else if config.name == project_name && !config.bin.is_empty() {
+            config.bin.clone()
+        } else {
+            config.name.clone()
+        }
+    }
+
+    fn header_breadcrumb(&self) -> Option<(String, String)> {
+        let config = self.selected_config()?;
+        let project = self
+            .projects
+            .iter()
+            .find(|project| project.id == config.project_id)?;
+        let group = self
+            .groups
+            .iter()
+            .find(|group| group.projects.iter().any(|member| member.id == project.id))
+            .map(|group| group.name.clone());
+        let left = match group {
+            Some(group_name) => format!("{group_name} / {}", project.name),
+            None => project.name.clone(),
+        };
+        let target_name = self.display_target_name(config, &project.name);
+        Some((left, target_name))
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let running = self.runtime_trigger_count();
+        let breadcrumb = self.header_breadcrumb();
         div()
+            .h(ui_length(42.))
+            .flex_none()
             .flex()
             .items_center()
             .justify_between()
-            .pl_5()
+            .pl_3p5()
             .pr_2()
             .bg(rgb(PANEL))
             .border_b_1()
@@ -1293,84 +2194,218 @@ impl QuakerApp {
                 div()
                     .flex()
                     .flex_1()
-                    .py_3()
+                    .min_w_0()
+                    .h_full()
                     .items_center()
                     .gap_2p5()
                     .on_mouse_down(MouseButton::Left, |_, window, _| {
                         window.start_window_move();
                     })
                     .child(
-                        div()
-                            .w(px(28.))
-                            .h(px(28.))
-                            .rounded_md()
-                            .bg(rgb(ACCENT))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(rgb(WHITE))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_base()
-                            .child("Q"),
+                        img(ImageSource::Resource(Resource::Embedded(APP_ICON_PATH.into())))
+                            .w(ui_length(22.))
+                            .h(ui_length(22.))
+                            .flex_none(),
                     )
                     .child(
                         div()
-                            .text_base()
+                            .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(TEXT))
+                            .whitespace_nowrap()
                             .child("Quaker"),
-                    ),
+                    )
+                    .child(
+                        div()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(self.render_sidebar_toggle_button(cx)),
+                    )
+                    .child(separator_v())
+                    .child({
+                        let crumb_key = SharedString::from(format!(
+                            "header-crumb-{}",
+                            self.selected_config_id.as_deref().unwrap_or("none")
+                        ));
+                        animated_enter(crumb_key, DURATION_FAST, ease_out_cubic, move |delta| {
+                            div()
+                                .opacity(delta)
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .when_some(breadcrumb.clone(), |container, (context_path, target_name)| {
+                                    container.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(MUTED))
+                                                    .truncate()
+                                                    .child(context_path),
+                                            )
+                                            .when(!target_name.is_empty(), |row| {
+                                                row.child(svg_icon(
+                                                    "icons/chevron-right.svg",
+                                                    12.,
+                                                    SUBTLE_TEXT,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(rgb(TEXT))
+                                                        .truncate()
+                                                        .child(target_name),
+                                                )
+                                            }),
+                                    )
+                                })
+                                .when(breadcrumb.is_none(), |container| {
+                                    container.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(SUBTLE_TEXT))
+                                            .whitespace_nowrap()
+                                            .child("本地服务启动器"),
+                                    )
+                                })
+                                .into_any_element()
+                        })
+                    }),
             )
-            .child(
+            .child({
+                if running > 0 {
+                    self.last_running_count.set(running);
+                }
+                let trigger = if running > 0 || self.last_running_count.get() > 0 {
+                    Some(
+                        self.render_runtime_trigger(running.max(self.last_running_count.get()), cx)
+                            .into_any_element(),
+                    )
+                } else {
+                    None
+                };
+                let trigger_slot = Rc::new(std::cell::RefCell::new(trigger));
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(self.render_connection_status())
-                    .child(self.render_notification_button(cx))
-                    .child(icon_button(
-                        "refresh",
-                        "↻",
-                        !self.list_loading,
-                        cx.listener(|this, _, _, cx| this.refresh(cx)),
+                    .flex_none()
+                    .child(animated_bool(
+                        "header-running-trigger-anim",
+                        running > 0,
+                        DURATION_FAST,
+                        ease_out_cubic,
+                        move |t| {
+                            if t <= 0.001 && running == 0 {
+                                return div().flex_none().into_any_element();
+                            }
+                            let inner = trigger_slot
+                                .borrow_mut()
+                                .take()
+                                .unwrap_or_else(|| div().into_any_element());
+                            div()
+                                .flex_none()
+                                .opacity(t)
+                                .mr(lerp_px(-6., 0., t))
+                                .child(inner)
+                                .into_any_element()
+                        },
                     ))
-                    .child(div().w(px(8.)))
-                    .child(self.render_window_controls(cx)),
-            )
+                    .child(self.render_notification_button(cx))
+                    .child(self.render_settings_button(cx))
+                    .child(separator_v())
+                    .child(self.render_window_controls(cx))
+            })
     }
 
-    fn render_connection_status(&self) -> impl IntoElement {
-        let (color, text) = if self.connected {
-            (SUCCESS, "已连接")
-        } else {
-            (MUTED, "未连接")
-        };
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .w(px(6.))
-                    .h(px(6.))
-                    .rounded_full()
-                    .bg(rgb(color))
-                    .with_animation(
-                        "status-pulse",
-                        Animation::new(Duration::from_secs(2))
-                            .repeat()
-                            .with_easing(ease_in_out),
-                        |this, delta| this.opacity(0.5 + delta * 0.5),
-                    ),
-            )
-            .child(div().text_xs().text_color(rgb(MUTED)).child(text))
+    fn render_sidebar_toggle_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let expanded = !self.sidebar_collapsed;
+        let icon_color = if expanded { TEXT } else { MUTED };
+        let on_click = Rc::new(cx.listener(|this, _, _, cx| {
+            this.toggle_sidebar(cx);
+        }));
+        animated_bool(
+            "sidebar-toggle-btn-anim",
+            expanded,
+            DURATION_FAST,
+            ease_out_cubic,
+            move |t| {
+                let on_click = Rc::clone(&on_click);
+                let bg = lerp_color(hsla(0., 0., 0., 0.), with_opacity(HOVER, 0.55), t);
+                with_focus_visible(move |show_focus| {
+                    div()
+                        .id("toggle-sidebar")
+                        .tab_index(0)
+                        .when(show_focus, |el| {
+                            el.focus(|style| style.border_1().border_color(rgb(ACCENT)))
+                        })
+                        .h(ui_length(26.))
+                        .w(ui_length(26.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(bg)
+                        .hover(|style| style.bg(rgb(HOVER)))
+                        .active(|style| style.opacity(0.8))
+                        .on_click(move |event, window, cx| on_click(event, window, cx))
+                        .child(svg_icon("icons/panel-left.svg", 14., icon_color))
+                        .into_any_element()
+                })
+                .into_any_element()
+            },
+        )
+    }
+
+    fn render_settings_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let icon_color = if self.settings_open { TEXT } else { MUTED };
+        let on_click = Rc::new(cx.listener(|this, _, window, cx| {
+            this.open_settings(window, cx);
+        }));
+        animated_bool(
+            "settings-toggle-anim",
+            self.settings_open,
+            DURATION_FAST,
+            ease_out_cubic,
+            move |t| {
+                let on_click = Rc::clone(&on_click);
+                let bg = lerp_color(hsla(0., 0., 0., 0.), rgb(SELECTION), t);
+                with_focus_visible(move |show_focus| {
+                    div()
+                        .id("open-settings")
+                        .tab_index(0)
+                        .when(show_focus, |el| {
+                            el.focus(|style| style.border_1().border_color(rgb(ACCENT)))
+                        })
+                        .h(ui_length(26.))
+                        .w(ui_length(26.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(bg)
+                        .hover(|style| style.bg(rgb(HOVER)))
+                        .active(|style| style.opacity(0.8))
+                        .on_click(move |event, window, cx| on_click(event, window, cx))
+                        .child(svg_icon("icons/settings.svg", 14., icon_color))
+                        .into_any_element()
+                })
+                .into_any_element()
+            },
+        )
     }
 
     fn render_window_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .items_center()
-            .gap_1()
+            .gap_0p5()
             .child(window_control_button(
                 "window-minimize",
                 WindowControlArea::Min,
@@ -1387,211 +2422,317 @@ impl QuakerApp {
                 "window-close",
                 WindowControlArea::Close,
                 WindowControlKind::Close,
-                cx.listener(|_, _, window, _| window.remove_window()),
+                cx.listener(|this, _, window, cx| this.request_window_close(window, cx)),
             ))
     }
 
-    fn render_notification_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn render_notification_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let unread = self.unread_notifications;
-        let icon_color = if self.notifications_open { TEXT } else { MUTED };
-        div()
-            .id("notifications-toggle")
-            .tab_index(0)
-            .focus(|style| style.border_1().border_color(rgb(ACCENT)))
-            .h(px(28.))
-            .w(if unread > 0 { px(48.) } else { px(28.) })
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap_1()
-            .rounded_md()
-            .cursor_pointer()
-            .text_color(rgb(icon_color))
-            .bg(if self.notifications_open {
-                with_opacity(ACCENT, 0.2)
+        let next_notification_id = self.next_notification_id;
+        let notifications_open = self.notifications_open;
+        let unread_color = self
+            .highest_unread_notification_kind()
+            .map(NotificationKind::color);
+        let icon_color = if let Some(color) = unread_color {
+            color
+        } else if notifications_open {
+            TEXT
+        } else {
+            MUTED
+        };
+        let unread_label = (unread > 0).then(|| {
+            if unread <= 9 {
+                unread.to_string()
             } else {
-                hsla(0., 0., 0., 0.)
-            })
-            .hover(|style| style.bg(with_opacity(MUTED, 0.1)).text_color(rgb(TEXT)))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.notifications_open = !this.notifications_open;
-                if this.notifications_open {
-                    this.unread_notifications = 0;
-                }
-                cx.notify();
-            }))
-            .child(
-                svg()
-                    .path("icons/bell.svg")
-                    .w(px(16.))
-                    .h(px(16.))
-                    .text_color(rgb(icon_color)),
-            )
-            .when(unread > 0, |container| {
-                container.child(
+                "+".to_string()
+            }
+        });
+        let on_click = Rc::new(cx.listener(|this, _, _, cx| {
+            let next = !this.notifications_open;
+            this.close_overlays();
+            this.notifications_open = next;
+            if this.notifications_open {
+                this.unread_notifications = 0;
+            }
+            cx.notify();
+        }));
+        animated_bool(
+            "notifications-toggle-anim",
+            notifications_open,
+            DURATION_FAST,
+            ease_out_cubic,
+            move |t| {
+                let on_click = Rc::clone(&on_click);
+                let unread_label = unread_label.clone();
+                let bg = lerp_color(hsla(0., 0., 0., 0.), rgb(SELECTION), t);
+                with_focus_visible(move |show_focus| {
                     div()
-                        .min_w(px(16.))
-                        .h(px(16.))
-                        .px_1()
+                        .id("notifications-toggle")
+                        .tab_index(0)
+                        .when(show_focus, |el| {
+                            el.focus(|style| style.border_1().border_color(rgb(ACCENT)))
+                        })
+                        .w(ui_length(26.))
+                        .h(ui_length(26.))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded_full()
-                        .bg(rgb(DANGER))
-                        .text_xs()
-                        .text_color(rgb(WHITE))
-                        .child(unread.to_string()),
-                )
-            })
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(bg)
+                        .hover(|style| style.bg(rgb(HOVER)))
+                        .active(|style| style.opacity(0.8))
+                        .on_click(move |event, window, cx| on_click(event, window, cx))
+                        .child(
+                            div()
+                                .relative()
+                                .w(ui_length(20.))
+                                .h(ui_length(20.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(attention_icon(
+                                    "notifications-bell-icon",
+                                    next_notification_id,
+                                    unread > 0 && !notifications_open,
+                                    "icons/bell.svg",
+                                    if unread > 0 { 20. } else { 16. },
+                                    icon_color,
+                                ))
+                                .when_some(unread_label, |container, label| {
+                                    container.child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .pb(ui_length(1.5))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(ui_length(8.5))
+                                            .line_height(ui_length(9.))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(unread_color.unwrap_or(ACCENT)))
+                                            .child(label),
+                                    )
+                                }),
+                        )
+                        .into_any_element()
+                })
+                .into_any_element()
+            },
+        )
     }
 
-    fn render_notifications(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id("notification-card")
-            .absolute()
-            .top(px(52.))
-            .right(px(12.))
-            .w(px(420.))
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .rounded_lg()
-            .border_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(PANEL))
-            .shadow_lg()
-            .child(
+    fn render_notifications(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let notifications = self.notifications.clone();
+        let has_transport_error = self.error.as_ref().is_some_and(|error| error.transport);
+        let list_loading = self.list_loading;
+        let on_clear = Rc::new(cx.listener(|this, _, _, cx| {
+            this.notifications.clear();
+            this.unread_notifications = 0;
+            cx.notify();
+        }));
+        let on_close = Rc::new(cx.listener(|this, _, _, cx| {
+            this.notifications_open = false;
+            cx.notify();
+        }));
+        let on_reconnect = Rc::new(cx.listener(|this, _, _, cx| this.refresh(cx)));
+
+        animated_presence(
+            "notifications-presence",
+            self.notifications_open,
+            DURATION_STANDARD,
+            DURATION_MICRO,
+            move |progress, is_open| {
+                let on_clear = Rc::clone(&on_clear);
+                let on_close = Rc::clone(&on_close);
+                let on_reconnect = Rc::clone(&on_reconnect);
+                let notifications = notifications.clone();
+
                 div()
+                    .id("notification-card")
+                    .absolute()
+                    .top(lerp_px(38., 46., progress))
+                    .right(ui_length(12.))
+                    .w(ui_length(400.))
+                    .opacity(progress)
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .p_3()
-                    .border_b_1()
+                    .flex_col()
+                    .overflow_hidden()
+                    .rounded_lg()
+                    .border_1()
                     .border_color(rgb(BORDER))
+                    .bg(rgb(PANEL))
+                    .shadow_lg()
+                    .when(is_open, |card| {
+                        card.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    })
                     .child(
                         div()
+                            .h(ui_length(40.))
+                            .px_3()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .justify_between()
+                            .gap_3()
+                            .border_b_1()
+                            .border_color(rgb(BORDER_SUBTLE))
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("通知记录"),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(svg_icon("icons/bell.svg", 14., MUTED))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(TEXT))
+                                            .child("通知历史"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(rgb(SURFACE))
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .child(format!("{}", notifications.len())),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .child(format!("{} 条", self.notifications.len())),
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(secondary_button(
+                                        "clear-notifications",
+                                        None,
+                                        "清空".into(),
+                                        is_open && !notifications.is_empty(),
+                                        move |event, window, cx| on_clear(event, window, cx),
+                                    ))
+                                    .child(icon_button(
+                                        "close-notifications",
+                                        "icons/x.svg",
+                                        is_open,
+                                        move |event, window, cx| on_close(event, window, cx),
+                                    )),
                             ),
                     )
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(secondary_button(
-                                "clear-notifications",
-                                "清空".into(),
-                                !self.notifications.is_empty(),
-                                cx.listener(|this, _, _, cx| {
-                                    this.notifications.clear();
-                                    this.unread_notifications = 0;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(icon_button(
-                                "close-notifications",
-                                "×",
-                                true,
-                                cx.listener(|this, _, _, cx| {
-                                    this.notifications_open = false;
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .id("notification-list")
-                    .max_h(px(360.))
-                    .overflow_y_scroll()
-                    .p_2()
-                    .when(self.notifications.is_empty(), |container| {
+                            .id("notification-list")
+                            .max_h(ui_length(340.))
+                            .overflow_y_scroll()
+                            .p_2()
+                            .when(notifications.is_empty(), |container| {
+                                container.child(
+                                    div()
+                                        .p_6()
+                                        .text_center()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child("暂无通知记录"),
+                                )
+                            })
+                            .children(notifications.into_iter().rev().map(|notification| {
+                                let color = notification.kind.color();
+                                let icon_path = notification.kind.icon_path();
+                                let message = notification.message.clone();
+                                animated_enter(
+                                    ("notification-enter", notification.id),
+                                    DURATION_FAST,
+                                    ease_out_cubic,
+                                    move |delta| {
+                                        div()
+                                            .id(("notification", notification.id))
+                                            .opacity(delta)
+                                            .mt(lerp_px(-4., 0., delta))
+                                            .flex()
+                                            .items_start()
+                                            .gap_2p5()
+                                            .p_2p5()
+                                            .mb_1()
+                                            .rounded_md()
+                                            .bg(rgb(SURFACE))
+                                            .border_1()
+                                            .border_color(rgb(BORDER_SUBTLE))
+                                            .child(
+                                                div()
+                                                    .w(ui_length(20.))
+                                                    .h(ui_length(20.))
+                                                    .flex_none()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded_full()
+                                                    .bg(with_opacity(color, 0.16))
+                                                    .child(svg_icon(icon_path, 12., color)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .text_color(rgb(TEXT))
+                                                    .child(message.clone()),
+                                            )
+                                            .into_any_element()
+                                    },
+                                )
+                            })),
+                    )
+                    .when(has_transport_error, |container| {
                         container.child(
                             div()
-                                .p_6()
-                                .text_center()
-                                .text_sm()
-                                .text_color(rgb(MUTED))
-                                .child("暂无通知"),
+                                .px_3()
+                                .py_2p5()
+                                .border_t_1()
+                                .border_color(rgb(BORDER_SUBTLE))
+                                .flex()
+                                .justify_end()
+                                .child(primary_button(
+                                    "notification-reconnect",
+                                    Some("icons/refresh.svg"),
+                                    "重连后台".into(),
+                                    is_open && !list_loading,
+                                    move |event, window, cx| on_reconnect(event, window, cx),
+                                )),
                         )
                     })
-                    .children(self.notifications.iter().rev().map(|notification| {
-                        let color = match notification.kind {
-                            NotificationKind::Info => ACCENT,
-                            NotificationKind::Error => DANGER,
-                        };
-                        let icon = match notification.kind {
-                            NotificationKind::Info => "i",
-                            NotificationKind::Error => "!",
-                        };
-                        div()
-                            .id(("notification", notification.id))
-                            .flex()
-                            .items_start()
-                            .gap_3()
-                            .p_3()
-                            .mb_1()
-                            .rounded_md()
-                            .bg(rgb(SURFACE))
-                            .child(
-                                div()
-                                    .w(px(20.))
-                                    .h(px(20.))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_full()
-                                    .bg(with_opacity(color, 0.15))
-                                    .text_sm()
-                                    .text_color(rgb(color))
-                                    .child(icon),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .py_0p5()
-                                    .text_sm()
-                                    .text_color(rgb(TEXT))
-                                    .child(notification.message.clone()),
-                            )
-                    })),
-            )
-            .when(
-                self.error.as_ref().is_some_and(|error| error.transport),
-                |container| {
-                    container.child(div().p_3().border_t_1().border_color(rgb(BORDER)).child(
-                        secondary_button(
-                            "notification-reconnect",
-                            "重连".into(),
-                            !self.list_loading,
-                            cx.listener(|this, _, _, cx| this.refresh(cx)),
-                        ),
-                    ))
-                },
-            )
+                    .into_any_element()
+            },
+        )
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_sidebar(&self, cx: &mut Context<Self>, width: Pixels) -> gpui::Div {
         let importing =
             self.pending.contains("import") || self.pending.contains("directory-picker");
+        let query = self.filter_query(cx);
+        let has_groups = !self.groups.is_empty();
+        let ungrouped = self.ungrouped_projects();
+        let filtered_groups: Vec<&Group> = self
+            .groups
+            .iter()
+            .filter(|group| {
+                query.is_empty()
+                    || group.name.to_lowercase().contains(&query)
+                    || group
+                        .projects
+                        .iter()
+                        .any(|project| self.project_matches_filter(project, &query))
+            })
+            .collect();
+        let filtered_ungrouped: Vec<&Project> = ungrouped
+            .into_iter()
+            .filter(|project| self.project_matches_filter(project, &query))
+            .collect();
+
         div()
-            .w(px(320.))
+            .w(width)
+            .h_full()
             .flex_none()
             .flex()
             .flex_col()
@@ -1600,20 +2741,13 @@ impl QuakerApp {
             .border_color(rgb(BORDER))
             .child(
                 div()
-                    .h(px(48.))
-                    .px_4()
+                    .h(ui_length(38.))
+                    .px_3()
                     .flex()
                     .items_center()
                     .justify_between()
                     .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
-                            .child("项目"),
-                    )
+                    .border_color(rgb(BORDER_SUBTLE))
                     .child(
                         div()
                             .flex()
@@ -1622,34 +2756,159 @@ impl QuakerApp {
                             .child(
                                 div()
                                     .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT))
+                                    .whitespace_nowrap()
+                                    .child("项目"),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(rgb(SURFACE))
+                                    .text_xs()
                                     .text_color(rgb(MUTED))
-                                    .child(format!("{} 个项目", self.projects.len())),
+                                    .child(format!("{}", self.projects.len())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .when(
+                                !self.projects.is_empty() || !self.groups.is_empty(),
+                                |row| {
+                                    let has_expanded =
+                                        self.groups.iter().any(|group| {
+                                            !self.collapsed_groups.contains(&group.id)
+                                        }) || (!self.member_mode
+                                            && self.projects.iter().any(|project| {
+                                                !self.collapsed_projects.contains(&project.id)
+                                            }));
+                                    let icon_path = if has_expanded {
+                                        "icons/collapse-all.svg"
+                                    } else {
+                                        "icons/expand-all.svg"
+                                    };
+                                    row.child(icon_button(
+                                        "toggle-expand-collapse-tree",
+                                        icon_path,
+                                        query.is_empty(),
+                                        cx.listener(move |this, _, _, cx| {
+                                            if has_expanded {
+                                                this.collapse_all_tree(cx);
+                                            } else {
+                                                this.expand_all_tree(cx);
+                                            }
+                                        }),
+                                    ))
+                                },
                             )
                             .child(icon_button(
                                 "project-actions",
-                                "+",
+                                "icons/plus.svg",
                                 !importing,
-                                cx.listener(|this, _, _, cx| {
-                                    this.add_menu_open = !this.add_menu_open;
-                                    this.project_menu = None;
+                                cx.listener(|this, event: &ClickEvent, _, cx| {
+                                    let was_open = this.add_menu_anchor.is_some();
+                                    this.close_overlays();
+                                    if !was_open {
+                                        this.add_menu_anchor = Some(point(
+                                            (event.position().x - px(192.)).max(px(10.)),
+                                            event.position().y + px(14.),
+                                        ));
+                                    }
+                                    cx.stop_propagation();
                                     cx.notify();
                                 }),
                             )),
                     ),
             )
-            .when(self.scan_in_progress, |container| {
-                container.child(
-                    div()
-                        .px_4()
-                        .py_2()
-                        .text_xs()
-                        .text_color(rgb(ACCENT))
-                        .child("正在扫描项目组…"),
-                )
-            })
-            .when(!self.scan_warnings.is_empty(), |container| {
-                container.child(self.render_scan_warnings(cx))
-            })
+            .child(animated_collapse(
+                "sidebar-search-collapse",
+                !self.projects.is_empty() || !self.groups.is_empty(),
+                DURATION_FAST,
+                div()
+                    .px_2p5()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .child(
+                        div()
+                            .h(ui_length(28.))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .rounded_md()
+                            .bg(rgb(BACKGROUND))
+                            .border_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .child(svg_icon("icons/search.svg", 13., SUBTLE_TEXT))
+                            .child(
+                                div().flex_1().min_w_0().child(self.filter_input.clone()),
+                            )
+                            .when(!query.is_empty(), |row| {
+                                let on_clear_filter = Rc::new(cx.listener(|this, _, _, cx| {
+                                    this.filter_input
+                                        .update(cx, |input, cx| input.clear(cx));
+                                }));
+                                row.child(animated_enter(
+                                    "clear-filter-enter",
+                                    DURATION_MICRO,
+                                    ease_out_cubic,
+                                    move |delta| {
+                                        let on_clear_filter = Rc::clone(&on_clear_filter);
+                                        div()
+                                            .opacity(delta)
+                                            .child(icon_button(
+                                                "clear-filter",
+                                                "icons/x.svg",
+                                                true,
+                                                move |event, window, cx| {
+                                                    on_clear_filter(event, window, cx)
+                                                },
+                                            ))
+                                            .into_any_element()
+                                    },
+                                ))
+                            }),
+                    ),
+            ))
+            .child(animated_collapse(
+                "scan-progress-collapse",
+                self.scan_in_progress,
+                DURATION_FAST,
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .bg(with_opacity(ACCENT, 0.08))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(spinning_icon(
+                        "scan-progress-spin",
+                        self.scan_in_progress,
+                        "icons/refresh.svg",
+                        13.,
+                        ACCENT,
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(ACCENT))
+                            .child("正在扫描目录建组…"),
+                    ),
+            ))
+            .child(animated_collapse(
+                "scan-warnings-outer-collapse",
+                !self.scan_warnings.is_empty(),
+                DURATION_FAST,
+                self.render_scan_warnings(cx),
+            ))
             .child(
                 div()
                     .id("project-list")
@@ -1658,72 +2917,145 @@ impl QuakerApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p_2()
-                    .focus(|style| style.border_1().border_color(rgb(ACCENT)))
+                    .px_1p5()
+                    .py_2()
                     .when(
                         self.projects.is_empty() && self.groups.is_empty() && !self.list_loading,
                         |container| {
-                            container.child(empty_state(
-                                "暂无项目",
-                                "使用右侧“打开项目”按钮选择本地目录。",
+                            container.child(animated_enter(
+                                "sidebar-empty-projects",
+                                DURATION_STANDARD,
+                                ease_out_cubic,
+                                |delta| {
+                                    div()
+                                        .opacity(delta)
+                                        .mt(lerp_px(6., 0., delta))
+                                        .child(empty_state(
+                                            "icons/folder.svg",
+                                            "暂无项目",
+                                            "点击右侧「打开项目」或上方「＋」导入本地目录。",
+                                        ))
+                                        .into_any_element()
+                                },
                             ))
                         },
                     )
-                    .when(self.list_loading, |container| {
-                        container.child(empty_state("正在读取", "正在读取本机项目和项目组。"))
-                    })
-                    .children(self.groups.iter().map(|group| self.render_group(group, cx)))
+                    .when(
+                        self.projects.is_empty() && self.groups.is_empty() && self.list_loading,
+                        |container| {
+                            container.child(empty_state_loading(
+                                "sidebar-loading-projects",
+                                "正在读取项目",
+                                "正在连接 Quaker 后台读取本地工作区。",
+                            ))
+                        },
+                    )
+                    .when(
+                        !query.is_empty()
+                            && filtered_groups.is_empty()
+                            && filtered_ungrouped.is_empty(),
+                        |container| {
+                            container.child(animated_enter(
+                                "sidebar-empty-filter",
+                                DURATION_FAST,
+                                ease_out_cubic,
+                                |delta| {
+                                    div()
+                                        .opacity(delta)
+                                        .mt(lerp_px(4., 0., delta))
+                                        .child(empty_state(
+                                            "icons/search.svg",
+                                            "无匹配结果",
+                                            "尝试更改搜索词，或清空过滤条件。",
+                                        ))
+                                        .into_any_element()
+                                },
+                            ))
+                        },
+                    )
                     .children(
-                        self.projects
+                        filtered_groups
                             .iter()
-                            .filter(|project| {
-                                !self.groups.iter().any(|group| {
-                                    group.projects.iter().any(|member| member.id == project.id)
-                                })
-                            })
-                            .map(|project| self.render_project(project, None, cx)),
+                            .map(|group| self.render_group(group, &query, cx)),
+                    )
+                    .when(has_groups && !filtered_ungrouped.is_empty(), |container| {
+                        container.child(
+                            div()
+                                .px_2()
+                                .pt_2p5()
+                                .pb_1()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(SUBTLE_TEXT))
+                                .child("独立项目"),
+                        )
+                    })
+                    .children(
+                        filtered_ungrouped
+                            .into_iter()
+                            .map(|project| self.render_project(project, None, false, &query, cx)),
                     ),
             )
-            .when(self.member_mode, |container| {
-                container.child(self.render_member_panel(cx))
-            })
+            .child(animated_collapse(
+                "member-panel-collapse",
+                self.member_mode,
+                DURATION_STANDARD,
+                self.render_member_panel(cx),
+            ))
     }
 
     fn render_scan_warnings(&self, cx: &mut Context<Self>) -> gpui::Div {
         div()
             .flex()
             .flex_col()
-            .p_2()
+            .px_2()
+            .py_1p5()
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(BORDER_SUBTLE))
+            .bg(with_opacity(WARNING, 0.06))
             .child(
                 div()
                     .id("toggle-scan-warnings")
+                    .h(ui_length(26.))
+                    .px_1p5()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .p_2()
-                    .rounded_md()
+                    .gap_1p5()
+                    .rounded_sm()
                     .cursor_pointer()
                     .text_xs()
                     .text_color(rgb(WARNING))
-                    .hover(|style| style.bg(with_opacity(WARNING, 0.1)))
+                    .hover(|style| style.bg(with_opacity(WARNING, 0.12)))
+                    .active(|style| style.opacity(0.85))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.warnings_open = !this.warnings_open;
                         cx.notify();
                     }))
-                    .child(if self.warnings_open { "⌄" } else { "›" })
+                    .child(rotating_chevron(
+                        "scan-warnings-chevron",
+                        self.warnings_open,
+                        12.,
+                        WARNING,
+                    ))
+                    .child(svg_icon("icons/alert.svg", 12., WARNING))
                     .child(format!("扫描警告（{}）", self.scan_warnings.len())),
             )
-            .when(self.warnings_open, |container| {
-                container.children(self.scan_warnings.iter().map(|warning| {
-                    div()
-                        .p_2()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child(format!("{} · {}", warning.path, warning.message))
-                }))
-            })
+            .child(animated_collapse(
+                "scan-warnings-collapse",
+                self.warnings_open,
+                DURATION_FAST,
+                div()
+                    .flex()
+                    .flex_col()
+                    .children(self.scan_warnings.iter().map(|warning| {
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!("{} · {}", warning.path, warning.message))
+                    })),
+            ))
     }
 
     fn render_member_panel(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -1743,131 +3075,223 @@ impl QuakerApp {
                     .justify_between()
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .child(format!("已选 {} 个", self.member_selected.len())),
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(svg_icon("icons/users.svg", 13., ACCENT))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT))
+                                    .child(format!("已选 {} 个项目", self.member_selected.len())),
+                            ),
                     )
                     .child(secondary_button(
                         "cancel-members",
+                        None,
                         "取消".into(),
                         !pending,
                         cx.listener(|this, _, _, cx| this.cancel_member_mode(cx)),
                     )),
             )
-            .child(
-                div()
-                    .id("member-group-list")
-                    .max_h(px(112.))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .children(self.groups.iter().map(|group| {
-                        let selected = self.member_target_group_id.as_deref() == Some(&group.id);
-                        let id = group.id.clone();
+            .when(!self.groups.is_empty(), |container| {
+                container
+                    .child(
                         div()
-                            .id(SharedString::from(format!("member-group-{}", group.id)))
-                            .p_2()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_xs()
-                            .bg(if selected {
-                                with_opacity(ACCENT, 0.2)
-                            } else {
-                                hsla(0., 0., 0., 0.)
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.member_target_group_id = Some(id.clone());
-                                cx.notify();
-                            }))
-                            .child(group.name.clone())
-                    })),
-            )
-            .child(secondary_button(
-                "add-selected-to-group",
-                "加入项目组".into(),
-                !pending
-                    && !self.member_selected.is_empty()
-                    && self.member_target_group_id.is_some(),
-                cx.listener(|this, _, _, cx| this.submit_members(false, cx)),
-            ))
+                            .id("member-group-list")
+                            .max_h(ui_length(104.))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(self.groups.iter().map(|group| {
+                                let selected =
+                                    self.member_target_group_id.as_deref() == Some(&group.id);
+                                let id = group.id.clone();
+                                let group_id = group.id.clone();
+                                let group_name = group.name.clone();
+                                let on_select = Rc::new(cx.listener(move |this, _, _, cx| {
+                                    this.member_target_group_id = Some(id.clone());
+                                    cx.notify();
+                                }));
+                                animated_bool(
+                                    SharedString::from(format!("member-group-anim-{group_id}")),
+                                    selected,
+                                    DURATION_FAST,
+                                    ease_out_cubic,
+                                    move |t| {
+                                        let on_select = Rc::clone(&on_select);
+                                        let group_id = group_id.clone();
+                                        let group_name = group_name.clone();
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "member-group-{group_id}"
+                                            )))
+                                            .h(ui_length(26.))
+                                            .px_2()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(lerp_color(rgb(MUTED), rgb(TEXT), t))
+                                            .bg(lerp_color(rgb(BACKGROUND), rgb(SELECTION), t))
+                                            .hover(move |style| {
+                                                style.bg(if selected {
+                                                    rgb(SELECTION)
+                                                } else {
+                                                    rgb(HOVER)
+                                                })
+                                            })
+                                            .active(|style| style.opacity(0.88))
+                                            .on_click(move |event, window, cx| {
+                                                on_select(event, window, cx)
+                                            })
+                                            .child(svg_icon(
+                                                "icons/layers.svg",
+                                                12.,
+                                                if selected { TEXT } else { MUTED },
+                                            ))
+                                            .child(div().flex_1().truncate().child(group_name))
+                                            .into_any_element()
+                                    },
+                                )
+                            })),
+                    )
+                    .child(secondary_button(
+                        "add-selected-to-group",
+                        None,
+                        "加入所选项目组".into(),
+                        !pending
+                            && !self.member_selected.is_empty()
+                            && self.member_target_group_id.is_some(),
+                        cx.listener(|this, _, _, cx| this.submit_members(false, cx)),
+                    ))
+            })
             .child(self.new_group_input.clone())
             .child(primary_button(
                 "create-group-with-members",
-                "新建并加入".into(),
+                Some("icons/plus.svg"),
+                "新建组并加入".into(),
                 !pending && !self.member_selected.is_empty(),
                 cx.listener(|this, _, _, cx| this.submit_members(true, cx)),
             ))
     }
 
-    fn render_group(&self, group: &Group, cx: &mut Context<Self>) -> gpui::Div {
-        let collapsed = self.collapsed_groups.contains(&group.id);
-        let cursor = self.is_tree_cursor(&TreeItem::Group(group.id.clone()));
+    fn render_group(&self, group: &Group, query: &str, cx: &mut Context<Self>) -> gpui::Div {
+        let collapsed = self.collapsed_groups.contains(&group.id) && query.is_empty();
+        let cursor = self.is_tree_cursor(&TreeItem::Group(group.id.clone()), cx);
+        let active = self.group_has_active_run(group);
         let id = group.id.clone();
+        let group_matches = !query.is_empty() && group.name.to_lowercase().contains(query);
+        let projects: Vec<&Project> = group
+            .projects
+            .iter()
+            .filter(|project| {
+                query.is_empty() || group_matches || self.project_matches_filter(project, query)
+            })
+            .collect();
+
+        let group_id_for_row = group.id.clone();
+        let group_name = group.name.clone();
+        let group_len = group.projects.len();
+        let on_toggle_group = Rc::new(cx.listener(move |this, _, _, cx| {
+            this.tree_keyboard_active = false;
+            if !this.collapsed_groups.remove(&id) {
+                this.collapsed_groups.insert(id.clone());
+            }
+            this.save_tree_state();
+            cx.notify();
+        }));
+
         div()
             .flex()
             .flex_col()
-            .mb_1()
-            .child(
-                div()
-                    .id(SharedString::from(format!("group-{}", group.id)))
-                    .h(px(32.))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgb(TEXT))
-                    .border_1()
-                    .border_color(if cursor {
-                        rgb(ACCENT).into()
-                    } else {
-                        hsla(0., 0., 0., 0.)
-                    })
-                    .hover(|style| style.bg(with_opacity(MUTED, 0.1)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.collapsed_groups.remove(&id) {
-                            this.collapsed_groups.insert(id.clone());
-                        }
-                        cx.notify();
-                    }))
-                    .child(if collapsed { "›" } else { "⌄" })
-                    .child(div().text_color(rgb(MUTED)).child("▣"))
-                    .child(group.name.clone())
-                    .child(
-                        div()
-                            .ml_auto()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::NORMAL)
-                            .text_color(rgb(MUTED))
-                            .child(format!("{}", group.projects.len())),
-                    ),
-            )
-            .when(!collapsed, |container| {
-                container.children(
-                    group
-                        .projects
-                        .iter()
-                        .map(|project| self.render_project(project, Some(&group.id), cx)),
-                )
-            })
+            .mb_0p5()
+            .child(animated_bool(
+                SharedString::from(format!("group-cursor-anim-{}", group.id)),
+                cursor,
+                DURATION_MICRO,
+                ease_out_cubic,
+                move |cursor_t| {
+                    let on_toggle_group = Rc::clone(&on_toggle_group);
+                    let group_id_for_row = group_id_for_row.clone();
+                    let group_name = group_name.clone();
+                    div()
+                        .id(SharedString::from(format!("group-{group_id_for_row}")))
+                        .h(ui_length(28.))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT))
+                        .border_1()
+                        .border_color(lerp_color(hsla(0., 0., 0., 0.), rgb(ACCENT), cursor_t))
+                        .hover(|style| style.bg(rgb(HOVER)))
+                        .active(|style| style.opacity(0.88))
+                        .on_click(move |event, window, cx| on_toggle_group(event, window, cx))
+                        .child(rotating_chevron(
+                            SharedString::from(format!("group-chevron-{group_id_for_row}")),
+                            !collapsed,
+                            13.,
+                            MUTED,
+                        ))
+                        .child(svg_icon("icons/layers.svg", 13., ACCENT))
+                        .child(div().flex_1().truncate().child(group_name))
+                        .when(active && collapsed, |row| {
+                            row.child(pulse_dot(
+                                SharedString::from(format!("group-active-dot-{group_id_for_row}")),
+                                SUCCESS_BRIGHT,
+                                true,
+                                6.,
+                            ))
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::NORMAL)
+                                .text_color(rgb(SUBTLE_TEXT))
+                                .child(format!("{group_len}")),
+                        )
+                        .into_any_element()
+                },
+            ))
+            .child(animated_collapse(
+                SharedString::from(format!("group-collapse-{}", group.id)),
+                !collapsed,
+                DURATION_FAST,
+                div().flex().flex_col().children(
+                    projects.into_iter().map(|project| {
+                        self.render_project(project, Some(&group.id), true, query, cx)
+                    }),
+                ),
+            ))
     }
 
     fn render_project(
         &self,
         project: &Project,
         group_id: Option<&String>,
+        in_group: bool,
+        query: &str,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let selected = self.selected_project_id.as_deref() == Some(project.id.as_str());
+        let selected = self.selected_project_id.as_deref() == Some(project.id.as_str())
+            && self.selected_config_id.is_none();
+        let has_selected_child = self.selected_project_id.as_deref() == Some(project.id.as_str())
+            && self.selected_config_id.is_some();
         let project_id = project.id.clone();
         let color = project_color(&project.id);
-        let collapsed = self.collapsed_projects.contains(&project.id);
-        let cursor = self.is_tree_cursor(&TreeItem::Project(project.id.clone()));
+        let collapsed = self.collapsed_projects.contains(&project.id) && query.is_empty();
+        let cursor = self.is_tree_cursor(&TreeItem::Project(project.id.clone()), cx);
         let checked = self.member_selected.contains(&project.id);
+        let active = self.project_has_active_run(project);
         let already_joined = self
             .member_target_group_id
             .as_ref()
@@ -1879,272 +3303,558 @@ impl QuakerApp {
             });
         let menu_group_id = group_id.cloned();
         let menu_project_id = project.id.clone();
+        let toggle_project_id = project.id.clone();
+        let display_path = compact_project_path(&project.path);
+
+        let target_row_bg = if selected {
+            rgb(SELECTION).into()
+        } else if has_selected_child {
+            with_opacity(SELECTION, 0.35)
+        } else {
+            hsla(0., 0., 0., 0.)
+        };
+        let target_cursor_border = if cursor {
+            rgb(ACCENT).into()
+        } else {
+            hsla(0., 0., 0., 0.)
+        };
+        let on_select_project = Rc::new(cx.listener(move |this, _, _, cx| {
+            this.tree_keyboard_active = false;
+            this.select_project(project_id.clone(), cx);
+        }));
+        let on_toggle_project = Rc::new(cx.listener(move |this, _, _, cx| {
+            this.tree_keyboard_active = false;
+            this.toggle_project_collapse(toggle_project_id.clone(), cx);
+            cx.stop_propagation();
+        }));
+        let on_open_project_menu = Rc::new(cx.listener(move |this, event: &ClickEvent, _, cx| {
+            this.close_overlays();
+            this.project_menu = Some((
+                menu_project_id.clone(),
+                menu_group_id.clone(),
+                point(event.position().x + px(8.), event.position().y + px(8.)),
+            ));
+            cx.stop_propagation();
+            cx.notify();
+        }));
+        let project_name = project.name.clone();
+        let project_kind = project.kind.clone();
+        let project_id_for_row = project.id.clone();
+        let member_mode = self.member_mode;
+
         div()
             .flex()
             .flex_col()
-            .ml_3()
-            .child(
-                div()
-                    .id(SharedString::from(format!("project-{}", project.id)))
-                    .flex()
-                    .items_center()
-                    .gap_2p5()
-                    .px_2()
-                    .py_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(if selected || cursor {
-                        rgb(ACCENT).into()
-                    } else {
-                        hsla(0., 0., 0., 0.)
-                    })
-                    .bg(if selected {
-                        with_opacity(ACCENT, 0.2)
-                    } else {
-                        hsla(0., 0., 0., 0.)
-                    })
-                    .hover(|style| style.bg(with_opacity(MUTED, 0.1)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_project(project_id.clone(), cx);
-                    }))
-                    .when(self.member_mode, |container| {
-                        container.child(
-                            div()
-                                .w(px(20.))
-                                .text_sm()
-                                .text_color(if checked { rgb(ACCENT) } else { rgb(MUTED) })
-                                .child(if checked { "■" } else { "□" }),
-                        )
-                    })
-                    .child(
-                        div()
-                            .w(px(28.))
-                            .h(px(28.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_md()
-                            .bg(rgb(color))
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(WHITE))
-                            .child(project_initials(&project.name)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
+            .mb_1p5()
+            .when(in_group, |col| col.pl_3())
+            .child(animated_colors(
+                SharedString::from(format!("project-row-anim-{}", project.id)),
+                [target_row_bg, target_cursor_border],
+                DURATION_FAST,
+                ease_out_cubic,
+                move |[row_bg, cursor_border]| {
+                    let on_select_project = Rc::clone(&on_select_project);
+                    let on_toggle_project = Rc::clone(&on_toggle_project);
+                    let on_open_project_menu = Rc::clone(&on_open_project_menu);
+                    let display_path = display_path.clone();
+                    let project_name = project_name.clone();
+                    let project_kind = project_kind.clone();
+                    let project_id_for_row = project_id_for_row.clone();
+
+                    div()
+                        .id(SharedString::from(format!("project-{project_id_for_row}")))
+                        .px_2p5()
+                        .py_2()
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(cursor_border)
+                        .bg(row_bg)
+                        .hover(move |style| {
+                            style.bg(if selected { rgb(SELECTION) } else { rgb(HOVER) })
+                        })
+                        .active(|style| style.opacity(0.9))
+                        .on_click(move |event, window, cx| on_select_project(event, window, cx))
+                        .when(!member_mode, |row| {
+                            row.child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(rgb(TEXT))
-                                    .child(project.name.clone()),
+                                    .id(SharedString::from(format!(
+                                        "toggle-project-{project_id_for_row}"
+                                    )))
+                                    .w(ui_length(20.))
+                                    .h(ui_length(20.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(with_opacity(TEXT, 0.08)))
+                                    .on_click(move |event, window, cx| {
+                                        on_toggle_project(event, window, cx)
+                                    })
+                                    .child(rotating_chevron(
+                                        SharedString::from(format!(
+                                            "project-chevron-{project_id_for_row}"
+                                        )),
+                                        !collapsed,
+                                        12.,
+                                        SUBTLE_TEXT,
+                                    )),
                             )
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(
-                                if already_joined {
-                                    format!("{} · 已加入", project.kind)
-                                } else {
-                                    format!("{} · {}", project.kind, project.path)
+                        })
+                        .when(member_mode, |container| {
+                            container.child(animated_bool(
+                                SharedString::from(format!("member-check-{project_id_for_row}")),
+                                checked,
+                                DURATION_MICRO,
+                                ease_out_cubic,
+                                move |check_t| {
+                                    div()
+                                        .w(ui_length(14.))
+                                        .h(ui_length(14.))
+                                        .flex_none()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(lerp_color(rgb(MUTED), rgb(ACCENT), check_t))
+                                        .bg(lerp_color(hsla(0., 0., 0., 0.), rgb(ACCENT), check_t))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(check_t > 0.15, |box_el| {
+                                            box_el.child(div().opacity(check_t).child(svg_icon(
+                                                "icons/check.svg",
+                                                10.,
+                                                WHITE,
+                                            )))
+                                        })
+                                        .into_any_element()
                                 },
-                            )),
-                    )
-                    .when(!self.member_mode, |container| {
-                        container.child(icon_button(
-                            SharedString::from(format!("project-menu-{}", project.id)),
-                            "⋯",
-                            true,
-                            cx.listener(move |this, _, _, cx| {
-                                this.project_menu =
-                                    Some((menu_project_id.clone(), menu_group_id.clone()));
-                                this.add_menu_open = false;
-                                cx.stop_propagation();
-                                cx.notify();
-                            }),
-                        ))
-                    }),
-            )
-            .when(!collapsed && !self.member_mode, |container| {
-                container.children(project.targets.iter().filter_map(|target| {
-                    let config = self
-                        .configs
-                        .iter()
-                        .find(|config| config.id == target.config_id)?;
-                    let selected = self.selected_config_id.as_deref() == Some(config.id.as_str());
-                    let cursor = self.is_tree_cursor(&TreeItem::Config(config.id.clone()));
-                    let id = config.id.clone();
-                    let status_color = config
-                        .current_run
-                        .as_ref()
-                        .map(|run| status_indicator_color(&run.status))
-                        .unwrap_or(MUTED);
-                    let status = if !self.connected && config.current_run.is_some() {
-                        "待确认".to_string()
-                    } else {
-                        config
+                            ))
+                        })
+                        .child(
+                            div()
+                                .w(ui_length(24.))
+                                .h(ui_length(24.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .bg(rgb(color))
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(rgb(WHITE))
+                                .child(project_initials(&project_name)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(TEXT))
+                                                .truncate()
+                                                .child(project_name),
+                                        )
+                                        .when(active && collapsed, |row| {
+                                            row.child(pulse_dot(
+                                                SharedString::from(format!(
+                                                    "project-active-dot-{project_id_for_row}"
+                                                )),
+                                                SUCCESS_BRIGHT,
+                                                true,
+                                                6.,
+                                            ))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .child(kind_badge(&project_kind))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .font_family("monospace")
+                                                .text_xs()
+                                                .text_color(rgb(SUBTLE_TEXT))
+                                                .truncate()
+                                                .child(if already_joined && member_mode {
+                                                    "已加入".to_string()
+                                                } else {
+                                                    display_path
+                                                }),
+                                        ),
+                                ),
+                        )
+                        .when(!member_mode, |row| {
+                            row.child(icon_button(
+                                SharedString::from(format!("project-menu-{project_id_for_row}")),
+                                "icons/more.svg",
+                                true,
+                                move |event, window, cx| on_open_project_menu(event, window, cx),
+                            ))
+                        })
+                        .into_any_element()
+                },
+            ))
+            .child(animated_collapse(
+                SharedString::from(format!("project-collapse-{}", project.id)),
+                !collapsed && !self.member_mode,
+                DURATION_FAST,
+                div()
+                    .ml_4()
+                    .mt_1()
+                    .mb_0p5()
+                    .pl_2()
+                    .border_l_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(project.targets.iter().filter_map(|target| {
+                        let config = self
+                            .configs
+                            .iter()
+                            .find(|config| config.id == target.config_id)?;
+                        let selected =
+                            self.selected_config_id.as_deref() == Some(config.id.as_str());
+                        let cursor = self.is_tree_cursor(&TreeItem::Config(config.id.clone()), cx);
+                        let id = config.id.clone();
+                        let config_id_for_row = config.id.clone();
+                        let target_name = target.name.clone();
+                        let status_color = config
                             .current_run
                             .as_ref()
-                            .map(|run| status_label(&run.status))
-                            .unwrap_or_else(|| "未启动".into())
-                    };
-                    Some(
-                        div()
-                            .id(SharedString::from(format!("config-{}", config.id)))
-                            .ml(px(38.))
-                            .mr_2()
-                            .min_h(px(28.))
-                            .pl_3()
-                            .pr_2()
-                            .py_1()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(if selected || cursor {
-                                rgb(ACCENT).into()
-                            } else {
-                                hsla(0., 0., 0., 0.)
-                            })
-                            .bg(if selected {
-                                with_opacity(ACCENT, 0.2)
-                            } else {
-                                hsla(0., 0., 0., 0.)
-                            })
-                            .hover(|style| style.bg(with_opacity(MUTED, 0.1)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_config(id.clone(), cx);
-                            }))
-                            .child(div().text_xs().text_color(rgb(MUTED)).child("◇"))
-                            .child(
+                            .map(|run| status_indicator_color(&run.status))
+                            .unwrap_or(SUBTLE_TEXT);
+                        let status_active = config
+                            .current_run
+                            .as_ref()
+                            .is_some_and(|run| is_active_status(&run.status));
+                        let status_text = if !self.connected && config.current_run.is_some() {
+                            Some("待确认".to_string())
+                        } else {
+                            config
+                                .current_run
+                                .as_ref()
+                                .map(|run| status_label(&run.status))
+                        };
+                        let on_select_config = Rc::new(cx.listener(move |this, _, _, cx| {
+                            this.tree_keyboard_active = false;
+                            this.select_config(id.clone(), cx);
+                        }));
+                        let target_bg = if selected {
+                            rgb(SELECTION).into()
+                        } else {
+                            hsla(0., 0., 0., 0.)
+                        };
+                        let target_text = if selected {
+                            rgb(TEXT).into()
+                        } else {
+                            rgb(MUTED).into()
+                        };
+                        let target_border = if cursor {
+                            rgb(ACCENT).into()
+                        } else {
+                            hsla(0., 0., 0., 0.)
+                        };
+                        Some(animated_colors(
+                            SharedString::from(format!("config-anim-{}", config.id)),
+                            [target_bg, target_text, target_border],
+                            DURATION_FAST,
+                            ease_out_cubic,
+                            move |[bg, text_color, cursor_border]| {
+                                let on_select_config = Rc::clone(&on_select_config);
+                                let status_text = status_text.clone();
                                 div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .text_color(if selected { rgb(TEXT) } else { rgb(MUTED) })
-                                    .child(target.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(6.))
-                                    .h(px(6.))
-                                    .rounded_full()
-                                    .bg(rgb(status_color)),
-                            )
-                            .child(div().text_xs().text_color(rgb(status_color)).child(status)),
-                    )
-                }))
-            })
+                                    .id(SharedString::from(format!("config-{config_id_for_row}")))
+                                    .h(ui_length(28.))
+                                    .px_2p5()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(cursor_border)
+                                    .bg(bg)
+                                    .hover(move |style| {
+                                        style.bg(if selected { rgb(SELECTION) } else { rgb(HOVER) })
+                                    })
+                                    .active(|style| style.opacity(0.88))
+                                    .on_click(move |event, window, cx| {
+                                        on_select_config(event, window, cx)
+                                    })
+                                    .child(svg_icon(
+                                        "icons/box.svg",
+                                        12.,
+                                        if selected { TEXT } else { MUTED },
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(text_color)
+                                            .truncate()
+                                            .child(target_name.clone()),
+                                    )
+                                    .child(pulse_dot(
+                                        SharedString::from(format!(
+                                            "config-dot-{config_id_for_row}"
+                                        )),
+                                        status_color,
+                                        status_active,
+                                        6.,
+                                    ))
+                                    .when_some(status_text, |row, label| {
+                                        row.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(status_color))
+                                                .whitespace_nowrap()
+                                                .child(label),
+                                        )
+                                    })
+                                    .into_any_element()
+                            },
+                        ))
+                    })),
+            ))
     }
 
-    fn render_add_menu(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id("add-menu")
-            .absolute()
-            .left(px(240.))
-            .top(px(52.))
-            .w(px(220.))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .p_2()
-            .rounded_lg()
-            .border_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(PANEL))
-            .shadow_lg()
-            .child(menu_item(
-                "menu-open-project",
-                "打开项目",
-                cx.listener(|this, _, _, cx| {
-                    this.add_menu_open = false;
-                    this.open_project(cx);
-                }),
+    fn render_add_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.add_menu_anchor.is_some();
+        let Some(anchor) = self.add_menu_anchor.or(self.last_add_menu_anchor) else {
+            return div().into_any_element();
+        };
+        let on_open_project = Rc::new(cx.listener(|this, _, _, cx| {
+            this.add_menu_anchor = None;
+            this.open_project(cx);
+        }));
+        let on_scan_group = Rc::new(cx.listener(|this, _, _, cx| {
+            this.add_menu_anchor = None;
+            this.choose_directory(true, cx);
+        }));
+        let on_manage_members = Rc::new(cx.listener(|this, _, window, cx| {
+            this.start_member_mode(window, cx);
+        }));
+
+        anchored()
+            .position(anchor)
+            .snap_to_window_with_margin(px(8.))
+            .child(animated_presence(
+                "add-menu-presence",
+                open,
+                DURATION_FAST,
+                DURATION_MICRO,
+                move |progress, is_open| {
+                    let on_open_project = Rc::clone(&on_open_project);
+                    let on_scan_group = Rc::clone(&on_scan_group);
+                    let on_manage_members = Rc::clone(&on_manage_members);
+                    div()
+                        .id("add-menu")
+                        .opacity(progress)
+                        .mt(lerp_px(-6., 0., progress))
+                        .w(ui_length(210.))
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .p_1p5()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .bg(rgb(PANEL))
+                        .shadow_lg()
+                        .when(is_open, |menu| {
+                            menu.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        })
+                        .child(menu_item(
+                            "menu-open-project",
+                            "icons/folder.svg",
+                            "打开项目…",
+                            false,
+                            move |event, window, cx| {
+                                if is_open {
+                                    on_open_project(event, window, cx);
+                                }
+                            },
+                        ))
+                        .child(menu_item(
+                            "menu-scan-group",
+                            "icons/layers.svg",
+                            "扫描项目组…",
+                            false,
+                            move |event, window, cx| {
+                                if is_open {
+                                    on_scan_group(event, window, cx);
+                                }
+                            },
+                        ))
+                        .child(div().h(px(1.)).my_1().bg(rgb(BORDER_SUBTLE)))
+                        .child(menu_item(
+                            "menu-manage-members",
+                            "icons/users.svg",
+                            "管理项目组成员",
+                            false,
+                            move |event, window, cx| {
+                                if is_open {
+                                    on_manage_members(event, window, cx);
+                                }
+                            },
+                        ))
+                        .into_any_element()
+                },
             ))
-            .child(menu_item(
-                "menu-scan-group",
-                "扫描项目组",
-                cx.listener(|this, _, _, cx| {
-                    this.add_menu_open = false;
-                    this.choose_directory(true, cx);
-                }),
-            ))
-            .child(menu_item(
-                "menu-manage-members",
-                "管理成员",
-                cx.listener(|this, _, window, cx| {
-                    this.start_member_mode(window, cx);
-                }),
-            ))
+            .into_any_element()
     }
 
-    fn render_project_menu(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let (project_id, group_id) = self.project_menu.clone().unwrap();
-        let project = self
+    fn render_project_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.project_menu.is_some();
+        let Some((project_id, group_id, anchor)) =
+            self.project_menu.clone().or_else(|| self.last_project_menu.clone())
+        else {
+            return div().into_any_element();
+        };
+        let Some(project) = self
             .projects
             .iter()
             .find(|project| project.id == project_id)
             .cloned()
-            .unwrap();
+        else {
+            return div().into_any_element();
+        };
         let path = project.path.clone();
-        div()
-            .id("project-menu")
-            .absolute()
-            .left(px(240.))
-            .top(px(140.))
-            .w(px(300.))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .rounded_lg()
-            .border_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(PANEL))
-            .shadow_lg()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(project.name.clone()),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .font_family("monospace")
-                    .text_color(rgb(MUTED))
-                    .child(project.path.clone()),
-            )
-            .child(menu_item(
-                "copy-project-path",
-                "复制源码路径",
-                cx.listener(move |this, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-                    this.project_menu = None;
-                    this.set_notice("源码路径已复制");
-                    cx.notify();
-                }),
+        let on_copy_path = Rc::new(cx.listener(move |this, _, _, cx| {
+            this.project_menu = None;
+            this.copy_text(path.clone(), "源码路径已复制到剪贴板", cx);
+        }));
+        let on_remove_group = group_id.clone().map(|group_id| {
+            let project_id = project_id.clone();
+            Rc::new(cx.listener(move |this, _, _, cx| {
+                this.remove_confirmation = Some((group_id.clone(), project_id.clone()));
+                this.project_menu = None;
+                cx.notify();
+            }))
+        });
+
+        anchored()
+            .position(anchor)
+            .snap_to_window_with_margin(px(8.))
+            .child(animated_presence(
+                "project-menu-presence",
+                open,
+                DURATION_FAST,
+                DURATION_MICRO,
+                move |progress, is_open| {
+                    let on_copy_path = Rc::clone(&on_copy_path);
+                    let on_remove_group = on_remove_group.clone();
+                    let project = project.clone();
+                    div()
+                        .id("project-menu")
+                        .opacity(progress)
+                        .mt(lerp_px(-6., 0., progress))
+                        .w(ui_length(300.))
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .p_2p5()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .bg(rgb(PANEL))
+                        .shadow_lg()
+                        .when(is_open, |menu| {
+                            menu.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        })
+                        .child(
+                            div()
+                                .px_1()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT))
+                                        .truncate()
+                                        .child(project.name.clone()),
+                                )
+                                .child(kind_badge(&project.kind)),
+                        )
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1p5()
+                                .rounded_sm()
+                                .bg(rgb(BACKGROUND))
+                                .text_xs()
+                                .font_family("monospace")
+                                .text_color(rgb(MUTED))
+                                .child(project.path.clone()),
+                        )
+                        .child(menu_item(
+                            "copy-project-path",
+                            "icons/copy.svg",
+                            "复制源码路径",
+                            false,
+                            move |event, window, cx| {
+                                if is_open {
+                                    on_copy_path(event, window, cx);
+                                }
+                            },
+                        ))
+                        .when_some(on_remove_group, |container, on_remove_group| {
+                            container.child(menu_item(
+                                "remove-project-from-group",
+                                "icons/x.svg",
+                                "移出此项目组",
+                                true,
+                                move |event, window, cx| {
+                                    if is_open {
+                                        on_remove_group(event, window, cx);
+                                    }
+                                },
+                            ))
+                        })
+                        .into_any_element()
+                },
             ))
-            .when_some(group_id, |container, group_id| {
-                container.child(menu_item(
-                    "remove-project-from-group",
-                    "移出此组",
-                    cx.listener(move |this, _, _, cx| {
-                        this.remove_confirmation = Some((group_id.clone(), project_id.clone()));
-                        this.project_menu = None;
-                        cx.notify();
-                    }),
-                ))
-            })
+            .into_any_element()
     }
 
-    fn render_remove_confirmation(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let (group_id, project_id) = self.remove_confirmation.clone().unwrap();
+    fn render_remove_confirmation(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.remove_confirmation.is_some();
+        let Some((group_id, project_id)) = self
+            .remove_confirmation
+            .clone()
+            .or_else(|| self.last_remove_confirmation.clone())
+        else {
+            return div().into_any_element();
+        };
         let group_name = self
             .groups
             .iter()
@@ -2157,77 +3867,567 @@ impl QuakerApp {
             .find(|project| project.id == project_id)
             .map(|project| project.name.clone())
             .unwrap_or_default();
-        div()
-            .id("remove-member-confirmation")
-            .absolute()
-            .right(px(80.))
-            .top(px(180.))
-            .w(px(360.))
-            .flex()
-            .flex_col()
-            .gap_4()
-            .p_4()
-            .rounded_lg()
-            .border_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(PANEL))
-            .shadow_lg()
-            .child(
+        let on_dismiss = Rc::new(cx.listener(|this, _, _, cx| {
+            this.remove_confirmation = None;
+            cx.notify();
+        }));
+        let on_dismiss_btn = Rc::new(cx.listener(|this, _, _, cx| {
+            this.remove_confirmation = None;
+            cx.notify();
+        }));
+        let on_confirm = Rc::new(cx.listener(|this, _, _, cx| {
+            this.remove_member(cx);
+        }));
+
+        animated_presence(
+            "remove-member-modal-presence",
+            open,
+            DURATION_STANDARD,
+            DURATION_MICRO,
+            move |progress, is_open| {
+                let on_dismiss_backdrop = Rc::clone(&on_dismiss);
+                let on_dismiss_btn = Rc::clone(&on_dismiss_btn);
+                let on_confirm = Rc::clone(&on_confirm);
                 div()
-                    .text_base()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("移出项目组"),
-            )
-            .child(div().text_sm().text_color(rgb(MUTED)).child(format!(
-                "将“{project_name}”从“{group_name}”移出。源码、配置和运行历史会保留。"
-            )))
-            .child(
-                div()
+                    .id("remove-member-modal-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(Hsla::from(rgba(0x00000077)).opacity(progress))
                     .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(secondary_button(
-                        "cancel-remove-member",
-                        "取消".into(),
-                        true,
-                        cx.listener(|this, _, _, cx| {
-                            this.remove_confirmation = None;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(danger_button(
-                        "confirm-remove-member",
-                        "移出此组".into(),
-                        true,
-                        cx.listener(|this, _, _, cx| {
-                            this.remove_member(cx);
-                        }),
-                    )),
+                    .items_center()
+                    .justify_center()
+                    .when(is_open, |backdrop| {
+                        backdrop.on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                            on_dismiss_backdrop(event, window, cx)
+                        })
+                    })
+                    .child(
+                        div()
+                            .id("remove-member-confirmation")
+                            .opacity(progress)
+                            .mt(lerp_px(12., 0., progress))
+                            .w(ui_length(380.))
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .p_5()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(PANEL))
+                            .shadow_lg()
+                            .when(is_open, |card| {
+                                card.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(svg_icon("icons/alert.svg", 16., DANGER))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(TEXT))
+                                            .child("移出项目组"),
+                                    ),
+                            )
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                                "确认将“{project_name}”从“{group_name}”移出吗？项目源码、启动参数与运行历史均会保留。"
+                            )))
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(secondary_button(
+                                        "cancel-remove-member",
+                                        None,
+                                        "取消".into(),
+                                        is_open,
+                                        move |event, window, cx| on_dismiss_btn(event, window, cx),
+                                    ))
+                                    .child(danger_button(
+                                        "confirm-remove-member",
+                                        "移出此组".into(),
+                                        is_open,
+                                        move |event, window, cx| on_confirm(event, window, cx),
+                                    )),
+                            ),
+                    )
+                    .into_any_element()
+            },
+        )
+        .into_any_element()
+    }
+
+    fn render_settings_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings_tab = self.settings_tab;
+        let zoom = self.appearance.zoom_factor();
+        let tab_content = match settings_tab {
+            SettingsTab::Appearance => self.render_settings_appearance(cx),
+            SettingsTab::TypeDefaults => self.render_settings_type_defaults(cx),
+            SettingsTab::RuntimeLogs => self.render_settings_runtime_logs(cx),
+            SettingsTab::Ai => self.render_settings_ai(cx),
+            SettingsTab::Diagnostics => self.render_settings_diagnostics(cx),
+            SettingsTab::Updates => self.render_settings_updates(cx),
+        };
+        let tab_content = Rc::new(std::cell::RefCell::new(Some(tab_content)));
+        let feedback = self.settings_feedback.clone();
+        let settings_focus = self.settings_focus.clone();
+        let project_count = self.projects.len();
+        let daemon_status = if self.list_loading {
+            ("正在同步…", WARNING, true)
+        } else if self.connected {
+            ("后台已连接", SUCCESS_BRIGHT, false)
+        } else {
+            ("后台未连接", DANGER, false)
+        };
+        let tab_listeners = SettingsTab::NAVIGATION.map(|(tab, icon, label)| {
+            let listener = Rc::new(cx.listener(move |this, _, _, cx| {
+                this.select_settings_tab(tab, cx);
+            }));
+            (tab, icon, label, listener)
+        });
+        let on_close_backdrop = Rc::new(cx.listener(|this, _, window, cx| {
+            this.close_settings(window, cx);
+        }));
+        let on_close_btn = Rc::new(cx.listener(|this, _, window, cx| {
+            this.close_settings(window, cx);
+        }));
+        let on_dismiss_feedback = Rc::new(cx.listener(|this, _, _, cx| {
+            this.settings_feedback = None;
+            cx.notify();
+        }));
+        let feedback_open = feedback.is_some();
+        if let Some(active) = feedback.clone() {
+            *self.last_settings_feedback.borrow_mut() = Some(active);
+        }
+        let shown_feedback = feedback.or_else(|| self.last_settings_feedback.borrow().clone());
+        let (fb_icon, fb_color, fb_text_color, fb_msg) = match shown_feedback {
+            Some((NotificationKind::Info, msg)) => ("icons/check.svg", SUCCESS_BRIGHT, TEXT, msg),
+            Some((NotificationKind::Warn, msg)) => ("icons/alert.svg", WARNING, WARNING, msg),
+            Some((NotificationKind::Error, msg)) => ("icons/alert.svg", DANGER, DANGER, msg),
+            None => ("icons/check.svg", SUCCESS_BRIGHT, TEXT, String::new()),
+        };
+
+        animated_presence(
+            "settings-modal-presence",
+            self.settings_open,
+            DURATION_STANDARD,
+            DURATION_MICRO,
+            move |progress, is_open| {
+                let on_close_backdrop = Rc::clone(&on_close_backdrop);
+                let on_close_btn = Rc::clone(&on_close_btn);
+                let on_dismiss_feedback = Rc::clone(&on_dismiss_feedback);
+                let content_slot = Rc::clone(&tab_content);
+                let settings_focus = settings_focus.clone();
+                let fb_msg = fb_msg.clone();
+                let nav_items = tab_listeners
+                    .iter()
+                    .map(|(tab, icon, label, listener)| {
+                        let listener = Rc::clone(listener);
+                        settings_nav_item(
+                            ("settings-tab", *tab as usize),
+                            icon,
+                            label,
+                            *tab == settings_tab,
+                            move |event, window, cx| {
+                                if is_open {
+                                    listener(event, window, cx);
+                                }
+                            },
+                        )
+                        .into_any_element()
+                    })
+                    .collect();
+
+                div()
+                    .id("settings-modal-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .p_5()
+                    .bg(Hsla::from(rgba(0x00000088)).opacity(progress))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(is_open, |backdrop| {
+                        backdrop.on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                            on_close_backdrop(event, window, cx)
+                        })
+                    })
+                    .child(
+                        div()
+                            .id("settings-modal")
+                            .track_focus(&settings_focus)
+                            .opacity(progress)
+                            .mt(lerp_px(14., 0., progress))
+                            .w(px(920. * zoom))
+                            .h(px(640. * zoom))
+                            .max_w_full()
+                            .max_h_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(PANEL))
+                            .shadow_lg()
+                            .when(is_open, |modal| {
+                                modal.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                            })
+                            .child(
+                                div()
+                                    .h(ui_length(52.))
+                                    .px_5()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .border_b_1()
+                                    .border_color(rgb(BORDER))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .child(
+                                                div()
+                                                    .w(ui_length(28.))
+                                                    .h(ui_length(28.))
+                                                    .rounded_md()
+                                                    .bg(with_opacity(ACCENT, 0.14))
+                                                    .border_1()
+                                                    .border_color(with_opacity(ACCENT, 0.28))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(svg_icon(
+                                                        "icons/settings.svg",
+                                                        15.,
+                                                        ACCENT,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(TEXT))
+                                                            .child("软件设置"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(SUBTLE_TEXT))
+                                                            .child("工作区偏好、全局参数与后台诊断"),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(icon_button(
+                                        "close-settings",
+                                        "icons/x.svg",
+                                        is_open,
+                                        move |event, window, cx| on_close_btn(event, window, cx),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .flex()
+                                    .child(
+                                        div()
+                                            .w(px(212. * zoom))
+                                            .max_w(gpui::relative(0.35))
+                                            .flex_none()
+                                            .bg(rgb(SURFACE))
+                                            .border_r_1()
+                                            .border_color(rgb(BORDER))
+                                            .p_3()
+                                            .flex()
+                                            .flex_col()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .id("settings-nav-scroll")
+                                                    .min_h_0()
+                                                    .overflow_y_scroll()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .px_3()
+                                                            .pb_0p5()
+                                                            .text_xs()
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(rgb(SUBTLE_TEXT))
+                                                            .child("设置分类"),
+                                                    )
+                                                    .child(vertical_nav_bar(
+                                                        "settings-nav-bar",
+                                                        settings_tab as usize,
+                                                        nav_items,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .pt_3()
+                                                    .border_t_1()
+                                                    .border_color(rgb(BORDER_SUBTLE))
+                                                    .px_2()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_wrap()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_1p5()
+                                                                    .child(pulse_dot(
+                                                                        "settings-sidebar-dot",
+                                                                        daemon_status.1,
+                                                                        daemon_status.2,
+                                                                        6.,
+                                                                    ))
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .text_color(rgb(MUTED))
+                                                                            .child(daemon_status.0),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(rgb(SUBTLE_TEXT))
+                                                                    .child(format!(
+                                                                        "{project_count} 个项目"
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family("monospace")
+                                                            .text_xs()
+                                                            .text_color(rgb(SUBTLE_TEXT))
+                                                            .child(format!(
+                                                                "Quaker v{}",
+                                                                env!("CARGO_PKG_VERSION")
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-content")
+                                            .flex_1()
+                                            .min_w_0()
+                                            .min_h_0()
+                                            .overflow_y_scroll()
+                                            .bg(rgb(BACKGROUND))
+                                            .p_6()
+                                            .child(animated_enter(
+                                                ("settings-pane", settings_tab as usize),
+                                                DURATION_FAST,
+                                                ease_out_cubic,
+                                                move |delta| {
+                                                    let inner = content_slot
+                                                        .borrow_mut()
+                                                        .take()
+                                                        .unwrap_or_else(div);
+                                                    div()
+                                                        .opacity(delta)
+                                                        .mt(lerp_px(4., 0., delta))
+                                                        .child(inner)
+                                                        .into_any_element()
+                                                },
+                                            )),
+                                    ),
+                            )
+                            .child(animated_collapse(
+                                "settings-feedback-collapse",
+                                feedback_open,
+                                DURATION_FAST,
+                                div()
+                                    .px_5()
+                                    .py_2()
+                                    .border_t_1()
+                                    .border_color(rgb(BORDER))
+                                    .bg(rgb(SURFACE))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .min_w_0()
+                                            .child(svg_icon(fb_icon, 13., fb_color))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .text_color(rgb(fb_text_color))
+                                                    .truncate()
+                                                    .child(fb_msg),
+                                            ),
+                                    )
+                                    .child(icon_button(
+                                        "dismiss-settings-feedback",
+                                        "icons/x.svg",
+                                        is_open && feedback_open,
+                                        move |event, window, cx| {
+                                            on_dismiss_feedback(event, window, cx)
+                                        },
+                                    )),
+                            )),
+                    )
+                    .into_any_element()
+            },
+        )
+    }
+
+    fn render_empty_workspace(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let opening = self.pending.contains("directory-picker") || self.pending.contains("import");
+        let on_open = Rc::new(cx.listener(|this, _, _, cx| this.open_project(cx)));
+        let on_scan = Rc::new(cx.listener(|this, _, _, cx| this.choose_directory(true, cx)));
+        let projects_empty = self.projects.is_empty();
+
+        let content = animated_enter(
+            "empty-workspace-enter",
+            DURATION_STANDARD,
+            ease_out_cubic,
+            move |delta| {
+                let on_open = Rc::clone(&on_open);
+                let on_scan = Rc::clone(&on_scan);
+                div()
+                    .opacity(delta)
+                    .mt(lerp_px(10., 0., delta))
+                    .max_w(ui_length(440.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_5()
+                    .text_center()
+                    .child(
+                        div()
+                            .w(ui_length(56.))
+                            .h(ui_length(56.))
+                            .rounded_xl()
+                            .bg(rgb(SURFACE))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(svg_icon("icons/terminal.svg", 24., ACCENT)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT))
+                                    .child(if projects_empty {
+                                        "打开本地项目开始使用"
+                                    } else {
+                                        "选择一个启动入口"
+                                    }),
+                            )
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(
+                                "支持 Java、Rust、Node.js 项目，关闭窗口后服务仍在后台继续运行。",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(primary_button(
+                                "open-project",
+                                Some("icons/folder.svg"),
+                                if opening {
+                                    "正在打开…"
+                                } else {
+                                    "打开项目…"
+                                }
+                                .into(),
+                                !opening,
+                                move |event, window, cx| on_open(event, window, cx),
+                            ))
+                            .child(secondary_button(
+                                "scan-project-group",
+                                Some("icons/layers.svg"),
+                                "扫描项目组…".into(),
+                                !opening,
+                                move |event, window, cx| on_scan(event, window, cx),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .pt_3()
+                            .border_t_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .flex()
+                            .flex_wrap()
+                            .justify_center()
+                            .gap_4()
+                            .child(key_hint("↑ ↓", "选择项目"))
+                            .child(key_hint("← →", "折叠展开"))
+                            .child(key_hint("Enter", "打开入口"))
+                            .child(key_hint("Tab", "切换焦点")),
+                    )
+                    .into_any_element()
+            },
+        );
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(rgb(BACKGROUND))
+            .child(
+                div()
+                    .id("empty-workspace-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .p_8()
+                    .child(div().my_auto().flex_none().child(content)),
             )
     }
 
-    fn render_detail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_detail(&self, cx: &mut Context<Self>, compact: bool) -> impl IntoElement {
         let Some(config) = self.selected_config().cloned() else {
-            let opening =
-                self.pending.contains("directory-picker") || self.pending.contains("import");
-            return div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgb(BACKGROUND))
-                .child(primary_button(
-                    "open-project",
-                    if opening {
-                        "打开中…"
-                    } else {
-                        "打开项目"
-                    }
-                    .into(),
-                    !opening,
-                    cx.listener(|this, _, _, cx| this.open_project(cx)),
-                ));
+            return self.render_empty_workspace(cx);
         };
         let starting = self.is_pending("start", &config.id);
         let stopping = self.is_pending("stop", &config.id);
@@ -2253,388 +4453,1125 @@ impl QuakerApp {
         let project_name = project
             .map(|project| project.name.clone())
             .unwrap_or_else(|| config.name.clone());
-        let project_path = project
-            .map(|project| project.path.clone())
-            .unwrap_or_else(|| config.root.clone());
+        let target_title = self.display_target_name(&config, &project_name);
+        let can_start = self.connected && active_run.is_none() && !starting && !stopping && !saving;
+        let can_stop = self.connected
+            && active_run
+                .as_ref()
+                .is_some_and(|run| run.status != "unknown")
+            && !stopping
+            && !starting;
+
+        let detail_id = SharedString::from(format!("detail-enter-{}", config.id));
+        let detail_inner = Rc::new(std::cell::RefCell::new(Some(
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .min_h(ui_length(52.))
+                        .px_4()
+                        .py_2()
+                        .flex_none()
+                        .border_b_1()
+                        .border_color(rgb(BORDER))
+                        .bg(rgb(SURFACE))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .when(compact, |header| header.flex_col().items_start().gap_2())
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .when(!compact, |row| row.flex_1())
+                                .when(compact, |row| row.w_full().flex_wrap())
+                                .items_center()
+                                .gap_2p5()
+                                .child(kind_badge(&config.kind))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .when(compact, |title| title.flex_1())
+                                        .text_base()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT))
+                                        .truncate()
+                                        .child(target_title.clone()),
+                                )
+                                .child(secondary_button(
+                                    "open-config-info",
+                                    Some("icons/more.svg"),
+                                    "详情".into(),
+                                    true,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_detail_info(window, cx);
+                                    }),
+                                ))
+                                .child(secondary_button(
+                                    "open-params-modal",
+                                    Some("icons/sliders.svg"),
+                                    if draft_dirty {
+                                        "启动参数 · 未保存"
+                                    } else {
+                                        "启动参数"
+                                    }
+                                    .into(),
+                                    true,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_params_modal(window, cx);
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .when(compact, |row| row.w_full().flex_wrap())
+                                .items_center()
+                                .gap_2()
+                                .child(status_badge(
+                                    active_run.as_ref().map(|run| run.status.as_str()),
+                                    status,
+                                ))
+                                .child(run_button(
+                                    "start-config",
+                                    if starting {
+                                        "构建中…"
+                                    } else if draft_dirty {
+                                        "保存并启动"
+                                    } else {
+                                        "启动"
+                                    }
+                                    .into(),
+                                    can_start,
+                                    starting,
+                                    cx.listener(|this, _, _, cx| this.start_selected(cx)),
+                                ))
+                                .child(stop_button(
+                                    "stop-config",
+                                    if stopping { "停止中…" } else { "停止" }.into(),
+                                    can_stop,
+                                    cx.listener(|this, _, _, cx| this.stop_selected(cx)),
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .p_3()
+                        .flex()
+                        .flex_col()
+                        .child(self.render_history_and_logs(cx, compact)),
+                )
+                .into_any_element(),
+        )));
 
         div()
             .flex_1()
             .min_w_0()
             .flex()
             .flex_col()
-            .gap_4()
-            .p_6()
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .justify_between()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT))
-                                    .child(project_name),
-                            )
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(project_path))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(MUTED))
-                                    .child(config.name.clone()),
-                            ),
-                    )
-                    .child(status_badge(
-                        active_run.as_ref().map(|run| run.status.as_str()),
-                        status,
-                    )),
-            )
-            .when_some(active_run.clone(), |container, run| {
-                container.child(
+            .bg(rgb(BACKGROUND))
+            .child(animated_enter(
+                detail_id,
+                DURATION_FAST,
+                ease_out_cubic,
+                move |delta| {
+                    let inner = detail_inner
+                        .borrow_mut()
+                        .take()
+                        .unwrap_or_else(|| div().into_any_element());
                     div()
-                        .p_3()
-                        .rounded_lg()
-                        .bg(rgb(BACKGROUND))
-                        .border_1()
-                        .border_color(rgb(BORDER))
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
                         .flex()
                         .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child(format!("run_id: {}", run.id)),
-                        )
-                        .when(!run.detail.is_empty(), |container| {
-                            container.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .child(run.detail.clone()),
-                            )
-                        }),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .child(primary_button(
-                        "start-config",
-                        if starting {
-                            "构建中…"
-                        } else if draft_dirty {
-                            "保存并启动"
-                        } else {
-                            "启动"
-                        }
-                        .into(),
-                        self.connected && active_run.is_none() && !starting && !stopping && !saving,
-                        cx.listener(|this, _, _, cx| this.start_selected(cx)),
-                    ))
-                    .child(danger_button(
-                        "stop-config",
-                        if stopping { "停止中…" } else { "停止" }.into(),
-                        self.connected
-                            && active_run
-                                .as_ref()
-                                .is_some_and(|run| run.status != "unknown")
-                            && !stopping
-                            && !starting,
-                        cx.listener(|this, _, _, cx| this.stop_selected(cx)),
-                    )),
-            )
-            .child(self.render_argument_editor(cx))
-            .child(self.render_history_and_logs(cx))
+                        .opacity(0.45 + 0.55 * delta)
+                        .pt(lerp_px(4., 0., delta))
+                        .child(inner)
+                        .into_any_element()
+                },
+            ))
     }
 
     fn render_argument_editor(&self, cx: &mut Context<Self>) -> gpui::Div {
         let editor_key = self.active_editor_key();
+        let config = self.selected_config().unwrap();
+        let is_jvm = self.editor_argument_kind == ArgumentKind::Jvm;
+        let needs_jvm_backend = is_jvm && config.jvm_args_source.is_empty();
         let saving = editor_key
             .as_ref()
             .is_some_and(|key| self.pending.contains(&format!("configure:{key}")));
         let loading = editor_key
             .as_ref()
             .is_some_and(|key| self.pending.contains(&format!("settings:{key}")));
-        let draft = editor_key.as_ref().and_then(|key| self.drafts.get(key));
+        let draft = editor_key
+            .as_ref()
+            .filter(|_| !needs_jvm_backend)
+            .and_then(|key| self.drafts.get(key));
         let inputs = draft.map(|draft| draft.inputs.clone()).unwrap_or_default();
         let inherit = draft.is_some_and(|draft| draft.inherit);
         let dirty = draft.is_some_and(|draft| draft.dirty);
-        let config = self.selected_config().unwrap();
-        let source = match config.args_source.as_str() {
-            "target" => "自定义入口",
-            "project" => "继承项目",
-            "type" => "继承类型默认",
-            _ => "内置默认",
+        let (effective_args, source) = config.arguments(self.editor_argument_kind);
+        let source = argument_source_label(source);
+        let scope_hint = match self.editor_scope {
+            EditorScope::Target => format!("入口「{}」· 每行对应一个 argv 元素", config.name),
+            EditorScope::Project => "项目级参数 · 覆盖所属类型默认值".to_string(),
+            EditorScope::Type => {
+                format!(
+                    "类型默认（{}）· 影响所有继承该类型的入口",
+                    kind_label(&self.editor_kind)
+                )
+            }
         };
+
         div()
             .flex()
             .flex_col()
             .gap_3()
-            .pt_4()
-            .border_t_1()
-            .border_color(rgb(BORDER))
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap_2()
+                    .child(segmented_bar(
+                        "editor-scope-bar",
+                        match self.editor_scope {
+                            EditorScope::Type => 0,
+                            EditorScope::Project => 1,
+                            EditorScope::Target => 2,
+                        },
+                        SURFACE,
+                        vec![
+                            segmented_tab(
+                                "scope-type",
+                                "类型默认",
+                                self.editor_scope == EditorScope::Type,
+                                true,
+                                24.,
+                                cx.listener(|this, _, _, cx| {
+                                    this.set_editor_scope(EditorScope::Type, cx)
+                                }),
+                            )
+                            .into_any_element(),
+                            segmented_tab(
+                                "scope-project",
+                                "项目",
+                                self.editor_scope == EditorScope::Project,
+                                true,
+                                24.,
+                                cx.listener(|this, _, _, cx| {
+                                    this.set_editor_scope(EditorScope::Project, cx)
+                                }),
+                            )
+                            .into_any_element(),
+                            segmented_tab(
+                                "scope-target",
+                                "启动入口",
+                                self.editor_scope == EditorScope::Target,
+                                true,
+                                24.,
+                                cx.listener(|this, _, _, cx| {
+                                    this.set_editor_scope(EditorScope::Target, cx)
+                                }),
+                            )
+                            .into_any_element(),
+                        ],
+                    ))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("启动参数"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(if dirty { rgb(WARNING) } else { rgb(MUTED) })
-                                    .child(if dirty { "未保存" } else { "已保存" }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_1()
-                            .child(choice_button(
-                                "scope-type",
-                                "类型默认",
-                                self.editor_scope == EditorScope::Type,
-                                true,
-                                cx.listener(|this, _, _, cx| {
-                                    this.set_editor_scope(EditorScope::Type, cx)
-                                }),
+                            .child(animated_bool(
+                                "params-dirty-badge-anim",
+                                dirty,
+                                DURATION_FAST,
+                                ease_out_cubic,
+                                move |t| {
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(lerp_color(
+                                            rgb(SURFACE),
+                                            with_opacity(WARNING, 0.16),
+                                            t,
+                                        ))
+                                        .text_xs()
+                                        .text_color(lerp_color(rgb(MUTED), rgb(WARNING), t))
+                                        .whitespace_nowrap()
+                                        .child(if needs_jvm_backend {
+                                            "后台版本过旧"
+                                        } else if dirty {
+                                            "未保存"
+                                        } else {
+                                            "已保存"
+                                        })
+                                        .into_any_element()
+                                },
                             ))
-                            .child(choice_button(
-                                "scope-project",
-                                "项目",
-                                self.editor_scope == EditorScope::Project,
-                                true,
-                                cx.listener(|this, _, _, cx| {
-                                    this.set_editor_scope(EditorScope::Project, cx)
-                                }),
-                            ))
-                            .child(choice_button(
-                                "scope-target",
-                                "启动入口",
-                                self.editor_scope == EditorScope::Target,
-                                true,
-                                cx.listener(|this, _, _, cx| {
-                                    this.set_editor_scope(EditorScope::Target, cx)
-                                }),
-                            )),
+                            .when(!needs_jvm_backend, |row| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(SUBTLE_TEXT))
+                                        .whitespace_nowrap()
+                                        .child(format!("生效来源：{source}")),
+                                )
+                            }),
                     ),
             )
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
+                    .flex_col()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .bg(rgb(SURFACE))
+                    .overflow_hidden()
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(format!("来源：{source} · 每项对应一个 argv 元素")),
-                    )
-                    .child(
-                        div()
+                            .px_3p5()
+                            .py_2p5()
+                            .bg(rgb(PANEL))
+                            .border_b_1()
+                            .border_color(rgb(BORDER_SUBTLE))
                             .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
                             .gap_2()
-                            .when(dirty, |container| {
-                                container.child(secondary_button(
-                                    "discard-arguments",
-                                    "放弃草稿".into(),
-                                    !saving,
-                                    cx.listener(|this, _, _, cx| this.discard_active_draft(cx)),
-                                ))
-                            })
-                            .when(
-                                self.editor_scope != EditorScope::Type && draft.is_some(),
-                                |container| {
-                                    container.child(secondary_button(
-                                        "toggle-inheritance",
-                                        if inherit { "自定义" } else { "恢复继承" }.into(),
-                                        !saving,
-                                        cx.listener(|this, _, _, cx| this.toggle_inheritance(cx)),
-                                    ))
-                                },
-                            )
-                            .child(secondary_button(
-                                "add-argument",
-                                "添加".into(),
-                                !saving && draft.is_some() && !inherit,
-                                cx.listener(|this, _, _, cx| this.add_argument(cx)),
-                            ))
-                            .child(primary_button(
-                                "save-arguments",
-                                if saving { "保存中…" } else { "保存" }.into(),
-                                !saving && draft.is_some(),
-                                cx.listener(|this, _, _, cx| this.save_arguments(false, cx)),
-                            )),
-                    ),
-            )
-            .when(self.editor_scope == EditorScope::Type, |container| {
-                container.child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .children(["maven", "cargo", "node"].map(|kind| {
-                            choice_button(
-                                SharedString::from(format!("argument-kind-{kind}")),
-                                kind,
-                                self.editor_kind == kind,
-                                true,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.set_editor_kind(kind.into(), cx)
-                                }),
-                            )
-                        })),
-                )
-            })
-            .when(
-                config.kind == "maven" && config.args_source == "default",
-                |container| {
-                    container.child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child("启动时读取已有 JDock 应用参数；JVM 参数与应用参数分别处理。"),
-                    )
-                },
-            )
-            .when(loading, |container| {
-                container.child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(MUTED))
-                        .child("正在读取参数…"),
-                )
-            })
-            .when(inherit && !loading, |container| {
-                container.child(
-                    div()
-                        .id("inherited-arguments")
-                        .max_h(px(140.))
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child("当前继承上层；最终采用参数："),
-                        )
-                        .when(config.args.is_empty(), |container| {
-                            container.child(div().text_sm().text_color(rgb(MUTED)).child("无参数"))
-                        })
-                        .children(config.args.iter().enumerate().map(|(index, arg)| {
-                            div()
-                                .text_sm()
-                                .font_family("monospace")
-                                .text_color(rgb(TEXT))
-                                .child(format!("{}  {}", index + 1, arg))
-                        })),
-                )
-            })
-            .when(!inherit && !loading, |container| {
-                container.child(
-                    div()
-                        .id("argument-list")
-                        .max_h(px(140.))
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .when(inputs.is_empty() && draft.is_some(), |container| {
-                            container.child(
+                            .child(
                                 div()
-                                    .py_3()
-                                    .text_sm()
-                                    .text_color(rgb(MUTED))
-                                    .child("自定义为空（0 个参数）"),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .when(self.editor_supports_jvm(), |row| {
+                                        row.child(argument_kind_bar(
+                                            "editor-argument-kind-bar",
+                                            self.editor_argument_kind,
+                                            |this, kind, cx| {
+                                                this.editor_argument_kind = kind;
+                                                this.ensure_active_editor(cx);
+                                                cx.notify();
+                                            },
+                                            cx,
+                                        ))
+                                    })
+                                    .when(self.editor_scope == EditorScope::Type, |row| {
+                                        let kinds = ["maven", "cargo", "node"];
+                                        let selected_idx = kinds
+                                            .iter()
+                                            .position(|item| *item == self.editor_kind)
+                                            .unwrap_or(0);
+                                        row.child(segmented_bar(
+                                            "argument-kind-bar",
+                                            selected_idx,
+                                            BACKGROUND,
+                                            kinds
+                                                .into_iter()
+                                                .map(|kind| {
+                                                    segmented_tab(
+                                                        SharedString::from(format!(
+                                                            "argument-kind-{kind}"
+                                                        )),
+                                                        kind_label(kind),
+                                                        self.editor_kind == kind,
+                                                        true,
+                                                        24.,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.set_editor_kind(kind.into(), cx)
+                                                        }),
+                                                    )
+                                                    .into_any_element()
+                                                })
+                                                .collect(),
+                                        ))
+                                    }),
                             )
-                        })
-                        .children(inputs.iter().enumerate().map(|(index, input)| {
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when(dirty, |container| {
+                                        let on_discard = cx.listener(|this, _, _, cx| {
+                                            this.discard_active_draft(cx)
+                                        });
+                                        let on_discard = Rc::new(on_discard);
+                                        container.child(animated_enter(
+                                            "discard-arguments-enter",
+                                            DURATION_FAST,
+                                            ease_out_cubic,
+                                            move |delta| {
+                                                let on_discard = Rc::clone(&on_discard);
+                                                div()
+                                                    .opacity(delta)
+                                                    .child(secondary_button(
+                                                        "discard-arguments",
+                                                        None,
+                                                        "放弃草稿".into(),
+                                                        !saving,
+                                                        move |event, window, cx| {
+                                                            on_discard(event, window, cx)
+                                                        },
+                                                    ))
+                                                    .into_any_element()
+                                            },
+                                        ))
+                                    })
+                                    .when(
+                                        self.editor_scope != EditorScope::Type && draft.is_some(),
+                                        |container| {
+                                            container.child(secondary_button(
+                                                "toggle-inheritance",
+                                                None,
+                                                if inherit { "自定义" } else { "恢复继承" }.into(),
+                                                !saving,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.toggle_inheritance(cx)
+                                                }),
+                                            ))
+                                        },
+                                    )
+                                    .when(is_jvm, |container| {
+                                        let paste_key = editor_key.clone();
+                                        container.child(secondary_button(
+                                            "paste-jvm-arguments",
+                                            Some("icons/copy.svg"),
+                                            "批量粘贴".into(),
+                                            !saving && draft.is_some(),
+                                            cx.listener(move |this, _, _, cx| {
+                                                if let Some(key) = &paste_key {
+                                                    this.paste_jvm_arguments(key, cx);
+                                                }
+                                            }),
+                                        ))
+                                    })
+                                    .when(
+                                        is_jvm
+                                            && self.editor_scope == EditorScope::Type
+                                            && editor_key
+                                                .as_ref()
+                                                .and_then(|key| self.scope_settings.get(key))
+                                                .is_some_and(Option::is_some),
+                                        |container| {
+                                            let reset_key = editor_key.clone();
+                                            container.child(secondary_button(
+                                                "reset-jvm-type-arguments",
+                                                None,
+                                                "恢复默认".into(),
+                                                !saving && !dirty,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if let Some(draft) = reset_key
+                                                        .as_ref()
+                                                        .and_then(|key| this.drafts.get_mut(key))
+                                                    {
+                                                        draft.inputs.clear();
+                                                        draft.inherit = true;
+                                                        draft.dirty = true;
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                        },
+                                    )
+                                    .child(secondary_button(
+                                        "add-argument",
+                                        Some("icons/plus.svg"),
+                                        "添加".into(),
+                                        !saving && draft.is_some() && !inherit,
+                                        cx.listener(|this, _, _, cx| this.add_argument(cx)),
+                                    ))
+                                    .child(save_button(
+                                        "save-arguments",
+                                        dirty,
+                                        saving,
+                                        !saving && draft.is_some(),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.save_arguments(false, cx)
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p_3p5()
+                            .flex()
+                            .flex_col()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(scope_hint),
+                            )
+                            .when(is_jvm, |container| {
+                                container.child(
                                     div()
-                                        .w(px(24.))
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded_sm()
+                                        .bg(rgb(BACKGROUND))
                                         .text_xs()
                                         .text_color(rgb(MUTED))
-                                        .child(format!("{}", index + 1)),
+                                        .child(if needs_jvm_backend {
+                                            IpcError::JVM_UPDATE_MESSAGE
+                                        } else {
+                                            JVM_ARGUMENTS_HINT
+                                        }),
                                 )
-                                .child(div().flex_1().child(input.clone()))
-                                .child(icon_button(
-                                    SharedString::from(format!("remove-argument-{index}")),
-                                    "×",
-                                    true,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.remove_argument(index, cx);
-                                    }),
+                            })
+                            .when(loading, |container| {
+                                container.child(
+                                    div()
+                                        .py_4()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_2()
+                                        .child(spinning_icon(
+                                            "arg-loading-spin",
+                                            true,
+                                            "icons/refresh.svg",
+                                            13.,
+                                            ACCENT,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(MUTED))
+                                                .child("正在读取参数…"),
+                                        ),
+                                )
+                            })
+                            .when(!loading && !needs_jvm_backend, |container| {
+                                let mode_id = SharedString::from(format!(
+                                    "arg-mode-{}-{}",
+                                    editor_key.as_deref().unwrap_or("none"),
+                                    if inherit { "inherit" } else { "custom" }
+                                ));
+                                let mode_content = if inherit {
+                                    div()
+                                        .id("inherited-arguments")
+                                        .max_h(ui_length(240.))
+                                        .overflow_y_scroll()
+                                        .p_3()
+                                        .rounded_md()
+                                        .bg(rgb(BACKGROUND))
+                                        .border_1()
+                                        .border_color(rgb(BORDER_SUBTLE))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(SUBTLE_TEXT))
+                                                .child(if is_jvm {
+                                                    "当前入口生效的额外 JVM 参数"
+                                                } else {
+                                                    "当前入口生效的应用参数"
+                                                }),
+                                        )
+                                        .when(effective_args.is_empty(), |container| {
+                                            container.child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_family("monospace")
+                                                    .text_color(rgb(MUTED))
+                                                    .child(if is_jvm {
+                                                        "（无额外参数）"
+                                                    } else {
+                                                        "（无参数）"
+                                                    }),
+                                            )
+                                        })
+                                        .children(effective_args.iter().enumerate().map(
+                                            |(index, arg)| {
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .w(ui_length(22.))
+                                                            .text_right()
+                                                            .text_xs()
+                                                            .font_family("monospace")
+                                                            .text_color(rgb(SUBTLE_TEXT))
+                                                            .child(format!("{}", index + 1)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_family("monospace")
+                                                            .text_color(rgb(TEXT))
+                                                            .child(arg.clone()),
+                                                    )
+                                            },
+                                        ))
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .id("argument-list")
+                                        .max_h(ui_length(260.))
+                                        .overflow_y_scroll()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .when(inputs.is_empty() && draft.is_some(), |container| {
+                                            container.child(
+                                                div()
+                                                    .p_3()
+                                                    .rounded_md()
+                                                    .bg(rgb(BACKGROUND))
+                                                    .border_1()
+                                                    .border_color(rgb(BORDER_SUBTLE))
+                                                    .text_xs()
+                                                    .text_color(rgb(MUTED))
+                                                    .child("当前自定义为空列表（0 个参数），点击「添加」新增 argv 项。"),
+                                            )
+                                        })
+                                        .children(inputs.iter().enumerate().map(|(index, input)| {
+                                            let row_id = ("editor-arg-row", input.entity_id());
+                                            let input_clone = input.clone();
+                                            let on_remove = Rc::new(cx.listener(move |this, _, _, cx| {
+                                                this.remove_argument(index, cx);
+                                            }));
+                                            animated_enter(
+                                                row_id,
+                                                DURATION_FAST,
+                                                ease_out_cubic,
+                                                move |delta| {
+                                                    let on_remove = Rc::clone(&on_remove);
+                                                    div()
+                                                        .opacity(delta)
+                                                        .mt(lerp_px(-4., 0., delta))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .w(ui_length(22.))
+                                                                .text_right()
+                                                                .text_xs()
+                                                                .font_family("monospace")
+                                                                .text_color(rgb(SUBTLE_TEXT))
+                                                                .child(format!("{}", index + 1)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .child(input_clone.clone()),
+                                                        )
+                                                        .child(icon_button(
+                                                            SharedString::from(format!(
+                                                                "remove-argument-{index}"
+                                                            )),
+                                                            "icons/x.svg",
+                                                            true,
+                                                            move |event, window, cx| {
+                                                                on_remove(event, window, cx)
+                                                            },
+                                                        ))
+                                                        .into_any_element()
+                                                },
+                                            )
+                                        }))
+                                        .into_any_element()
+                                };
+                                let slot = Rc::new(std::cell::RefCell::new(Some(mode_content)));
+                                container.child(animated_enter(
+                                    mode_id,
+                                    DURATION_FAST,
+                                    ease_out_cubic,
+                                    move |delta| {
+                                        let inner = slot
+                                            .borrow_mut()
+                                            .take()
+                                            .unwrap_or_else(|| div().into_any_element());
+                                        div()
+                                            .opacity(delta)
+                                            .mt(lerp_px(4., 0., delta))
+                                            .child(inner)
+                                            .into_any_element()
+                                    },
                                 ))
-                        })),
-                )
-            })
+                            }),
+                    ),
+            )
     }
 
-    fn render_history_and_logs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_params_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.params_modal_open && self.selected_config().is_some();
+        let subtitle = self
+            .selected_config()
+            .map(|config| {
+                let project_name = self
+                    .projects
+                    .iter()
+                    .find(|project| project.id == config.project_id)
+                    .map(|project| project.name.clone())
+                    .unwrap_or_else(|| config.name.clone());
+                let target_title = self.display_target_name(config, &project_name);
+                format!("{project_name} · {target_title}")
+            })
+            .unwrap_or_default();
+        let body = if open {
+            Some(self.render_argument_editor(cx))
+        } else {
+            None
+        };
+        let body_slot = Rc::new(std::cell::RefCell::new(body));
+        let params_focus = self.params_focus.clone();
+        let on_close_backdrop = Rc::new(cx.listener(|this, _, window, cx| {
+            this.close_params_modal(window, cx);
+        }));
+        let on_close_btn = Rc::new(cx.listener(|this, _, window, cx| {
+            this.close_params_modal(window, cx);
+        }));
+
+        animated_presence(
+            "params-modal-presence",
+            open,
+            DURATION_STANDARD,
+            DURATION_MICRO,
+            move |progress, is_open| {
+                let on_close_backdrop = Rc::clone(&on_close_backdrop);
+                let on_close_btn = Rc::clone(&on_close_btn);
+                let body_slot = Rc::clone(&body_slot);
+                let params_focus = params_focus.clone();
+                let inner = body_slot.borrow_mut().take().unwrap_or_else(div);
+
+                div()
+                    .id("params-modal-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .p_5()
+                    .bg(Hsla::from(rgba(0x00000088)).opacity(progress))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(is_open, |backdrop| {
+                        backdrop.on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                            on_close_backdrop(event, window, cx)
+                        })
+                    })
+                    .child(
+                        div()
+                            .id("params-modal")
+                            .track_focus(&params_focus)
+                            .opacity(progress)
+                            .mt(lerp_px(14., 0., progress))
+                            .w(ui_length(760.))
+                            .h(ui_length(540.))
+                            .max_w_full()
+                            .max_h_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(PANEL))
+                            .shadow_lg()
+                            .when(is_open, |modal| {
+                                modal.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                            })
+                            .child(
+                                div()
+                                    .h(ui_length(52.))
+                                    .px_5()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .border_b_1()
+                                    .border_color(rgb(BORDER))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .w(ui_length(28.))
+                                                    .h(ui_length(28.))
+                                                    .flex_none()
+                                                    .rounded_md()
+                                                    .bg(with_opacity(ACCENT, 0.14))
+                                                    .border_1()
+                                                    .border_color(with_opacity(ACCENT, 0.28))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(svg_icon(
+                                                        "icons/sliders.svg",
+                                                        15.,
+                                                        ACCENT,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(TEXT))
+                                                            .child("启动参数配置"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(SUBTLE_TEXT))
+                                                            .truncate()
+                                                            .child(subtitle.clone()),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(icon_button(
+                                        "close-params-modal",
+                                        "icons/x.svg",
+                                        is_open,
+                                        move |event, window, cx| on_close_btn(event, window, cx),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("params-modal-content")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .bg(rgb(BACKGROUND))
+                                    .p_5()
+                                    .child(inner),
+                            ),
+                    )
+                    .into_any_element()
+            },
+        )
+    }
+
+    fn render_detail_info_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let config = self.selected_config().cloned();
+        let open = self.detail_info_open && config.is_some();
+        let body = config.map(|config| {
+            let project = self
+                .projects
+                .iter()
+                .find(|project| project.id == config.project_id);
+            let project_name = project
+                .map(|project| project.name.clone())
+                .unwrap_or_else(|| config.name.clone());
+            let project_path = project
+                .map(|project| project.path.clone())
+                .unwrap_or_else(|| config.root.clone());
+            let group_name = self
+                .groups
+                .iter()
+                .find(|group| {
+                    group
+                        .projects
+                        .iter()
+                        .any(|member| member.id == config.project_id)
+                })
+                .map(|group| group.name.clone());
+            let location = match group_name {
+                Some(group) => format!("{group} / {project_name}"),
+                None => project_name.clone(),
+            };
+            let target_title = self.display_target_name(&config, &project_name);
+            let copy_path = project_path.clone();
+            let copy_root = config.root.clone();
+            let has_distinct_root = !config.root.is_empty() && config.root != project_path;
+            let active_run = config.current_run.clone();
+
+            let mut content = div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(
+                    settings::settings_card("入口信息")
+                        .child(settings::kv_row("所属项目", location))
+                        .child(div().h(px(1.)).bg(rgb(BORDER_SUBTLE)))
+                        .child(settings::kv_row("入口名称", config.name.clone()))
+                        .when(!config.bin.is_empty(), |card| {
+                            card.child(div().h(px(1.)).bg(rgb(BORDER_SUBTLE)))
+                                .child(settings::kv_row("入口标识", config.bin.clone()))
+                        })
+                        .child(div().h(px(1.)).bg(rgb(BORDER_SUBTLE)))
+                        .child(settings::kv_row("项目类型", kind_label(&config.kind))),
+                )
+                .child(
+                    settings::settings_card("目录路径")
+                        .child(settings::copyable_path_row(
+                            "copy-header-path",
+                            "项目源码目录",
+                            None,
+                            project_path,
+                            Some(copy_path.clone()),
+                            cx.listener(move |this, _, _, cx| {
+                                this.copy_text(copy_path.clone(), "项目目录路径已复制", cx);
+                            }),
+                        ))
+                        .when(has_distinct_root, |card| {
+                            card.child(settings::copyable_path_row(
+                                "copy-header-root",
+                                "构建根目录",
+                                None,
+                                config.root.clone(),
+                                Some(copy_root.clone()),
+                                cx.listener(move |this, _, _, cx| {
+                                    this.copy_text(copy_root.clone(), "构建根目录已复制", cx);
+                                }),
+                            ))
+                        }),
+                );
+
+            if let Some(run) = active_run {
+                content = content.child(
+                    settings::settings_card("当前运行实例")
+                        .child(settings::kv_row("运行 ID", run.id))
+                        .child(div().h(px(1.)).bg(rgb(BORDER_SUBTLE)))
+                        .child(settings::kv_row("当前状态", status_label(&run.status)))
+                        .when(!run.detail.is_empty(), |card| {
+                            card.child(div().h(px(1.)).bg(rgb(BORDER_SUBTLE)))
+                                .child(settings::kv_row("状态详情", run.detail))
+                        }),
+                );
+            }
+
+            (target_title, content)
+        });
+        let subtitle = body
+            .as_ref()
+            .map(|(title, _)| title.clone())
+            .unwrap_or_default();
+        let content_slot = Rc::new(std::cell::RefCell::new(body.map(|(_, card)| card)));
+        let detail_info_focus = self.detail_info_focus.clone();
+        let on_close_backdrop = Rc::new(cx.listener(|this, _, window, cx| {
+            this.close_detail_info(window, cx);
+        }));
+        let on_close_btn = Rc::new(cx.listener(|this, _, window, cx| {
+            this.close_detail_info(window, cx);
+        }));
+
+        animated_presence(
+            "detail-info-modal-presence",
+            open,
+            DURATION_STANDARD,
+            DURATION_MICRO,
+            move |progress, is_open| {
+                let on_close_backdrop = Rc::clone(&on_close_backdrop);
+                let on_close_btn = Rc::clone(&on_close_btn);
+                let content_slot = Rc::clone(&content_slot);
+                let detail_info_focus = detail_info_focus.clone();
+                let inner = content_slot.borrow_mut().take().unwrap_or_else(div);
+
+                div()
+                    .id("detail-info-modal-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .p_5()
+                    .bg(Hsla::from(rgba(0x00000088)).opacity(progress))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(is_open, |backdrop| {
+                        backdrop.on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                            on_close_backdrop(event, window, cx)
+                        })
+                    })
+                    .child(
+                        div()
+                            .id("detail-info-modal")
+                            .track_focus(&detail_info_focus)
+                            .opacity(progress)
+                            .mt(lerp_px(14., 0., progress))
+                            .w(ui_length(540.))
+                            .max_w_full()
+                            .max_h_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(PANEL))
+                            .shadow_lg()
+                            .when(is_open, |modal| {
+                                modal.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                            })
+                            .child(
+                                div()
+                                    .h(ui_length(52.))
+                                    .px_5()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .border_b_1()
+                                    .border_color(rgb(BORDER))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .w(ui_length(28.))
+                                                    .h(ui_length(28.))
+                                                    .flex_none()
+                                                    .rounded_md()
+                                                    .bg(with_opacity(ACCENT, 0.14))
+                                                    .border_1()
+                                                    .border_color(with_opacity(ACCENT, 0.28))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(svg_icon(
+                                                        "icons/box.svg",
+                                                        15.,
+                                                        ACCENT,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(TEXT))
+                                                            .child("入口详情"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(SUBTLE_TEXT))
+                                                            .truncate()
+                                                            .child(subtitle.clone()),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(icon_button(
+                                        "close-detail-info-modal",
+                                        "icons/x.svg",
+                                        is_open,
+                                        move |event, window, cx| on_close_btn(event, window, cx),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("detail-info-modal-content")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .bg(rgb(BACKGROUND))
+                                    .p_5()
+                                    .child(inner),
+                            ),
+                    )
+                    .into_any_element()
+            },
+        )
+    }
+
+    fn render_history_and_logs(&self, cx: &mut Context<Self>, compact: bool) -> impl IntoElement {
+        let zoom = self.appearance.zoom_factor();
+        let terminal_size = px(f32::from(self.appearance.terminal_font_size) * zoom);
+        let terminal_family = self
+            .appearance
+            .terminal_font_family
+            .clone()
+            .map(SharedString::from)
+            .unwrap_or_else(|| self.default_terminal_font.clone());
+        let selected_run = self.selected_run().cloned();
+        let selected_run_active = selected_run
+            .as_ref()
+            .is_some_and(|run| is_active_status(&run.status));
+        let logs = self.logs.as_ref().map(|console| console.read(cx));
+        let has_output = logs.is_some_and(|logs| !logs.text().is_empty());
+        let truncated = logs.is_some_and(|logs| logs.truncated);
+
         div()
             .flex_1()
             .min_h_0()
             .flex()
-            .gap_4()
-            .pt_4()
+            .gap_2p5()
             .child(
-                div()
-                    .w(px(260.))
+        div()
+                    .w(ui_length(if compact { 110. } else { HISTORY_WIDTH }))
                     .flex_none()
                     .flex()
                     .flex_col()
                     .border_1()
                     .border_color(rgb(BORDER))
                     .rounded_lg()
-                    .bg(rgb(PANEL))
-                    .shadow_xs()
+                    .bg(rgb(SURFACE))
                     .overflow_hidden()
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px_4()
-                            .py_3()
-                            .border_b_1()
-                            .border_color(rgb(BORDER))
+                        section_card_header("icons/history.svg", "运行历史")
+                            .when(compact, |header| header.h_auto().py_2().flex_wrap())
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT))
-                                    .child("运行历史"),
-                            )
-                            .child(icon_button(
-                                "refresh-runs",
-                                "↻",
-                                !self.runs_loading,
-                                cx.listener(|this, _, _, cx| this.load_runs(cx)),
-                            )),
+        div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .when(!self.runs.is_empty(), |row| {
+                                    row.child(
+        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(rgb(PANEL))
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .child(format!("{}", self.runs.len())),
+                                    )
+                                    .child(icon_button(
+                                        "delete-selected-run",
+                                        "icons/trash.svg",
+                                        self.connected
+                                            && selected_run.as_ref().is_some_and(Run::can_delete),
+                                        cx.listener(|this, _, window, cx| {
+                                            this.request_run_deletion(window, cx);
+                                        }),
+                                    ))
+                                })
+                                .child(spinning_icon_button(
+                                    "refresh-runs",
+                                    "icons/refresh.svg",
+                                    !self.runs_loading,
+                                    self.runs_loading,
+                                    cx.listener(|this, _, _, cx| this.load_runs(cx)),
+                                )),
+                        ),
                     )
                     .child(
                         div()
@@ -2643,82 +5580,184 @@ impl QuakerApp {
                             .min_h_0()
                             .overflow_y_scroll()
                             .p_2()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
                             .when(self.runs.is_empty() && !self.runs_loading, |container| {
-                                container.child(
-                                    div()
-                                        .p_4()
-                                        .text_center()
-                                        .text_sm()
-                                        .text_color(rgb(MUTED))
-                                        .child("暂无运行记录"),
-                                )
+                                container.child(animated_enter(
+                                    "run-list-empty",
+                                    DURATION_FAST,
+                                    ease_out_cubic,
+                                    |delta| {
+                                        div()
+                                            .p_5()
+                                            .opacity(delta)
+                                            .mt(lerp_px(4., 0., delta))
+                                            .text_center()
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .child("暂无运行记录")
+                                            .into_any_element()
+                                    },
+                                ))
                             })
-                            .when(self.runs_loading, |container| {
-                                container.child(
-                                    div()
-                                        .p_4()
-                                        .text_center()
-                                        .text_sm()
-                                        .text_color(rgb(MUTED))
-                                        .child("加载中…"),
-                                )
+                            .when(self.runs.is_empty() && self.runs_loading, |container| {
+                                container.child(animated_enter(
+                                    "run-list-loading",
+                                    DURATION_FAST,
+                                    ease_out_cubic,
+                                    |delta| {
+                                        div()
+                                            .p_5()
+                                            .opacity(delta)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap_2()
+                                            .child(spinning_icon(
+                                                "runs-loading-spin",
+                                                true,
+                                                "icons/refresh.svg",
+                                                13.,
+                                                ACCENT,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(MUTED))
+                                                    .child("加载中…"),
+                                            )
+                                            .into_any_element()
+                                    },
+                                ))
                             })
                             .children(self.runs.iter().map(|run| {
                                 let selected =
                                     self.selected_run_id.as_deref() == Some(run.id.as_str());
                                 let id = run.id.clone();
+                                let run_id = run.id.clone();
+                                let run_id_anim = SharedString::from(format!("run-enter-{}", run.id));
+                                let run_status = run.status.clone();
+                                let run_detail = run.detail.clone();
                                 let status_color = status_indicator_color(&run.status);
-                                div()
-                                    .id(SharedString::from(format!("run-{}", run.id)))
-                                    .tab_index(0)
-                                    .focus(|style| style.border_1().border_color(rgb(ACCENT)))
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .p_3()
-                                    .mb_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(if selected {
-                                        with_opacity(ACCENT, 0.08)
-                                    } else {
-                                        rgb(PANEL).into()
-                                    })
-                                    .hover(|style| style.bg(rgb(BACKGROUND)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_run(id.clone(), cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .w(px(6.))
-                                                    .h(px(6.))
-                                                    .rounded_full()
-                                                    .bg(rgb(status_color)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(rgb(TEXT))
-                                                    .child(status_label(&run.status)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(MUTED))
-                                            .child(run.id.clone()),
-                                    )
+                                let run_active = is_active_status(&run.status);
+                                let on_select = Rc::new(cx.listener(move |this, _, _, cx| {
+                                    this.select_run(id.clone(), cx);
+                                }));
+                                animated_enter(run_id_anim, DURATION_FAST, ease_out_cubic, move |enter_delta| {
+                                    let on_select = Rc::clone(&on_select);
+                                    let run_id = run_id.clone();
+                                    let run_status = run_status.clone();
+                                    let run_detail = run_detail.clone();
+                                    div()
+                                        .opacity(0.45 + 0.55 * enter_delta)
+                                        .mt(lerp_px(-4., 0., enter_delta))
+                                        .child(animated_bool(
+                                            SharedString::from(format!("run-anim-{}", run_id)),
+                                            selected,
+                                            DURATION_FAST,
+                                            ease_out_cubic,
+                                            move |sel_t| {
+                                                let on_select = Rc::clone(&on_select);
+                                                let run_id = run_id.clone();
+                                                let run_status = run_status.clone();
+                                                let run_detail = run_detail.clone();
+                                                let bg = lerp_color(
+                                                    rgb(BACKGROUND),
+                                                    rgb(SELECTION),
+                                                    sel_t,
+                                                );
+                                                let border = lerp_color(
+                                                    rgb(BORDER_SUBTLE),
+                                                    with_opacity(ACCENT, 0.45),
+                                                    sel_t,
+                                                );
+                                                let id_color = lerp_color(rgb(MUTED), rgb(TEXT), sel_t);
+                                                with_focus_visible(move |show_focus| {
+                                                    div()
+                                                        .id(SharedString::from(format!("run-{run_id}")))
+                                                        .tab_index(0)
+                                                        .when(show_focus, |el| {
+                                                            el.focus(|style| style.border_color(rgb(ACCENT)))
+                                                        })
+                                                        .px_2p5()
+                                                        .py_2()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .rounded_md()
+                                                        .border_1()
+                                                        .border_color(border)
+                                                        .bg(bg)
+                                                        .cursor_pointer()
+                                                        .hover(move |style| {
+                                                            if selected {
+                                                                style
+                                                                    .bg(rgb(SELECTION))
+                                                                    .border_color(with_opacity(ACCENT, 0.6))
+                                                            } else {
+                                                                style
+                                                                    .bg(rgb(HOVER))
+                                                                    .border_color(rgb(BORDER))
+                                                            }
+                                                        })
+                                                        .active(|style| style.opacity(0.88))
+                                                        .on_click(move |event, window, cx| {
+                                                            on_select(event, window, cx)
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_1p5()
+                                                                .child(pulse_dot(
+                                                                    SharedString::from(format!(
+                                                                        "run-dot-{run_id}"
+                                                                    )),
+                                                                    status_color,
+                                                                    run_active,
+                                                                    6.,
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_weight(
+                                                                            gpui::FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(rgb(TEXT))
+                                                                        .whitespace_nowrap()
+                                                                        .child(status_label(&run_status)),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .font_family("monospace")
+                                                                .text_xs()
+                                                                .text_color(id_color)
+                                                                .truncate()
+                                                                .child(run_id.clone()),
+                                                        )
+                                                        .when(!run_detail.is_empty(), |col| {
+                                                            col.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(rgb(SUBTLE_TEXT))
+                                                                    .truncate()
+                                                                    .child(run_detail.clone()),
+                                                            )
+                                                        })
+                                                        .into_any_element()
+                                                })
+                                                .into_any_element()
+                                            },
+                                        ))
+                                        .into_any_element()
+                                })
                             })),
                     ),
             )
             .child(
-                div()
+        div()
                     .flex_1()
                     .min_w_0()
                     .flex()
@@ -2726,147 +5765,430 @@ impl QuakerApp {
                     .border_1()
                     .border_color(rgb(BORDER))
                     .rounded_lg()
-                    .bg(rgb(PANEL))
-                    .shadow_xs()
+                    .bg(rgb(SURFACE))
                     .overflow_hidden()
                     .child(
                         div()
+                            .id("logs-toolbar")
+                            .min_h(ui_length(36.))
+                            .px_3()
+                            .py_1()
+                            .flex_none()
+                            .overflow_x_scroll()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .px_3()
-                            .py_2()
                             .border_b_1()
-                            .border_color(rgb(BORDER))
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .bg(rgb(PANEL))
                             .child(
                                 div()
+                                    .flex_none()
                                     .flex()
-                                    .gap_1()
-                                    .p_1()
-                                    .rounded_md()
-                                    .bg(rgb(BACKGROUND))
-                                    .children(LogStream::ALL.map(|stream| {
-                                        let selected = self.log_stream == stream;
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "stream-{}",
-                                                stream.as_str()
-                                            )))
-                                            .tab_index(0)
-                                            .focus(|style| {
-                                                style.border_1().border_color(rgb(ACCENT))
-                                            })
-                                            .px_3()
-                                            .py_1()
-                                            .rounded_sm()
-                                            .text_xs()
-                                            .cursor_pointer()
-                                            .bg(if selected {
-                                                rgb(PANEL).into()
-                                            } else {
-                                                hsla(0., 0., 0., 0.)
-                                            })
-                                            .text_color(if selected {
-                                                rgb(TEXT)
-                                            } else {
-                                                rgb(MUTED)
-                                            })
-                                            .shadow_sm()
-                                            .when(!selected, |this| this.shadow_none())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.set_log_stream(stream, cx);
-                                            }))
-                                            .child(stream.label())
-                                    })),
+                                    .items_center()
+                                    .gap_2()
+                                    .when(!compact, |row| {
+                                        row.child(svg_icon("icons/terminal.svg", 14., MUTED))
+                                    })
+                                    .child({
+                                        let selected_idx = LogStream::ALL
+                                            .iter()
+                                            .position(|stream| *stream == self.log_stream)
+                                            .unwrap_or(0);
+                                        segmented_bar(
+                                            "log-stream-bar",
+                                            selected_idx,
+                                            BACKGROUND,
+                                            LogStream::ALL
+                                                .into_iter()
+                                                .map(|stream| {
+                                                    let label = if compact {
+                                                        match stream {
+                                                            LogStream::Build => "构建",
+                                                            LogStream::Stdout => "输出",
+                                                            LogStream::Stderr => "错误",
+                                                        }
+                                                    } else {
+                                                        stream.label()
+                                                    };
+                                                    segmented_tab(
+                                                        SharedString::from(format!(
+                                                            "stream-{}",
+                                                            stream.as_str()
+                                                        )),
+                                                        label,
+                                                        self.log_stream == stream,
+                                                        true,
+                                                        22.,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.set_log_stream(stream, cx);
+                                                        }),
+                                                    )
+                                                    .into_any_element()
+                                                })
+                                                .collect(),
+                                        )
+                                    }),
                             )
-                            .child(icon_button(
-                                "refresh-logs",
-                                "↻",
-                                self.selected_run_id.is_some() && !self.logs_loading,
-                                cx.listener(|this, _, _, cx| this.load_logs(cx)),
-                            )),
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when_some(selected_run.as_ref().filter(|_| !compact), |row, run| {
+                                        let run_status = status_label(&run.status);
+                                        let status_color = status_indicator_color(&run.status);
+                                        let run_id = run.id.clone();
+                                        row.child(
+                                            div()
+                                                .px_1p5()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(pulse_dot(
+                                                    "logs-header-run-dot",
+                                                    status_color,
+                                                    selected_run_active,
+                                                    5.,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .font_family("monospace")
+                                                        .text_xs()
+                                                        .text_color(rgb(MUTED))
+                                                        .whitespace_nowrap()
+                                                        .child(run_id),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(if selected_run_active {
+                                                            SUCCESS_BRIGHT
+                                                        } else {
+                                                            SUBTLE_TEXT
+                                                        }))
+                                                        .whitespace_nowrap()
+                                                        .child(if selected_run_active {
+                                                            "实时".to_string()
+                                                        } else {
+                                                            run_status
+                                                        }),
+                                                ),
+                                        )
+                                    })
+                                    .child(icon_button(
+                                        "copy-logs",
+                                        "icons/copy.svg",
+                                        has_output,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(logs) = &this.logs {
+                                                let text = logs.read(cx).text().to_owned();
+                                                this.copy_text(text, "当前日志已复制到剪贴板", cx);
+                                            }
+                                        }),
+                                    ))
+                                    .child(spinning_icon_button(
+                                        "refresh-logs",
+                                        "icons/refresh.svg",
+                                        self.selected_run_id.is_some() && !self.logs_loading,
+                                        self.logs_loading,
+                                        cx.listener(|this, event: &ClickEvent, window, cx| {
+                                            if event.mouse_position().is_some()
+                                                && let Some(console) = &this.logs
+                                            {
+                                                console.read(cx).focus_selection(window);
+                                            }
+                                            this.load_logs(cx);
+                                        }),
+                                    )),
+                            ),
                     )
-                    .when_some(self.selected_run().cloned(), |container, run| {
-                        container.child(
+                    .child({
+                        let active_detail = selected_run
+                            .map(|run| run.detail.clone())
+                            .filter(|detail| !detail.is_empty());
+                        if let Some(detail) = &active_detail {
+                            *self.last_log_detail.borrow_mut() = detail.clone();
+                        }
+                        let shown_detail = active_detail
+                            .as_ref()
+                            .cloned()
+                            .unwrap_or_else(|| self.last_log_detail.borrow().clone());
+                        animated_collapse(
+                            "log-run-detail-collapse",
+                            active_detail.is_some(),
+                            DURATION_FAST,
                             div()
-                                .px_4()
-                                .py_2()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
+                                .px_3()
+                                .py_1()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .bg(rgb(SURFACE))
                                 .border_b_1()
-                                .border_color(rgb(BORDER))
-                                .child(format!(
-                                    "{} · {} · {}",
-                                    run.id,
-                                    status_label(&run.status),
-                                    run.detail
-                                )),
+                                .border_color(rgb(BORDER_SUBTLE))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .truncate()
+                                        .child(shown_detail),
+                                ),
                         )
                     })
-                    .when(
-                        self.logs.as_ref().is_some_and(|logs| logs.truncated),
-                        |container| {
-                            container.child(
-                                div()
-                                    .px_4()
-                                    .py_2()
-                                    .text_xs()
-                                    .text_color(rgb(WARNING))
-                                    .bg(with_opacity(WARNING, 0.1))
-                                    .child("仅显示末尾 64 KiB"),
-                            )
-                        },
-                    )
-                    .child(
+                    .child(animated_collapse(
+                        "logs-truncated-collapse",
+                        truncated,
+                        DURATION_FAST,
                         div()
-                            .id("log-content")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_scroll()
-                            .p_4()
-                            .bg(rgb(0x0f172a))
-                            .text_color(rgb(0xe2e8f0))
-                            .text_sm()
-                            .font_family("monospace")
-                            .when(self.logs_loading, |container| container.child("加载中…"))
-                            .when(
-                                !self.logs_loading && self.selected_run_id.is_none(),
-                                |container| container.child("选择运行记录以查看日志"),
-                            )
-                            .when(
-                                !self.logs_loading
-                                    && self.selected_run_id.is_some()
-                                    && self.logs.is_none(),
-                                |container| container.child("点击刷新按钮加载日志"),
-                            )
-                            .when_some(self.logs.clone(), |container, logs| {
-                                if logs.text.is_empty() {
-                                    container.child("此流暂无输出")
-                                } else {
-                                    container.child(logs.text)
-                                }
-                            }),
-                    ),
+                            .px_3()
+                            .py_1p5()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(rgb(WARNING))
+                            .bg(with_opacity(WARNING, 0.12))
+                            .border_b_1()
+                            .border_color(with_opacity(WARNING, 0.25))
+                            .child(svg_icon("icons/alert.svg", 12., WARNING))
+                            .child("仅显示末尾 64 KiB"),
+                    ))
+                    .child({
+                        let pane_id = SharedString::from(format!(
+                            "log-pane-{}-{}",
+                            self.selected_run_id.as_deref().unwrap_or("none"),
+                            self.log_stream.as_str()
+                        ));
+                        let logs_loading = self.logs_loading;
+                        let has_run = self.selected_run_id.is_some();
+                        let logs_data = self.logs.clone();
+                        animated_enter(pane_id, DURATION_FAST, ease_out_cubic, move |delta| {
+                            div()
+                                .id("log-content")
+                                .opacity(0.45 + 0.55 * delta)
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_scroll()
+                                .p_3p5()
+                                .bg(rgb(CONSOLE_BG))
+                                .text_color(rgb(TEXT))
+                                .when(logs_loading && logs_data.is_none(), |container| {
+                                    container.child(animated_enter(
+                                        "logs-empty-loading-enter",
+                                        DURATION_FAST,
+                                        ease_out_cubic,
+                                        |d| {
+                                            div()
+                                                .opacity(d)
+                                                .child(empty_state_loading(
+                                                    "logs-loading-spin",
+                                                    "正在读取日志",
+                                                    "正在从后台拉取运行输出…",
+                                                ))
+                                                .into_any_element()
+                                        },
+                                    ))
+                                })
+                                .when(!logs_loading && !has_run, |container| {
+                                    container.child(animated_enter(
+                                        "logs-empty-none-enter",
+                                        DURATION_FAST,
+                                        ease_out_cubic,
+                                        |d| {
+                                            div()
+                                                .opacity(d)
+                                                .mt(lerp_px(4., 0., d))
+                                                .child(empty_state(
+                                                    "icons/terminal.svg",
+                                                    "暂无选中的运行记录",
+                                                    "点击上方「启动」运行当前入口，或从左侧运行历史中选择记录。",
+                                                ))
+                                                .into_any_element()
+                                        },
+                                    ))
+                                })
+                                .when(!logs_loading && has_run && logs_data.is_none(), |container| {
+                                    container.child(animated_enter(
+                                        "logs-empty-unloaded-enter",
+                                        DURATION_FAST,
+                                        ease_out_cubic,
+                                        |d| {
+                                            div()
+                                                .opacity(d)
+                                                .mt(lerp_px(4., 0., d))
+                                                .child(empty_state(
+                                                    "icons/refresh.svg",
+                                                    "日志尚未加载",
+                                                    "点击右上角刷新图标加载该运行记录的输出。",
+                                                ))
+                                                .into_any_element()
+                                        },
+                                    ))
+                                })
+                                .when(logs_data.is_some() && !has_output, |container| {
+                                    container.child(animated_enter(
+                                        "logs-empty-output-enter",
+                                        DURATION_FAST,
+                                        ease_out_cubic,
+                                        |d| {
+                                            div()
+                                                .opacity(d)
+                                                .mt(lerp_px(4., 0., d))
+                                                .child(empty_state(
+                                                    "icons/terminal.svg",
+                                                    "此流暂无输出",
+                                                    "当前日志流还没有产生内容。",
+                                                ))
+                                                .into_any_element()
+                                        },
+                                    ))
+                                })
+                                .when_some(
+                                    logs_data.clone().filter(|_| has_output),
+                                    |container, logs| {
+                                        container.child(
+                                            div()
+                                                .text_size(terminal_size)
+                                                .font_family(terminal_family.clone())
+                                                .child(logs),
+                                        )
+                                    },
+                                )
+                                .into_any_element()
+                        })
+                    }),
             )
     }
 }
 
 impl Render for QuakerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let zoom = self.appearance.zoom_factor();
+        let font_scale = f32::from(self.appearance.ui_font_size)
+            / f32::from(AppearancePreferences::DEFAULT_UI_FONT_SIZE);
+        window.set_rem_size(px(BASE_REM_SIZE * zoom * font_scale));
+        if self.add_menu_anchor.is_some() {
+            self.last_add_menu_anchor = self.add_menu_anchor;
+        }
+        if self.project_menu.is_some() {
+            self.last_project_menu = self.project_menu.clone();
+        }
+        if self.remove_confirmation.is_some() {
+            self.last_remove_confirmation = self.remove_confirmation.clone();
+        }
         let border_width = px(1.);
         let radius = if window.is_maximized() || window.is_fullscreen() {
             px(0.)
         } else {
-            px(12.)
+            px(10.)
         };
-        // GPUI clips overflow to a rectangle. Round the panels touching the frame as well.
         let inner_radius = (radius - border_width).max(px(0.));
+        let sidebar_width = self.sidebar_width.min(sidebar_max_width(window, zoom)) * zoom;
+        let sidebar_collapsed = self.sidebar_collapsed;
+        let detail_width =
+            window.viewport_size().width - px(if sidebar_collapsed { 0. } else { sidebar_width });
+        let compact_detail = detail_width < px(700. * zoom * font_scale);
+        let sidebar_dragging = self.sidebar_drag.is_some();
+        let sidebar_slot = Rc::new(std::cell::RefCell::new(Some(
+            self.render_sidebar(cx, px(sidebar_width))
+                .rounded_bl(inner_radius)
+                .into_any_element(),
+        )));
+        let on_splitter_down = Rc::new(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+            if event.click_count >= 2 {
+                this.sidebar_width = SIDEBAR_DEFAULT_WIDTH;
+                this.sidebar_drag = None;
+                this.save_tree_state();
+            } else {
+                this.sidebar_drag = Some((f32::from(event.position.x), sidebar_width / zoom));
+            }
+            cx.stop_propagation();
+            cx.notify();
+        }));
+
         div()
             .size_full()
-            .track_focus(&self.tree_focus)
-            .on_action(cx.listener(|_, _: &Tab, window, _| window.focus_next()))
-            .on_action(cx.listener(|_, _: &TabPrev, window, _| window.focus_prev()))
+            .capture_any_mouse_down(cx.listener(|_, _, _, cx| {
+                if is_keyboard_focus_visible(cx) {
+                    set_keyboard_focus_visible(cx, false);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|_, _: &Tab, window, cx| {
+                set_keyboard_focus_visible(cx, true);
+                window.focus_next();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|_, _: &TabPrev, window, cx| {
+                set_keyboard_focus_visible(cx, true);
+                window.focus_prev();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_mouse_move(
+                cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
+                    if let Some((start_x, start_width)) = this.sidebar_drag {
+                        let next = (start_width + (f32::from(event.position.x) - start_x) / zoom)
+                            .clamp(SIDEBAR_MIN_WIDTH, sidebar_max_width(window, zoom));
+                        if (next - this.sidebar_width).abs() > 0.5 {
+                            this.sidebar_width = next;
+                            cx.notify();
+                        }
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.sidebar_drag.take().is_some() {
+                        this.save_tree_state();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.sidebar_drag.take().is_some() {
+                        this.save_tree_state();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key.as_str() == "escape" {
+                    if this.close_prompt.is_some() {
+                        this.cancel_close_prompt(window, cx);
+                        cx.stop_propagation();
+                    } else if this.run_deletion.is_some() {
+                        this.cancel_run_deletion(window, cx);
+                        cx.stop_propagation();
+                    } else if this.runtime_dashboard.is_some() {
+                        this.close_runtime_dashboard(window, cx);
+                        cx.stop_propagation();
+                    } else if this.settings_open {
+                        this.close_settings(window, cx);
+                    } else if this.params_modal_open {
+                        this.close_params_modal(window, cx);
+                    } else if this.detail_info_open {
+                        this.close_detail_info(window, cx);
+                    } else if this.remove_confirmation.is_some() {
+                        this.remove_confirmation = None;
+                        cx.notify();
+                    } else if this.has_any_overlay() {
+                        this.close_overlays();
+                        cx.notify();
+                    } else if this.member_mode {
+                        this.cancel_member_mode(cx);
+                    }
+                }
+            }))
             .rounded(radius)
             .overflow_hidden()
             .flex()
@@ -2880,334 +6202,289 @@ impl Render for QuakerApp {
                 div()
                     .flex_1()
                     .min_h_0()
+                    .relative()
                     .flex()
-                    .child(self.render_sidebar(cx).rounded_bl(inner_radius))
-                    .child(self.render_detail(cx)),
+                    .child(animated_bool(
+                        "sidebar-collapse-anim",
+                        !sidebar_collapsed,
+                        DURATION_FAST,
+                        ease_out_cubic,
+                        move |t| {
+                            if t <= 0.001 && sidebar_collapsed {
+                                return div().flex_none().into_any_element();
+                            }
+                            let sidebar = sidebar_slot
+                                .borrow_mut()
+                                .take()
+                                .unwrap_or_else(|| div().into_any_element());
+                            div()
+                                .w(if t >= 0.999 && !sidebar_collapsed {
+                                    px(sidebar_width)
+                                } else {
+                                    lerp_px(0., sidebar_width, t)
+                                })
+                                .h_full()
+                                .flex_none()
+                                .overflow_hidden()
+                                .opacity(0.45 + 0.55 * t)
+                                .child(sidebar)
+                                .into_any_element()
+                        },
+                    ))
+                    .child(self.render_detail(cx, compact_detail))
+                    .when(!sidebar_collapsed, |container| {
+                        let on_splitter_down = Rc::clone(&on_splitter_down);
+                        container.child(
+                            div()
+                                .id("sidebar-resize-handle")
+                                .group("sidebar-splitter")
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(px((sidebar_width - 3.).max(0.)))
+                                .w(ui_length(6.))
+                                .cursor(CursorStyle::ResizeLeftRight)
+                                .flex()
+                                .justify_center()
+                                .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                                    on_splitter_down(event, window, cx)
+                                })
+                                .child(animated_bool(
+                                    "sidebar-splitter-anim",
+                                    sidebar_dragging,
+                                    DURATION_MICRO,
+                                    ease_out_cubic,
+                                    move |t| {
+                                        let drag_bg = lerp_color(
+                                            hsla(0., 0., 0., 0.),
+                                            rgb(ACCENT),
+                                            t,
+                                        );
+                                        div()
+                                            .w(px(1.))
+                                            .h_full()
+                                            .bg(drag_bg)
+                                            .when(!sidebar_dragging, |line| {
+                                                line.group_hover("sidebar-splitter", |style| {
+                                                    style.bg(with_opacity(ACCENT, 0.72))
+                                                })
+                                            })
+                                            .into_any_element()
+                                    },
+                                )),
+                        )
+                    }),
             )
-            .when(self.add_menu_open, |container| {
-                container.child(self.render_add_menu(cx))
+            .when(self.has_any_overlay(), |container| {
+                container.child(
+                    div()
+                        .id("overlay-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.close_overlays();
+                                cx.notify();
+                            }),
+                        ),
+                )
             })
-            .when(self.project_menu.is_some(), |container| {
-                container.child(self.render_project_menu(cx))
-            })
-            .when(self.remove_confirmation.is_some(), |container| {
-                container.child(self.render_remove_confirmation(cx))
-            })
-            .when(self.notifications_open, |container| {
-                container.child(self.render_notifications(cx))
-            })
+            .child(self.render_add_menu(cx))
+            .child(self.render_project_menu(cx))
+            .child(self.render_remove_confirmation(cx))
+            .child(self.render_notifications(cx))
+            .child(self.render_params_modal(cx))
+            .child(self.render_detail_info_modal(cx))
+            .child(self.render_settings_modal(cx))
+            .child(self.render_runtime_dashboard(cx))
+            .child(self.render_run_deletion(cx))
+            .child(self.render_close_prompt(cx))
     }
 }
 
-#[derive(Clone, Copy)]
-enum WindowControlKind {
-    Minimize,
-    Maximize,
-    Close,
+fn sidebar_max_width(window: &Window, zoom: f32) -> f32 {
+    (f32::from(window.viewport_size().width) / zoom - 420.)
+        .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
 }
 
-fn window_control_button(
-    id: impl Into<ElementId>,
-    area: WindowControlArea,
-    kind: WindowControlKind,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+fn navigate_modal(focus: &FocusHandle, window: &mut Window, cx: &mut App, backwards: bool) {
+    set_keyboard_focus_visible(cx, true);
+    let previous = window.focused(cx);
+    if backwards {
+        window.focus_prev();
+    } else {
+        window.focus_next();
+    }
+    if !focus.contains_focused(window, cx) {
+        if backwards {
+            window.focus(previous.as_ref().unwrap_or(focus));
+        } else {
+            window.focus(focus);
+            window.focus_next();
+        }
+    }
+    window.refresh();
+    cx.stop_propagation();
+}
+
+const JVM_ARGUMENTS_HINT: &str = "这里配置额外的 JVM 参数。Quaker 自动添加 14 个 --add-opens。可复制整段命令行选项后点击「批量粘贴」。";
+
+fn argument_key(scope: &str, id: &str, kind: ArgumentKind) -> String {
+    match kind {
+        ArgumentKind::App => format!("{scope}:{id}"),
+        ArgumentKind::Jvm => format!("{scope}:{id}:jvm"),
+    }
+}
+
+fn argument_kind_from_key(key: &str) -> ArgumentKind {
+    if key.ends_with(":jvm") {
+        ArgumentKind::Jvm
+    } else {
+        ArgumentKind::App
+    }
+}
+
+fn argument_kind_bar(
+    id: &'static str,
+    selected: ArgumentKind,
+    select: impl Fn(&mut QuakerApp, ArgumentKind, &mut Context<QuakerApp>) + Copy + 'static,
+    cx: &mut Context<QuakerApp>,
 ) -> impl IntoElement {
-    let (icon, hover_bg, hover_text) = match kind {
-        WindowControlKind::Minimize => ("─", with_opacity(MUTED, 0.12), TEXT),
-        WindowControlKind::Maximize => ("▢", with_opacity(MUTED, 0.12), TEXT),
-        WindowControlKind::Close => ("✕", rgb(DANGER).into(), 0xffffff),
-    };
-
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(px(36.))
-        .h(px(28.))
-        .rounded_lg()
-        .text_sm()
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(rgb(MUTED))
-        .cursor_pointer()
-        .window_control_area(area)
-        .on_click(on_click)
-        .hover(move |style| style.bg(hover_bg).text_color(rgb(hover_text)).shadow_sm())
-        .child(icon)
+    segmented_bar(
+        id,
+        usize::from(selected == ArgumentKind::Jvm),
+        BACKGROUND,
+        [
+            ("app", "应用参数", ArgumentKind::App),
+            ("jvm", "JVM 参数", ArgumentKind::Jvm),
+        ]
+        .into_iter()
+        .map(|(id, label, kind)| {
+            segmented_tab(
+                id,
+                label,
+                selected == kind,
+                true,
+                24.,
+                cx.listener(move |this, _, _, cx| select(this, kind, cx)),
+            )
+            .into_any_element()
+        })
+        .collect(),
+    )
 }
 
-fn menu_item(
-    id: impl Into<ElementId>,
-    label: &'static str,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .w_full()
-        .p_2()
-        .rounded_md()
-        .cursor_pointer()
-        .text_sm()
-        .text_color(rgb(TEXT))
-        .tab_index(0)
-        .focus(|style| style.border_1().border_color(rgb(ACCENT)))
-        .hover(|style| style.bg(with_opacity(MUTED, 0.1)))
-        .on_click(on_click)
-        .child(label)
+fn argument_source_label(source: &str) -> &'static str {
+    match source {
+        "target" => "自定义入口",
+        "project" => "继承项目",
+        "type" => "继承类型默认",
+        _ => "内置默认",
+    }
 }
 
-fn choice_button(
-    id: impl Into<ElementId>,
+fn settings_nav_item(
+    id: impl Into<gpui::ElementId>,
+    icon_path: &'static str,
     label: &'static str,
     selected: bool,
-    enabled: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .text_xs()
-        .text_color(if selected { rgb(TEXT) } else { rgb(MUTED) })
-        .bg(if selected {
-            with_opacity(ACCENT, 0.2)
-        } else {
-            hsla(0., 0., 0., 0.)
-        })
-        .tab_index(0)
-        .focus(|style| style.border_1().border_color(rgb(ACCENT)))
-        .when(enabled, |container| {
-            container
-                .cursor_pointer()
-                .on_click(on_click)
-                .hover(|style| style.bg(with_opacity(MUTED, 0.1)))
-        })
-        .when(!enabled, |container| container.opacity(0.5))
-        .child(label)
-}
-
-fn primary_button(
-    id: impl Into<ElementId>,
-    label: SharedString,
-    enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .tab_index(0)
-        .focus(|style| style.border_1().border_color(rgb(ACCENT)))
-        .flex_none()
-        .px_4()
-        .py_2()
-        .rounded_lg()
-        .bg(rgb(ACCENT))
-        .text_color(rgb(WHITE))
-        .text_sm()
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .shadow_sm()
-        .when(enabled, |container| {
-            container
-                .cursor_pointer()
-                .on_click(on_click)
-                .hover(|style| style.bg(with_opacity(ACCENT, 0.85)).shadow_md())
-        })
-        .when(!enabled, |container| container.opacity(0.5).shadow_none())
-        .child(label)
-}
-
-fn secondary_button(
-    id: impl Into<ElementId>,
-    label: SharedString,
-    enabled: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .tab_index(0)
-        .focus(|style| style.border_1().border_color(rgb(ACCENT)))
-        .flex_none()
-        .px_4()
-        .py_2()
-        .rounded_lg()
-        .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(PANEL))
-        .text_color(rgb(TEXT))
-        .text_sm()
-        .when(enabled, |container| {
-            container
-                .cursor_pointer()
-                .on_click(on_click)
-                .hover(|style| {
-                    style
-                        .bg(rgb(BACKGROUND))
-                        .border_color(rgb(MUTED))
-                        .shadow_sm()
-                })
-        })
-        .when(!enabled, |container| container.opacity(0.5))
-        .child(label)
-}
-
-fn danger_button(
-    id: impl Into<ElementId>,
-    label: SharedString,
-    enabled: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .tab_index(0)
-        .focus(|style| style.border_1().border_color(rgb(ACCENT)))
-        .flex_none()
-        .px_4()
-        .py_2()
-        .rounded_lg()
-        .bg(rgb(DANGER))
-        .text_color(rgb(WHITE))
-        .text_sm()
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .shadow_sm()
-        .when(enabled, |container| {
-            container
-                .cursor_pointer()
-                .on_click(on_click)
-                .hover(|style| style.bg(with_opacity(DANGER, 0.85)).shadow_md())
-        })
-        .when(!enabled, |container| container.opacity(0.5).shadow_none())
-        .child(label)
-}
-
-fn icon_button(
-    id: impl Into<ElementId>,
-    icon: &'static str,
-    enabled: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .tab_index(0)
-        .focus(|style| style.border_1().border_color(rgb(ACCENT)))
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(px(28.))
-        .h(px(28.))
-        .rounded_md()
-        .text_lg()
-        .text_color(rgb(MUTED))
-        .when(enabled, |container| {
-            container
-                .cursor_pointer()
-                .on_click(on_click)
-                .hover(|style| style.bg(rgb(BACKGROUND)).text_color(rgb(TEXT)))
-        })
-        .when(!enabled, |container| container.opacity(0.4))
-        .child(icon)
-}
-
-fn with_opacity(color: u32, opacity: f32) -> gpui::Hsla {
-    let hsla: gpui::Hsla = rgb(color).into();
-    hsla.opacity(opacity)
-}
-
-fn status_badge(status: Option<&str>, label: String) -> impl IntoElement {
-    let (bg, text) = match status {
-        Some("running") => (with_opacity(SUCCESS, 0.1), SUCCESS),
-        Some("failed") => (with_opacity(DANGER, 0.1), DANGER),
-        Some("building" | "starting" | "stopping") => (with_opacity(WARNING, 0.1), WARNING),
-        _ => (with_opacity(MUTED, 0.1), MUTED),
-    };
-    div()
-        .px_3()
-        .py_1()
-        .rounded_full()
-        .bg(bg)
-        .text_xs()
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(rgb(text))
-        .child(label)
-}
-
-fn empty_state(title: &'static str, detail: &'static str) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .items_center()
-        .justify_center()
-        .p_8()
-        .text_center()
-        .child(
+    let el_id: gpui::ElementId = id.into();
+    let anim_id = (el_id.clone(), "nav-anim");
+    let on_click = Rc::new(on_click);
+    animated_bool(anim_id, selected, DURATION_FAST, ease_out_cubic, move |t| {
+        let on_click = Rc::clone(&on_click);
+        let el_id = el_id.clone();
+        let text_color = lerp_color(rgb(MUTED), rgb(TEXT), t);
+        with_focus_visible(move |show_focus| {
             div()
-                .w(px(48.))
-                .h(px(48.))
-                .rounded_full()
-                .bg(with_opacity(MUTED, 0.1))
+                .id(el_id)
+                .tab_index(0)
+                .when(show_focus, |el| {
+                    el.focus(|style| style.border_1().border_color(rgb(ACCENT)))
+                })
+                .h(ui_length(36.))
+                .px_3()
                 .flex()
                 .items_center()
-                .justify_center()
-                .text_2xl()
-                .text_color(rgb(MUTED))
-                .child("◇"),
-        )
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(rgb(TEXT))
-                .child(title),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(MUTED))
-                .max_w(px(240.))
-                .child(detail),
-        )
+                .gap_2p5()
+                .rounded_md()
+                .cursor_pointer()
+                .text_size(ui_length(13.))
+                .font_weight(if selected {
+                    gpui::FontWeight::MEDIUM
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .text_color(text_color)
+                .hover(move |style| {
+                    style.bg(if selected {
+                        hsla(0., 0., 0., 0.)
+                    } else {
+                        with_opacity(HOVER, 0.55)
+                    })
+                })
+                .active(|style| style.opacity(0.88))
+                .on_click(move |event, window, cx| on_click(event, window, cx))
+                .child(svg_icon(
+                    icon_path,
+                    15.,
+                    if selected { ACCENT } else { MUTED },
+                ))
+                .child(div().whitespace_nowrap().child(label))
+                .into_any_element()
+        })
+        .into_any_element()
+    })
 }
 
-fn project_initials(name: &str) -> String {
-    let initials = name
-        .chars()
-        .filter(|character| character.is_alphanumeric())
-        .take(2)
-        .collect::<String>()
-        .to_uppercase();
-    if initials.is_empty() {
-        "P".into()
-    } else {
-        initials
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_notification(id: u64, kind: NotificationKind) -> Notification {
+        Notification {
+            id,
+            kind,
+            message: format!("msg-{id}"),
+        }
     }
-}
 
-fn project_color(id: &str) -> u32 {
-    const COLORS: [u32; 6] = [0x3574f0, 0x8465b3, 0x2e8b8b, 0xb36a3c, 0x9d5481, 0x64803c];
-    let hash = id.bytes().fold(0usize, |value, byte| {
-        value.wrapping_mul(31).wrapping_add(byte as usize)
-    });
-    COLORS[hash % COLORS.len()]
-}
-
-fn status_label(status: &str) -> String {
-    match status {
-        "building" => "构建中".into(),
-        "starting" => "启动中".into(),
-        "running" => "运行中".into(),
-        "stopping" => "停止中".into(),
-        "exited" => "已退出".into(),
-        "failed" => "失败".into(),
-        "unknown" => "未知".into(),
-        other => format!("未知（{other}）"),
+    #[test]
+    fn notification_kind_maps_colors_and_severity_order() {
+        assert!(NotificationKind::Info < NotificationKind::Warn);
+        assert!(NotificationKind::Warn < NotificationKind::Error);
+        assert_eq!(NotificationKind::Info.color(), ACCENT);
+        assert_eq!(NotificationKind::Warn.color(), WARNING);
+        assert_eq!(NotificationKind::Error.color(), DANGER);
     }
-}
 
-fn status_indicator_color(status: &str) -> u32 {
-    match status {
-        "running" => SUCCESS,
-        "failed" => DANGER,
-        "building" | "starting" | "stopping" => WARNING,
-        _ => MUTED,
+    #[test]
+    fn highest_unread_notification_kind_picks_max_only_across_unread_tail() {
+        let items = vec![
+            sample_notification(1, NotificationKind::Error),
+            sample_notification(2, NotificationKind::Info),
+            sample_notification(3, NotificationKind::Warn),
+        ];
+
+        assert_eq!(highest_unread_notification_kind(&items, 0), None);
+        assert_eq!(
+            highest_unread_notification_kind(&items[..2], 1),
+            Some(NotificationKind::Info)
+        );
+        assert_eq!(
+            highest_unread_notification_kind(&items, 2),
+            Some(NotificationKind::Warn)
+        );
+        assert_eq!(
+            highest_unread_notification_kind(&items, 3),
+            Some(NotificationKind::Error)
+        );
+        assert_eq!(
+            highest_unread_notification_kind(&items, 99),
+            Some(NotificationKind::Error)
+        );
     }
 }

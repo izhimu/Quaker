@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Quaker
+Exec=/usr/bin/quaker
+Icon=dev.quaker.desktop
+StartupWMClass=dev.quaker.desktop
+Terminal=false
+Categories=Development;

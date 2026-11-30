@@ -6,7 +6,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{
-    Fault,
+    ArgumentKind, Fault,
     catalog::{Target, utf8},
     invalid,
 };
@@ -32,12 +32,23 @@ pub struct Config {
     pub package: String,
     pub bin: String,
     pub args: Vec<String>,
+    pub jvm_args: Vec<String>,
+    pub jvm_args_source: String,
     pub current_run: Option<Run>,
     #[serde(skip)]
     pub manifest: String,
 }
 
 pub struct Store(Mutex<Connection>);
+
+impl ArgumentKind {
+    fn column(self) -> &'static str {
+        match self {
+            Self::App => "args",
+            Self::Jvm => "jvm_args",
+        }
+    }
+}
 
 fn id() -> String {
     Uuid::new_v4().to_string()
@@ -59,7 +70,7 @@ impl Store {
         db.execute_batch("PRAGMA foreign_keys=ON")?;
         let tx = db.transaction()?;
         let version: u32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        anyhow::ensure!(version <= 1, "数据库版本 {version} 超出当前程序支持范围");
+        anyhow::ensure!(version <= 2, "数据库版本 {version} 超出当前程序支持范围");
         if version == 0 {
             let existing: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='configs')",
@@ -103,7 +114,13 @@ impl Store {
                     DROP TABLE old_runs; DROP TABLE old_configs;",
                 )?;
             }
-            tx.execute_batch("PRAGMA user_version=1")?;
+        }
+        if version < 2 {
+            tx.execute_batch(
+                "ALTER TABLE projects ADD COLUMN jvm_args TEXT;
+                 ALTER TABLE configs ADD COLUMN jvm_args TEXT;
+                 PRAGMA user_version=2",
+            )?;
         }
         tx.execute("UPDATE runs SET status='failed',detail='后台在构建期间退出，未启动应用' WHERE status='building'", [])?;
         tx.commit()?;
@@ -147,16 +164,33 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn active_config_ids(&self) -> Result<Vec<String>> {
+        let db = self.0.lock().unwrap();
+        let mut query = db.prepare(
+            "SELECT c.id FROM configs c JOIN runs r ON r.config_id=c.id
+             WHERE r.status NOT IN ('exited','failed') ORDER BY c.manifest,c.bin",
+        )?;
+        Ok(query
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn config(&self, id: &str) -> Result<Config> {
         let db = self.0.lock().unwrap();
-        let (root, package, bin, manifest, project_id, kind, args, args_source) = db
+        let (root, package, bin, manifest, project_id, kind, args, args_source, jvm_args, jvm_args_source) = db
             .query_row(
                 "SELECT c.root,c.package,c.bin,c.manifest,p.id,p.kind,COALESCE(c.args,p.args,d.args,'[]'),
                     CASE WHEN c.args IS NOT NULL THEN 'target' WHEN p.args IS NOT NULL THEN 'project'
-                         WHEN d.args IS NOT NULL THEN 'type' ELSE 'default' END
-                 FROM configs c JOIN projects p ON p.id=c.project_id LEFT JOIN defaults d ON d.kind=p.kind WHERE c.id=?",
+                         WHEN d.args IS NOT NULL THEN 'type' ELSE 'default' END,
+                    COALESCE(c.jvm_args,p.jvm_args,j.args,'[]'),
+                    CASE WHEN c.jvm_args IS NOT NULL THEN 'target' WHEN p.jvm_args IS NOT NULL THEN 'project'
+                         WHEN j.args IS NOT NULL THEN 'type' ELSE 'default' END
+                 FROM configs c JOIN projects p ON p.id=c.project_id
+                 LEFT JOIN defaults d ON d.kind=p.kind
+                 LEFT JOIN defaults j ON p.kind='maven' AND j.kind='maven:jvm' WHERE c.id=?",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get::<_,String>(6)?,r.get(7)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
+                    r.get::<_, String>(6)?, r.get(7)?, r.get::<_, String>(8)?, r.get(9)?)),
             )
             .optional()?
             .ok_or(Fault("NOT_FOUND", "配置不存在".into()))?;
@@ -179,13 +213,27 @@ impl Store {
             kind,
             args_source,
             args: serde_json::from_str(&args)?,
+            jvm_args_source,
+            jvm_args: serde_json::from_str(&jvm_args)?,
             current_run,
         })
     }
 
-    pub fn configure(&self, id: &str, args: Option<&[String]>) -> Result<()> {
-        if self.0.lock().unwrap().execute(
-            "UPDATE configs SET args=? WHERE id=?",
+    pub fn configure(&self, id: &str, kind: ArgumentKind, args: Option<&[String]>) -> Result<()> {
+        let db = self.0.lock().unwrap();
+        if kind == ArgumentKind::Jvm {
+            let project_kind: String = db
+                .query_row(
+                    "SELECT p.kind FROM configs c JOIN projects p ON p.id=c.project_id WHERE c.id=?",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or(Fault("NOT_FOUND", "配置不存在".into()))?;
+            kind.check_project_kind(&project_kind)?;
+        }
+        if db.execute(
+            &format!("UPDATE configs SET {}=? WHERE id=?", kind.column()),
             params![args.map(serde_json::to_string).transpose()?, id],
         )? == 0
         {
@@ -227,6 +275,12 @@ impl Store {
 
     pub fn run(&self, id: &str) -> Result<Run> {
         Ok(self
+            .find_run(id)?
+            .ok_or(Fault("NOT_FOUND", "运行记录不存在".into()))?)
+    }
+
+    pub fn find_run(&self, id: &str) -> Result<Option<Run>> {
+        Ok(self
             .0
             .lock()
             .unwrap()
@@ -235,8 +289,18 @@ impl Store {
                 [id],
                 read_run,
             )
-            .optional()?
-            .ok_or(Fault("NOT_FOUND", "运行记录不存在".into()))?)
+            .optional()?)
+    }
+
+    pub fn delete_run(&self, config_id: &str, run_id: &str) -> Result<()> {
+        if self.0.lock().unwrap().execute(
+            "DELETE FROM runs WHERE id=? AND config_id=? AND status IN ('exited','failed')",
+            params![run_id, config_id],
+        )? != 1
+        {
+            return Err(Fault("STALE_RUN", "运行记录已变更，请刷新后重试".into()).into());
+        }
+        Ok(())
     }
 
     pub fn history(&self, config_id: &str) -> Result<Vec<Run>> {
@@ -426,45 +490,65 @@ impl Store {
         Err(Fault("NOT_FOUND", "路径不属于已登记的项目".into()).into())
     }
 
-    pub fn project_args(&self, id: &str) -> Result<Option<Vec<String>>> {
+    pub fn project_args(&self, id: &str, kind: ArgumentKind) -> Result<Option<Vec<String>>> {
         let db = self.0.lock().unwrap();
-        let value: Option<String> = db
-            .query_row("SELECT args FROM projects WHERE id=?", [id], |r| r.get(0))
+        let (project_kind, value): (String, Option<String>) = db
+            .query_row(
+                &format!("SELECT kind,{} FROM projects WHERE id=?", kind.column()),
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()?
             .ok_or(Fault("NOT_FOUND", "项目不存在".into()))?;
+        kind.check_project_kind(&project_kind)?;
         Ok(value.as_deref().map(serde_json::from_str).transpose()?)
     }
 
-    pub fn set_project_args(&self, id: &str, args: Option<&[String]>) -> Result<()> {
+    pub fn set_project_args(
+        &self,
+        id: &str,
+        kind: ArgumentKind,
+        args: Option<&[String]>,
+    ) -> Result<()> {
         let args = args.map(serde_json::to_string).transpose()?;
-        if self
-            .0
-            .lock()
-            .unwrap()
-            .execute("UPDATE projects SET args=? WHERE id=?", params![args, id])?
-            == 0
+        let db = self.0.lock().unwrap();
+        if kind == ArgumentKind::Jvm {
+            let project_kind: String = db
+                .query_row("SELECT kind FROM projects WHERE id=?", [id], |r| r.get(0))
+                .optional()?
+                .ok_or(Fault("NOT_FOUND", "项目不存在".into()))?;
+            kind.check_project_kind(&project_kind)?;
+        }
+        if db.execute(
+            &format!("UPDATE projects SET {}=? WHERE id=?", kind.column()),
+            params![args, id],
+        )? == 0
         {
             return Err(Fault("NOT_FOUND", "项目不存在".into()).into());
         }
         Ok(())
     }
 
-    pub fn type_args(&self, kind: &str) -> Result<Vec<String>> {
+    pub fn type_args(&self, kind: &str) -> Result<Option<Vec<String>>> {
         let db = self.0.lock().unwrap();
         let value: Option<String> = db
             .query_row("SELECT args FROM defaults WHERE kind=?", [kind], |r| {
                 r.get(0)
             })
             .optional()?;
-        Ok(serde_json::from_str(value.as_deref().unwrap_or("[]"))?)
+        Ok(value.as_deref().map(serde_json::from_str).transpose()?)
     }
 
-    pub fn set_type_args(&self, kind: &str, args: &[String]) -> Result<()> {
-        self.0.lock().unwrap().execute(
-            "INSERT INTO defaults(kind,args) VALUES(?,?)
-                ON CONFLICT(kind) DO UPDATE SET args=excluded.args",
-            params![kind, serde_json::to_string(args)?],
-        )?;
+    pub fn set_type_args(&self, kind: &str, args: Option<&[String]>) -> Result<()> {
+        let db = self.0.lock().unwrap();
+        match args {
+            Some(args) => db.execute(
+                "INSERT INTO defaults(kind,args) VALUES(?,?)
+                    ON CONFLICT(kind) DO UPDATE SET args=excluded.args",
+                params![kind, serde_json::to_string(args)?],
+            )?,
+            None => db.execute("DELETE FROM defaults WHERE kind=?", [kind])?,
+        };
         Ok(())
     }
 }

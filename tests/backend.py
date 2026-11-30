@@ -87,7 +87,7 @@ class CargoIPC(unittest.TestCase):
         )
         return directory
 
-    def test_groups_discovery_and_mcp(self):
+    def test_groups_discovery_and_ai_queries(self):
         src = self.root / "sources"
         web = self.node_project(src / "web")
         self.node_project(src / "node_modules" / "discard")
@@ -118,6 +118,22 @@ class CargoIPC(unittest.TestCase):
         self.assertEqual(self.call("resolve_path", path=str(src))["groups"], [group])
         self.assertEqual(self.rpc("resolve_path", path=str(self.runtime))["error"]["code"], "NOT_FOUND")
         self.call("configure", config_id=api["id"], args=["private-test-value"])
+        cli = os.getenv("QUAKER_TEST_CLI_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quakerd"
+        cli_env = dict(os.environ, XDG_RUNTIME_DIR=str(self.runtime))
+        for command, expected in (
+            (["resolve-path", lookup_path], ctx),
+            (["group-projects", gid], team),
+            (["check"], {"registered_projects": 2}),
+        ):
+            proc = subprocess.run([cli, *command], env=cli_env, text=True, capture_output=True, timeout=15, check=True)
+            self.assertEqual(proc.stderr, "")
+            self.assertNotIn("private-test-value", proc.stdout)
+            self.assertEqual(json.loads(proc.stdout), expected)
+        missing = subprocess.run([cli, "resolve-path", str(self.runtime)], env=cli_env, text=True,
+                                 capture_output=True, timeout=15)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertEqual(missing.stdout, "")
+        self.assertIn("NOT_FOUND", missing.stderr)
         binary = os.getenv("QUAKER_TEST_MCP_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quakerd"
         messages = [
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {},
@@ -171,6 +187,42 @@ class CargoIPC(unittest.TestCase):
         self.assertEqual([c["bin"] for c in configs], ["app.Server", "app.Tool"])
         self.assertEqual(configs[0]["project_id"], configs[1]["project_id"])
 
+    def test_maven_jvm_settings_inheritance(self):
+        module = self.root / "maven module"
+        module.mkdir()
+        (module / "pom.xml").write_text("""<project><modelVersion>4.0.0</modelVersion>
+            <groupId>quaker.test</groupId><artifactId>module</artifactId><version>1</version>
+            <properties><start-class>app.Main</start-class></properties></project>""")
+        config, = self.call("import", path=str(module))
+        project = config["project_id"]
+        entry = config["id"]
+        self.call("type_configure", kind="maven", args=["--app=global"])
+        self.call("type_configure", kind="maven", argument_kind="jvm", args=["-Xmx512m"])
+        self.assertEqual(self.call("type_settings", kind="maven", argument_kind="jvm")["args"], ["-Xmx512m"])
+        scoped = self.call("list")[0]
+        self.assertEqual((scoped["args"], scoped["jvm_args"], scoped["jvm_args_source"]),
+                         (["--app=global"], ["-Xmx512m"], "type"))
+
+        self.call("project_configure", project_id=project, argument_kind="jvm", args=["-Xmx768m"])
+        self.assertEqual(self.call("project_settings", project_id=project, argument_kind="jvm")["args"], ["-Xmx768m"])
+        scoped = self.call("configure", config_id=entry, argument_kind="jvm", args=[])
+        self.assertEqual((scoped["jvm_args"], scoped["jvm_args_source"]), ([], "target"))
+        invalid = self.rpc("configure", config_id=entry, argument_kind="jvm", args=["--add-opens"])
+        self.assertEqual(invalid["error"]["code"], "INVALID")
+        self.assertEqual(self.call("list")[0], scoped)
+        self.assertEqual(self.rpc("type_settings", kind="cargo", argument_kind="jvm")["error"]["code"], "INVALID")
+
+        self.end_daemon(self.daemon)
+        self.launch_daemon()
+        self.assertEqual(self.call("list")[0], scoped)
+        scoped = self.call("configure", config_id=entry, argument_kind="jvm", args=None)
+        self.assertEqual((scoped["jvm_args"], scoped["jvm_args_source"]), (["-Xmx768m"], "project"))
+        self.call("project_configure", project_id=project, argument_kind="jvm", args=None)
+        self.call("type_configure", kind="maven", argument_kind="jvm", args=None)
+        scoped = self.call("list")[0]
+        self.assertEqual((scoped["args"], scoped["jvm_args"], scoped["jvm_args_source"]),
+                         (["--app=global"], [], "default"))
+
     def test_frontend_workspaces(self):
         root = self.root / "frontend"
         member = self.node_project(root / "apps" / "web", {"dev:test": "node server.js", "preview": "node server.js", "build": "echo build"})
@@ -215,16 +267,15 @@ public class Boot {
         var ctx = SpringApplication.run(Boot.class, args);
         System.out.println(String.join("|", Shared.hello(), ctx.getEnvironment().getActiveProfiles()[0],
               args[0], System.getenv("QUAKER_APP_ENV"), System.getProperty("q.flag"),
+              String.valueOf(Object.class.getModule().isOpen("java.util.regex", Boot.class.getModule())),
               String.valueOf(Object.class.getModule().isOpen("java.lang", Boot.class.getModule()))));
         Thread.sleep(120000);
     }
 }""")
-        home = self.root / "config/jdock"
+        home = self.root / "config/quaker"
         home.mkdir(parents=True)
-        (home / "config.toml").write_text(f"""[global]
+        (home / "maven.toml").write_text(f"""[global]
 profile = "dev"
-jvm_args = ["-Dq.flag=jvm"]
-app_args = ["two words"]
 [programs."{app}"]
 profile = "test"
 [programs."{app}".env]
@@ -234,15 +285,19 @@ QUAKER_APP_ENV = "from module"
         self.assertEqual((cfg["kind"], cfg["bin"], cfg["root"]), ("maven", "example.Boot", str(root)))
         self.assertEqual(self.call("import", path=str(app)), [cfg])
         self.assertEqual(self.call("group", group_id=self.call("scan_group", path=str(root))["id"])["projects"][0]["id"], cfg["project_id"])
+        self.call("type_configure", kind="maven", args=["two words"])
+        self.call("project_configure", project_id=cfg["project_id"], argument_kind="jvm",
+                  args=["-Dq.flag=jvm value", "--add-opens", "java.base/java.util.regex=ALL-UNNAMED"])
         run = self.call("start", config_id=cfg["id"])
         self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", f"quaker-{run['id']}.service"],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        expected = "shared|test|two words|from module|jvm value|true|true"
         for _ in range(100):
             text = self.call("logs", run_id=run["id"], stream="stdout")["text"]
-            if "shared|test|two words|from module|jvm|true" in text:
+            if expected in text:
                 break
             time.sleep(.1)
-        self.assertIn("shared|test|two words|from module|jvm|true", text + self.call("logs", run_id=run["id"], stream="stderr")["text"])
+        self.assertIn(expected, text + self.call("logs", run_id=run["id"], stream="stderr")["text"])
         self.assertEqual(self.call("stop", config_id=cfg["id"], run_id=run["id"])["status"], "exited")
         (lib / "src/main/java/example/Shared.java").write_text("invalid java")
         self.assertEqual(self.rpc("start", config_id=cfg["id"])["error"]["code"], "BUILD_FAILED")
@@ -271,6 +326,12 @@ QUAKER_APP_ENV = "from module"
         self.assertEqual(restored["args_source"], "project")
         self.call("project_configure", project_id=project, args=None)
         self.assertTrue(all(c["args"] == ["updated"] and c["args_source"] == "type" for c in self.call("list")))
+        self.assertEqual(self.call("type_configure", kind="cargo", args=[]),
+                         {"kind": "cargo", "args": [], "configured": True})
+        self.assertTrue(all(c["args"] == [] and c["args_source"] == "type" for c in self.call("list")))
+        self.call("type_configure", kind="cargo", args=None)
+        self.assertEqual(self.call("type_settings", kind="cargo"), {"kind": "cargo", "args": [], "configured": False})
+        self.assertTrue(all(c["args"] == [] and c["args_source"] == "default" for c in self.call("list")))
         self.assertEqual(self.rpc("project_configure", project_id=project, args=["\x00"])["error"]["code"], "INVALID")
 
     def test_migrates_existing_cargo_history(self):
@@ -313,7 +374,69 @@ QUAKER_APP_ENV = "from module"
                 break
             time.sleep(.04)
         self.assertIn(json.dumps(args, separators=(",", ":")), output)
+        self.assertEqual(self.rpc("delete_run", config_id=cid, run_id=run["id"])["error"]["code"], "BUSY")
+        self.assertEqual(self.call("runs", config_id=cid)[0]["status"], "running")
         self.assertEqual(self.call("stop", config_id=cid, run_id=run["id"])["status"], "exited")
+        self.assertFalse(self.call("delete_run", config_id=cid, run_id=run["id"])["cleanup_pending"])
+        self.assertEqual(self.call("runs", config_id=cid), [])
+
+    @unittest.skipUnless(os.getenv("QUAKER_TEST_SYSTEMD") == "1", "requires systemd user manager and npm")
+    def test_runtime_dashboard_tracks_child_listeners_and_resources(self):
+        web = self.node_project(self.root / "web", {"dev": "python3 listener.py"})
+        (web / "listener.py").write_text(
+            "import json, socket, time\n"
+            "tcp = socket.socket()\n"
+            "tcp.bind(('127.0.0.1', 0))\n"
+            "tcp.listen()\n"
+            "udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+            "udp.bind(('127.0.0.1', 0))\n"
+            "ports = [[tcp.getsockname()[1], 'TCP', '127.0.0.1'], [udp.getsockname()[1], 'UDP', '127.0.0.1']]\n"
+            "if socket.has_ipv6:\n"
+            "    try:\n"
+            "        tcp6 = socket.socket(socket.AF_INET6)\n"
+            "        tcp6.bind(('::1', 0))\n"
+            "        tcp6.listen()\n"
+            "        ports.append([tcp6.getsockname()[1], 'TCP', '::1'])\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "print(json.dumps(ports), flush=True)\n"
+            "time.sleep(90)\n"
+        )
+        cfg, = self.call("import", path=str(web))
+        self.assertEqual(self.call("runtime_dashboard")["instances"], [])
+        run = self.call("start", config_id=cfg["id"])
+        unit = f"quaker-{run['id']}.service"
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", unit],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def sample():
+            return self.call("runtime_dashboard")["instances"][0]
+
+        for _ in range(100):
+            output = self.call("logs", run_id=run["id"], stream="stdout")["text"]
+            if any(line.startswith("[[") for line in output.splitlines()):
+                break
+            time.sleep(.04)
+        ports = json.loads(next(line for line in output.splitlines() if line.startswith("[[")))
+        row = sample()
+        self.assertTrue(row["listeners_complete"], row)
+        self.assertCountEqual(row["listeners"], [
+            {"protocol": protocol, "port": port, "address": address}
+            for port, protocol, address in ports
+        ])
+        self.assertEqual((row["config_id"], row["run_id"], row["status"]), (cfg["id"], run["id"], "running"))
+        self.assertGreater(row["processes"], 1)
+        self.assertGreater(row["pid"], 0)
+        self.assertGreater(row["cpu_usec"], 0)
+        self.assertGreater(row["memory_bytes"], 0)
+        self.assertGreaterEqual(sample()["cpu_usec"], row["cpu_usec"])
+
+        before = self.call("runtime_dashboard")["interfaces"]["lo"]["rx"]
+        with socket.create_connection(("127.0.0.1", ports[0][0]), timeout=3):
+            pass
+        self.assertGreater(self.call("runtime_dashboard")["interfaces"]["lo"]["rx"], before)
+        self.call("stop", config_id=cfg["id"], run_id=run["id"])
+        self.assertEqual(self.call("runtime_dashboard")["instances"], [])
 
     def test_import_and_failed_build(self):
         self.assertEqual(self.call("list"), [])
@@ -329,6 +452,30 @@ QUAKER_APP_ENV = "from module"
         self.assertEqual(run["status"], "failed")
         self.assertIn("expected test failure", self.call("logs", run_id=run["id"], stream="build")["text"])
         self.assertIsNone(self.call("list")[0]["current_run"])
+        self.assertEqual(self.rpc("start", config_id=cfg["id"])["error"]["code"], "BUILD_FAILED")
+        other, _ = self.call("runs", config_id=cfg["id"])
+        foreign, = self.call("import", path=str(self.node_project(self.root / "web")))
+        self.assertEqual(self.rpc("delete_run", config_id=foreign["id"], run_id=run["id"])["error"]["code"], "NOT_FOUND")
+
+        state = self.root / "%n state" / "quaker"
+        runs = state / "runs"
+        staged = state / "pending-run-deletions"
+        previous_logs = (runs / run["id"] / "build").read_text()
+        self.assertEqual(self.call("delete_run", config_id=cfg["id"], run_id=run["id"]),
+                         {"run_id": run["id"], "cleanup_pending": False})
+        self.assertFalse((runs / run["id"]).exists())
+        self.assertEqual(self.rpc("logs", run_id=run["id"], stream="build")["error"]["code"], "NOT_FOUND")
+        self.assertEqual(self.rpc("delete_run", config_id=cfg["id"], run_id=run["id"])["error"]["code"], "NOT_FOUND")
+        self.assertEqual(self.call("runs", config_id=cfg["id"]), [other])
+
+        self.end_daemon(self.daemon)
+        # Exercise recovery on either side of the DB commit using real build output.
+        (runs / other["id"]).rename(staged / other["id"])
+        (staged / run["id"]).mkdir()
+        (staged / run["id"] / "build").write_text(previous_logs)
+        self.launch_daemon()
+        self.assertEqual(list(staged.iterdir()), [])
+        self.assertIn("expected test failure", self.call("logs", run_id=other["id"], stream="build")["text"])
 
     @unittest.skipUnless(os.getenv("QUAKER_TEST_SYSTEMD") == "1", "requires systemd user manager")
     def test_launch_quaker_from_its_own_manifest(self):
@@ -383,6 +530,7 @@ QUAKER_APP_ENV = "from module"
         subprocess.run(["systemctl", "--user", "stop", unit], check=True)
         subprocess.run(["systemd-run", "--user", "--quiet", "--unit", unit,
                         "--service-type=exec", "--", "/usr/bin/sleep", "60"], check=True)
+        self.assertEqual(self.call("runtime_dashboard")["instances"], [])
         reply = self.rpc("stop", config_id=cfg["id"], run_id=run["id"])
         self.assertEqual(reply["error"]["code"], "STALE_RUN")
         subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit], check=True)

@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title description">
+  <title id="title">Quaker — Inset Q</title>
+  <desc id="description">A centered navy Q with its diagonal tucked inside the circle, on a pale blue tile.</desc>
+  <defs>
+    <linearGradient id="surface" x1="45" y1="12" x2="211" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#f1f7ff"/>
+      <stop offset="1" stop-color="#c1d9fa"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#surface)"/>
+  <g fill="none" stroke="#1d4079" stroke-width="26" stroke-linecap="round">
+    <circle cx="128" cy="128" r="62"/>
+    <path d="M138 141l30 31"/>
+  </g>
+</svg>

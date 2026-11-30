@@ -1,0 +1,1896 @@
+mod font_picker;
+
+pub(super) use font_picker::TerminalFontPicker;
+
+use std::{
+    env, fs,
+    io::{ErrorKind, Write},
+    ops::RangeInclusive,
+    path::PathBuf,
+    process::Command,
+    rc::Rc,
+};
+
+use anyhow::{Context as _, Result, ensure};
+use gpui::{
+    Context, Entity, Focusable, KeyDownEvent, SharedString, Subscription, TextSystem, Window, div,
+    font, prelude::*, px, rgb,
+};
+use quaker_backend::{
+    ArgumentKind,
+    cli::{Check, SKILL},
+};
+
+use super::{
+    EditorScope, JVM_ARGUMENTS_HINT, NotificationKind, QuakerApp, argument_kind_bar,
+    argument_source_label,
+};
+use crate::{
+    components::{
+        icon_button, key_hint, kind_badge, primary_button, save_button, secondary_button,
+        segmented_bar, segmented_tab, spinning_secondary_button, status_badge, svg_icon,
+        toggle_switch,
+    },
+    input::TextInput,
+    motion::{
+        DURATION_FAST, animated_bool, animated_collapse, animated_enter, ease_out_cubic,
+        env_reduce_motion, lerp_color, lerp_px, set_reduced, spinning_icon,
+    },
+    state::{self, AppearancePreferences},
+    theme::{
+        ACCENT, BACKGROUND, BORDER_SUBTLE, CONSOLE_BG, DANGER, MUTED, PANEL, SUBTLE_TEXT, SUCCESS,
+        SUCCESS_BRIGHT, SURFACE, TEXT, WARNING, kind_label, ui_length, with_opacity,
+    },
+    update::{self, Check as UpdateCheck},
+};
+
+const SKILL_INSTALL_KEY: &str = "settings:skill-install";
+
+fn install_project_skill() -> Result<PathBuf> {
+    let directory = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .context("无法定位主目录")?
+        .join(".agents/skills/quaker-projects");
+    let path = directory.join("SKILL.md");
+    fs::create_dir_all(&directory).with_context(|| format!("无法创建 {}", directory.display()))?;
+    let mut staged = tempfile::NamedTempFile::new_in(&directory)?;
+    staged.write_all(SKILL.as_bytes())?;
+    match staged.persist_noclobber(&path) {
+        Ok(_) => Ok(path),
+        Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
+            let existing = fs::symlink_metadata(&path)?;
+            ensure!(
+                existing.is_file()
+                    && existing.len() == SKILL.len() as u64
+                    && fs::read(&path)? == SKILL.as_bytes(),
+                "{} 已有其他内容，请先备份并移走现有文件",
+                path.display(),
+            );
+            Ok(path)
+        }
+        Err(error) => Err(error).with_context(|| format!("无法写入 {}", path.display())),
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum SettingsTab {
+    Appearance,
+    TypeDefaults,
+    RuntimeLogs,
+    Ai,
+    Diagnostics,
+    Updates,
+}
+
+impl SettingsTab {
+    pub(super) const NAVIGATION: [(Self, &'static str, &'static str); 6] = [
+        (Self::Appearance, "icons/layers.svg", "外观与交互"),
+        (Self::TypeDefaults, "icons/sliders.svg", "全局启动参数"),
+        (Self::RuntimeLogs, "icons/terminal.svg", "运行与日志"),
+        (Self::Ai, "icons/box.svg", "AI 接入"),
+        (Self::Diagnostics, "icons/settings.svg", "后台与诊断"),
+        (Self::Updates, "icons/refresh.svg", "软件更新"),
+    ];
+}
+
+pub(super) enum UpdateState {
+    Idle,
+    Checking,
+    Checked(UpdateCheck),
+    Installing,
+    Installed(String),
+    Error(String),
+}
+
+#[derive(Clone, Copy)]
+enum AppearanceNumber {
+    Zoom,
+    UiFont,
+    TerminalFont,
+}
+
+impl AppearanceNumber {
+    const ALL: [Self; 3] = [Self::Zoom, Self::UiFont, Self::TerminalFont];
+
+    fn details(self) -> (&'static str, &'static str, RangeInclusive<u16>, u16) {
+        match self {
+            Self::Zoom => ("界面缩放", "%", AppearancePreferences::ZOOM_RANGE, 5),
+            Self::UiFont => (
+                "界面字体大小",
+                "px",
+                AppearancePreferences::UI_FONT_RANGE,
+                1,
+            ),
+            Self::TerminalFont => (
+                "终端字体大小",
+                "px",
+                AppearancePreferences::TERMINAL_FONT_RANGE,
+                1,
+            ),
+        }
+    }
+
+    fn value(self, appearance: &AppearancePreferences) -> u16 {
+        match self {
+            Self::Zoom => appearance.zoom_percent,
+            Self::UiFont => appearance.ui_font_size,
+            Self::TerminalFont => appearance.terminal_font_size,
+        }
+    }
+
+    fn set_value(self, appearance: &mut AppearancePreferences, value: u16) {
+        match self {
+            Self::Zoom => appearance.zoom_percent = value,
+            Self::UiFont => appearance.ui_font_size = value,
+            Self::TerminalFont => appearance.terminal_font_size = value,
+        }
+    }
+}
+
+pub(super) struct AppearanceInputs {
+    fields: [Entity<TextInput>; 3],
+    _blur_subscriptions: [Subscription; 3],
+}
+
+impl AppearanceInputs {
+    pub(super) fn new(
+        appearance: &AppearancePreferences,
+        window: &mut Window,
+        cx: &mut Context<QuakerApp>,
+    ) -> Self {
+        let fields = AppearanceNumber::ALL.map(|setting| {
+            let value = setting.value(appearance).to_string();
+            cx.new(|cx| TextInput::new(cx, &value, ""))
+        });
+        let blur_subscriptions = AppearanceNumber::ALL.map(|setting| {
+            let focus = fields[setting as usize].read(cx).focus_handle(cx);
+            cx.on_blur(&focus, window, move |_, window, cx| {
+                // GPUI delivers focus changes while drawing, before it can schedule another frame.
+                cx.defer_in(window, move |app, _, cx| {
+                    app.apply_appearance_number(setting, cx);
+                });
+            })
+        });
+        Self {
+            fields,
+            _blur_subscriptions: blur_subscriptions,
+        }
+    }
+
+    fn field(&self, setting: AppearanceNumber) -> &Entity<TextInput> {
+        &self.fields[setting as usize]
+    }
+
+    fn set_text(&self, setting: AppearanceNumber, value: u16, cx: &mut Context<QuakerApp>) {
+        self.field(setting)
+            .update(cx, |input, cx| input.set_text(&value.to_string(), cx));
+    }
+}
+
+pub(super) fn matching_font(text_system: &TextSystem, name: &str) -> Option<String> {
+    let family = text_system
+        .all_font_names()
+        .into_iter()
+        .find(|family| family.eq_ignore_ascii_case(name))?;
+    font_is_available(text_system, &family).then_some(family)
+}
+
+fn font_is_available(text_system: &TextSystem, family: &str) -> bool {
+    // GPUI includes fallback names in the list even when their fonts are missing.
+    let requested = font(family.to_owned());
+    text_system
+        .get_font_for_id(text_system.resolve_font(&requested))
+        .is_some_and(|resolved| resolved.family == requested.family)
+}
+
+pub(super) fn default_terminal_font(fonts: &[String]) -> SharedString {
+    [
+        "DejaVu Sans Mono",
+        "Liberation Mono",
+        "Noto Sans Mono",
+        "JetBrains Mono",
+        "Lilex",
+    ]
+    .into_iter()
+    .find(|family| fonts.iter().any(|available| available == family))
+    .unwrap_or("monospace")
+    .into()
+}
+
+impl QuakerApp {
+    pub(super) fn select_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.settings_tab = tab;
+        self.terminal_font_picker.close();
+        self.settings_feedback = None;
+        if tab == SettingsTab::TypeDefaults {
+            self.ensure_settings_type_editor(cx);
+        }
+        cx.notify();
+    }
+
+    fn copy_setting(&mut self, text: String, message: &'static str, cx: &mut Context<Self>) {
+        self.settings_feedback = Some((NotificationKind::Info, message.into()));
+        self.copy_text(text, message, cx);
+    }
+
+    fn save_preferences(&mut self, cx: &mut Context<Self>) {
+        self.settings_feedback = match self.write_ui_state() {
+            Ok(()) => None,
+            Err(error) => {
+                let message = format!("偏好已在当前窗口生效，保存失败：{error}");
+                self.push_notification(NotificationKind::Error, message.clone());
+                Some((NotificationKind::Error, message))
+            }
+        };
+        cx.notify();
+    }
+
+    fn apply_appearance_number(&mut self, setting: AppearanceNumber, cx: &mut Context<Self>) {
+        let current = setting.value(&self.appearance);
+        let text = self.appearance_inputs.field(setting).read(cx).text();
+        if text == current.to_string() {
+            return;
+        }
+        let (label, unit, range, _) = setting.details();
+        let value = text
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|value| range.contains(value));
+        if let Some(value) = value {
+            self.save_appearance_number(setting, value, cx);
+        } else {
+            self.appearance_inputs.set_text(setting, current, cx);
+            self.settings_feedback = Some((
+                NotificationKind::Error,
+                format!(
+                    "{label}请输入 {}–{} {unit} 范围内的整数。",
+                    range.start(),
+                    range.end(),
+                ),
+            ));
+            cx.notify();
+        }
+    }
+
+    fn save_appearance_number(
+        &mut self,
+        setting: AppearanceNumber,
+        value: u16,
+        cx: &mut Context<Self>,
+    ) {
+        self.appearance_inputs.set_text(setting, value, cx);
+        setting.set_value(&mut self.appearance, value);
+        self.save_preferences(cx);
+    }
+
+    fn step_appearance_number(
+        &mut self,
+        setting: AppearanceNumber,
+        increase: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (_, _, range, step) = setting.details();
+        let text = self.appearance_inputs.field(setting).read(cx).text();
+        let current = text
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|value| range.contains(value))
+            .unwrap_or_else(|| setting.value(&self.appearance));
+        let value = if increase {
+            current.saturating_add(step).min(*range.end())
+        } else {
+            current.saturating_sub(step).max(*range.start())
+        };
+        self.save_appearance_number(setting, value, cx);
+    }
+
+    fn render_appearance_number(
+        &self,
+        setting: AppearanceNumber,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let (label, unit, range, _) = setting.details();
+        let value = setting.value(&self.appearance);
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(secondary_button(
+                        ("appearance-decrease", setting as usize),
+                        None,
+                        "−".into(),
+                        value > *range.start(),
+                        cx.listener(move |this, _, _, cx| {
+                            this.step_appearance_number(setting, false, cx)
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .w(ui_length(54.))
+                            .overflow_hidden()
+                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                if event.keystroke.key == "enter" {
+                                    this.apply_appearance_number(setting, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .child(self.appearance_inputs.field(setting).clone()),
+                    )
+                    .child(
+                        div()
+                            .w(ui_length(14.))
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(unit),
+                    )
+                    .child(secondary_button(
+                        ("appearance-increase", setting as usize),
+                        None,
+                        "+".into(),
+                        value < *range.end(),
+                        cx.listener(move |this, _, _, cx| {
+                            this.step_appearance_number(setting, true, cx)
+                        }),
+                    )),
+            )
+    }
+
+    fn render_display_preferences(&self, cx: &mut Context<Self>) -> gpui::Div {
+        settings_card("缩放与字体")
+            .children(
+                AppearanceNumber::ALL.map(|setting| self.render_appearance_number(setting, cx)),
+            )
+            .child(settings_detail("输入整数后按 Enter 或离开输入框保存。"))
+            .child(self.render_terminal_font_picker(cx))
+            .child(div().flex().child(secondary_button(
+                "reset-display-preferences",
+                None,
+                "恢复默认".into(),
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.appearance = AppearancePreferences::default();
+                    for setting in AppearanceNumber::ALL {
+                        this.appearance_inputs.set_text(
+                            setting,
+                            setting.value(&this.appearance),
+                            cx,
+                        );
+                    }
+                    this.terminal_font_picker.close();
+                    this.save_preferences(cx);
+                }),
+            )))
+    }
+
+    fn check_cli(&mut self, executable: PathBuf, cx: &mut Context<Self>) {
+        const KEY: &str = "settings:cli-check";
+        if !self.pending.insert(KEY.into()) {
+            return;
+        }
+        self.cli_check = None;
+        self.settings_feedback = None;
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let output = Command::new(executable)
+                .arg("check")
+                .output()
+                .map_err(|error| format!("无法运行 Quaker CLI：{error}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(if stderr.trim().is_empty() {
+                    format!("Quaker CLI 退出：{}", output.status)
+                } else {
+                    stderr.trim().to_owned()
+                });
+            }
+            serde_json::from_slice::<Check>(&output.stdout)
+                .map_err(|error| format!("CLI 返回了无效的检查结果：{error}"))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.pending.remove(KEY);
+                this.cli_check = Some(result);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn install_skill(&mut self, cx: &mut Context<Self>) {
+        if !self.pending.insert(SKILL_INSTALL_KEY.into()) {
+            return;
+        }
+        self.settings_feedback = None;
+        cx.notify();
+        let task = cx.background_executor().spawn(async { install_project_skill() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.pending.remove(SKILL_INSTALL_KEY);
+                this.settings_feedback = Some(match result {
+                    Ok(path) => (
+                        NotificationKind::Info,
+                        format!("Skill 已安装到 {}", path.display()),
+                    ),
+                    Err(error) => (
+                        NotificationKind::Error,
+                        format!("安装 Skill 失败：{error:#}"),
+                    ),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn check_for_update(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Installing | UpdateState::Installed(_)
+        ) {
+            return;
+        }
+        self.update_state = UpdateState::Checking;
+        cx.notify();
+        let task = cx.background_executor().spawn(async { update::check() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.update_state = match result {
+                    Ok(result) => UpdateState::Checked(result),
+                    Err(error) => UpdateState::Error(format!("检查更新失败：{error:#}")),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        let UpdateState::Checked(UpdateCheck::Available(release)) = &self.update_state else {
+            return;
+        };
+        let release = release.clone();
+        self.update_state = UpdateState::Installing;
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            release.install()?;
+            Ok::<_, anyhow::Error>(release.version.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.update_state = match result {
+                    Ok(version) => UpdateState::Installed(version),
+                    Err(error) => UpdateState::Error(format!("安装更新失败：{error:#}")),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn render_settings_updates(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let install_hint = update::manual_install_hint();
+        let checking = matches!(self.update_state, UpdateState::Checking);
+        let installing = matches!(self.update_state, UpdateState::Installing);
+        let installed = matches!(self.update_state, UpdateState::Installed(_));
+        let available = matches!(
+            self.update_state,
+            UpdateState::Checked(UpdateCheck::Available(_))
+        );
+        let status = match &self.update_state {
+            UpdateState::Idle | UpdateState::Checking => None,
+            UpdateState::Checked(UpdateCheck::NoRelease) => Some("GitHub 暂无正式发行版。".into()),
+            UpdateState::Checked(UpdateCheck::Current) => {
+                Some("GitHub 暂无比当前版本更新的正式发行版。".into())
+            }
+            UpdateState::Checked(UpdateCheck::Unavailable(version)) => {
+                Some(format!("已发布 {version}，当前架构暂无可校验的安装包。"))
+            }
+            UpdateState::Checked(UpdateCheck::Available(release)) => {
+                Some(format!("发现新版本 {}。", release.version))
+            }
+            UpdateState::Installing => Some("正在下载、校验并安装，请保持 Quaker 打开。".into()),
+            UpdateState::Installed(version) => Some(format!(
+                "已安装 {version}。保存当前编辑后，退出并重新打开 Quaker。正在运行的后台会在下次启动时载入新版。"
+            )),
+            UpdateState::Error(message) => Some(message.clone()),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(settings_page_header(
+                "软件更新",
+                "从 GitHub Releases 获取正式版本。",
+                None,
+            ))
+            .child(
+                settings_card("版本信息")
+                    .child(kv_row(
+                        "当前运行版本",
+                        concat!("Quaker ", env!("CARGO_PKG_VERSION")),
+                    ))
+                    .when_some(install_hint, |card, hint| {
+                        card.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(hint),
+                        )
+                    })
+                    .child(animated_collapse(
+                        "settings-update-status-collapse",
+                        status.is_some(),
+                        DURATION_FAST,
+                        div()
+                            .text_sm()
+                            .text_color(rgb(
+                                if matches!(self.update_state, UpdateState::Error(_)) {
+                                    DANGER
+                                } else {
+                                    TEXT
+                                },
+                            ))
+                            .child(status.unwrap_or_default()),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(spinning_secondary_button(
+                                "settings-check-update",
+                                "icons/refresh.svg",
+                                if checking {
+                                    "正在检查…"
+                                } else {
+                                    "检查更新"
+                                }
+                                .into(),
+                                !checking && !installing && !installed,
+                                checking,
+                                cx.listener(|this, _, _, cx| this.check_for_update(cx)),
+                            ))
+                            .when(install_hint.is_none() && available, |actions| {
+                                let on_install = Rc::new(cx.listener(|this, _, _, cx| {
+                                    this.install_update(cx);
+                                }));
+                                actions.child(animated_enter(
+                                    "settings-install-btn-enter",
+                                    DURATION_FAST,
+                                    ease_out_cubic,
+                                    move |delta| {
+                                        let on_install = Rc::clone(&on_install);
+                                        div()
+                                            .opacity(delta)
+                                            .child(secondary_button(
+                                                "settings-install-update",
+                                                None,
+                                                "下载并安装".into(),
+                                                true,
+                                                move |e, w, cx| on_install(e, w, cx),
+                                            ))
+                                            .into_any_element()
+                                    },
+                                ))
+                            })
+                            .child(secondary_button(
+                                "settings-open-releases",
+                                None,
+                                "查看 GitHub 发行版".into(),
+                                true,
+                                |_, _, cx| cx.open_url(update::RELEASES_PAGE),
+                            )),
+                    ),
+            )
+    }
+
+    pub(super) fn render_settings_appearance(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let forced_motion = env_reduce_motion();
+        let collapsed_groups = self.collapsed_groups.len();
+        let collapsed_projects = self.collapsed_projects.len();
+        let has_collapsed = collapsed_groups > 0 || collapsed_projects > 0;
+        let has_tree_nodes = !self.groups.is_empty() || !self.projects.is_empty();
+        let tree_summary = if !has_tree_nodes {
+            "当前工作区暂无项目组或项目。".to_string()
+        } else if has_collapsed {
+            format!("当前已折叠 {collapsed_groups} 个项目组、{collapsed_projects} 个项目。")
+        } else {
+            "当前所有项目组与项目均已展开。".to_string()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(settings_page_header(
+                "外观与交互",
+                "管理缩放、字体、窗口行为与界面动效。",
+                None,
+            ))
+            .child(self.render_display_preferences(cx))
+            .child(settings_card("窗口行为").child(settings_toggle_row(
+                "toggle-prefer-tray",
+                "关闭弹窗中优先显示「收起到托盘」",
+                "开启时突出显示「收起到托盘」，关闭时突出显示「退出 Quaker」。",
+                self.prefer_tray,
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.prefer_tray = !this.prefer_tray;
+                    this.save_preferences(cx);
+                }),
+            )))
+            .child(
+                settings_card("动画与无障碍")
+                    .when(forced_motion, |card| {
+                        card.child(settings_notice_banner(
+                            false,
+                            "已通过环境变量 QUAKER_REDUCE_MOTION 强制开启减弱动画。",
+                        ))
+                    })
+                    .child(settings_toggle_row(
+                        "toggle-reduce-motion",
+                        "减弱界面动画",
+                        "关闭连续脉冲与滑动过渡，界面状态切换即时响应。",
+                        forced_motion || self.reduce_motion,
+                        !forced_motion,
+                        cx.listener(|this, _, _, cx| {
+                            this.reduce_motion = !this.reduce_motion;
+                            set_reduced(cx, this.reduce_motion);
+                            this.save_preferences(cx);
+                        }),
+                    )),
+            )
+            .child(
+                settings_card("项目树显示").child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .py_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(ui_length(13.))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgb(TEXT))
+                                        .child("侧栏折叠状态"),
+                                )
+                                .child(div().text_xs().text_color(rgb(MUTED)).child(tree_summary)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(secondary_button(
+                                    "settings-expand-all-tree",
+                                    Some("icons/expand-all.svg"),
+                                    "全部展开".into(),
+                                    has_collapsed,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.expand_all_tree(cx);
+                                        this.settings_feedback = Some((
+                                            NotificationKind::Info,
+                                            "已展开所有项目组与项目".into(),
+                                        ));
+                                    }),
+                                ))
+                                .child(secondary_button(
+                                    "settings-collapse-all-tree",
+                                    Some("icons/collapse-all.svg"),
+                                    "全部折叠".into(),
+                                    has_tree_nodes,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.collapse_all_tree(cx);
+                                        this.settings_feedback = Some((
+                                            NotificationKind::Info,
+                                            "已折叠所有项目组与项目".into(),
+                                        ));
+                                    }),
+                                )),
+                        ),
+                ),
+            )
+            .child(
+                settings_card("键盘导航参考").child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_x_6()
+                        .gap_y_2p5()
+                        .child(key_hint("↑ / ↓", "移动项目树焦点"))
+                        .child(key_hint("← / →", "折叠或展开节点"))
+                        .child(key_hint("Enter", "打开项目或入口"))
+                        .child(key_hint("Space", "多选模式勾选项目"))
+                        .child(key_hint("Tab / Shift+Tab", "切换界面焦点"))
+                        .child(key_hint("Esc", "关闭弹窗或退出多选")),
+                ),
+            )
+    }
+
+    pub(super) fn render_settings_type_defaults(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let kind = self.settings_kind.clone();
+        let is_jvm = self.settings_argument_kind == ArgumentKind::Jvm;
+        let key = self.settings_editor_key();
+        let loading = self.pending.contains(&format!("settings:{key}"));
+        let saving = self.pending.contains(&format!("configure:{key}"));
+        let draft = self.drafts.get(&key);
+        let inputs = draft.map(|draft| draft.inputs.clone()).unwrap_or_default();
+        let dirty = draft.is_some_and(|draft| draft.dirty);
+        let restoring = draft.is_some_and(|draft| draft.inherit);
+        let configured = self.scope_settings.get(&key).is_some_and(Option::is_some);
+        let legacy = self.legacy_type_settings.contains(&key);
+        let read_failed = draft.is_none()
+            && self.settings_feedback.as_ref().is_some_and(|(kind, _)| {
+                matches!(kind, NotificationKind::Error)
+            });
+
+        let badge = draft.map(|_| {
+            animated_bool(
+                "settings-dirty-badge-anim",
+                dirty,
+                DURATION_FAST,
+                ease_out_cubic,
+                move |t| {
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(lerp_color(
+                            rgb(BORDER_SUBTLE),
+                            with_opacity(WARNING, 0.35),
+                            t,
+                        ))
+                        .bg(lerp_color(
+                            rgb(SURFACE),
+                            with_opacity(WARNING, 0.16),
+                            t,
+                        ))
+                        .text_xs()
+                        .text_color(lerp_color(rgb(MUTED), rgb(WARNING), t))
+                        .child(if dirty {
+                            "未保存"
+                        } else if legacy {
+                            "旧版后台"
+                        } else if configured {
+                            "已覆盖"
+                        } else {
+                            "使用默认"
+                        })
+                        .into_any_element()
+                },
+            )
+            .into_any_element()
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(settings_page_header(
+                "全局启动参数",
+                "按项目类型配置默认参数，每行填写一个参数。优先级从高到低为启动入口、项目、类型默认。",
+                badge,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .bg(rgb(SURFACE))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .px_4()
+                            .py_3()
+                            .bg(rgb(PANEL))
+                            .border_b_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child({
+                                let kinds = ["maven", "cargo", "node"];
+                                let selected_idx = kinds
+                                    .iter()
+                                    .position(|item| *item == self.settings_kind)
+                                    .unwrap_or(0);
+                                segmented_bar(
+                                    "settings-kind-bar",
+                                    selected_idx,
+                                    BACKGROUND,
+                                    kinds
+                                        .into_iter()
+                                        .map(|item| {
+                                            segmented_tab(
+                                                SharedString::from(format!("settings-kind-{item}")),
+                                                kind_label(item),
+                                                self.settings_kind == item,
+                                                true,
+                                                26.,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.settings_kind = item.into();
+                                                    if item != "maven" {
+                                                        this.settings_argument_kind = ArgumentKind::App;
+                                                    }
+                                                    this.settings_feedback = None;
+                                                    this.ensure_settings_type_editor(cx);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .into_any_element()
+                                        })
+                                        .collect(),
+                                )
+                            })
+                            .when(kind == "maven", |row| {
+                                row.child(argument_kind_bar(
+                                    "settings-argument-kind-bar",
+                                    self.settings_argument_kind,
+                                    |this, kind, cx| {
+                                        this.settings_argument_kind = kind;
+                                        this.settings_feedback = None;
+                                        this.ensure_settings_type_editor(cx);
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ))
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(dirty, |row| {
+                                        let discard_key = key.clone();
+                                        let discard_kind = kind.clone();
+                                        let on_discard = Rc::new(cx.listener(move |this, _, _, cx| {
+                                            this.discard_draft_for(
+                                                &discard_key,
+                                                EditorScope::Type,
+                                                None,
+                                                discard_kind.clone(),
+                                                cx,
+                                            );
+                                        }));
+                                        row.child(animated_enter(
+                                            "settings-discard-enter",
+                                            DURATION_FAST,
+                                            ease_out_cubic,
+                                            move |delta| {
+                                                let on_discard = Rc::clone(&on_discard);
+                                                div()
+                                                    .opacity(delta)
+                                                    .child(secondary_button(
+                                                        "settings-discard-args",
+                                                        None,
+                                                        "放弃草稿".into(),
+                                                        !saving,
+                                                        move |event, window, cx| {
+                                                            on_discard(event, window, cx)
+                                                        },
+                                                    ))
+                                                    .into_any_element()
+                                            },
+                                        ))
+                                    })
+                                    .child({
+                                        let add_key = key.clone();
+                                        secondary_button(
+                                            "settings-add-arg",
+                                            Some("icons/plus.svg"),
+                                            "添加参数".into(),
+                                            !saving && draft.is_some(),
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.add_argument_for(&add_key, cx);
+                                            }),
+                                        )
+                                    })
+                                    .when(is_jvm, |row| {
+                                        let paste_key = key.clone();
+                                        row.child(secondary_button(
+                                            "settings-paste-jvm-arguments",
+                                            Some("icons/copy.svg"),
+                                            "批量粘贴".into(),
+                                            !saving && draft.is_some(),
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.paste_jvm_arguments(&paste_key, cx);
+                                            }),
+                                        ))
+                                    })
+                                    .child({
+                                        let clear_key = key.clone();
+                                        secondary_button(
+                                            "settings-empty-type-args",
+                                            None,
+                                            "使用空参数".into(),
+                                            !saving
+                                                && draft.is_some()
+                                                && (!configured || restoring || !inputs.is_empty()),
+                                            cx.listener(move |this, _, _, cx| {
+                                                if let Some(draft) = this.drafts.get_mut(&clear_key)
+                                                {
+                                                    draft.inputs.clear();
+                                                    draft.inherit = false;
+                                                    draft.dirty = true;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                    })
+                                    .when(configured && !legacy, |row| {
+                                        let reset_key = key.clone();
+                                        row.child(secondary_button(
+                                            "settings-reset-type-args",
+                                            None,
+                                            "恢复默认".into(),
+                                            !saving && !dirty,
+                                            cx.listener(move |this, _, _, cx| {
+                                                if let Some(draft) = this.drafts.get_mut(&reset_key)
+                                                {
+                                                    draft.inputs.clear();
+                                                    draft.inherit = true;
+                                                    draft.dirty = true;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                    })
+                                    .child({
+                                        let save_key = key.clone();
+                                        let save_kind = kind.clone();
+                                        save_button(
+                                            "settings-save-args",
+                                            dirty,
+                                            saving,
+                                            !saving && draft.is_some(),
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.save_editor_for(
+                                                    save_key.clone(),
+                                                    EditorScope::Type,
+                                                    None,
+                                                    None,
+                                                    save_kind.clone(),
+                                                    false,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p_4()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .when(is_jvm && !read_failed, |container| {
+                                container.child(settings_detail(JVM_ARGUMENTS_HINT))
+                            })
+                            .when(legacy, |container| {
+                                container.child(settings_detail(
+                                    "当前后台支持读取和保存应用参数。恢复类型默认值需要使用新版 Quaker 重启后台。",
+                                ))
+                            })
+                            .when(loading, |container| {
+                                container.child(
+                                    div()
+                                        .py_6()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_2()
+                                        .child(spinning_icon(
+                                            "settings-args-loading-spin",
+                                            true,
+                                            "icons/refresh.svg",
+                                            14.,
+                                            ACCENT,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(MUTED))
+                                                .child("正在读取类型默认参数…"),
+                                        ),
+                                )
+                            })
+                            .when(!loading, |container| {
+                                let kind_pane_id =
+                                    SharedString::from(format!("settings-kind-pane-{key}"));
+                                let list_el = Rc::new(std::cell::RefCell::new(Some(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .when(inputs.is_empty() && draft.is_some(), |list| {
+                                            list.child(
+                                                div()
+                                                    .p_4()
+                                                    .rounded_md()
+                                                    .bg(rgb(BACKGROUND))
+                                                    .border_1()
+                                                    .border_color(rgb(BORDER_SUBTLE))
+                                                    .text_xs()
+                                                    .text_color(rgb(MUTED))
+                                                    .child(if restoring {
+                                                        "保存后将移除该类型的参数覆盖，恢复为系统默认行为。"
+                                                    } else if dirty || configured {
+                                                        "当前配置为显式空参数列表。"
+                                                    } else if legacy {
+                                                        "当前类型没有应用参数。"
+                                                    } else if is_jvm {
+                                                        "暂无额外的 JVM 参数。"
+                                                    } else {
+                                                        "暂无类型默认应用参数。"
+                                                    }),
+                                            )
+                                        })
+                                        .when(draft.is_none(), |list| {
+                                            list.child(
+                                                div()
+                                                    .p_4()
+                                                    .rounded_md()
+                                                    .bg(rgb(BACKGROUND))
+                                                    .border_1()
+                                                    .border_color(rgb(BORDER_SUBTLE))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_3()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(MUTED))
+                                                            .child("类型参数暂未加载。"),
+                                                    )
+                                                    .child(secondary_button(
+                                                        "settings-retry-load-args",
+                                                        Some("icons/refresh.svg"),
+                                                        "重新读取".into(),
+                                                        self.client.is_some(),
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.settings_feedback = None;
+                                                            this.ensure_settings_type_editor(cx);
+                                                            cx.notify();
+                                                        }),
+                                                    )),
+                                            )
+                                        })
+                                        .children(inputs.iter().enumerate().map(|(index, input)| {
+                                            let remove_key = key.clone();
+                                            let row_id = ("settings-arg-row", input.entity_id());
+                                            let input_clone = input.clone();
+                                            let on_remove =
+                                                Rc::new(cx.listener(move |this, _, _, cx| {
+                                                    this.remove_argument_for(&remove_key, index, cx);
+                                                }));
+                                            animated_enter(
+                                                row_id,
+                                                DURATION_FAST,
+                                                ease_out_cubic,
+                                                move |delta| {
+                                                    let on_remove = Rc::clone(&on_remove);
+                                                    div()
+                                                        .opacity(delta)
+                                                        .mt(lerp_px(-4., 0., delta))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2p5()
+                                                        .child(
+                                                            div()
+                                                                .w(ui_length(26.))
+                                                                .text_right()
+                                                                .text_xs()
+                                                                .font_family("monospace")
+                                                                .text_color(rgb(SUBTLE_TEXT))
+                                                                .child(format!("{}", index + 1)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .child(input_clone.clone()),
+                                                        )
+                                                        .child(icon_button(
+                                                            SharedString::from(format!(
+                                                                "settings-remove-arg-{index}"
+                                                            )),
+                                                            "icons/x.svg",
+                                                            true,
+                                                            move |event, window, cx| {
+                                                                on_remove(event, window, cx)
+                                                            },
+                                                        ))
+                                                        .into_any_element()
+                                                },
+                                            )
+                                        }))
+                                        .into_any_element(),
+                                )));
+                                container.child(animated_enter(
+                                    kind_pane_id,
+                                    DURATION_FAST,
+                                    ease_out_cubic,
+                                    move |delta| {
+                                        let inner = list_el
+                                            .borrow_mut()
+                                            .take()
+                                            .unwrap_or_else(|| div().into_any_element());
+                                        div()
+                                            .opacity(delta)
+                                            .mt(lerp_px(4., 0., delta))
+                                            .child(inner)
+                                            .into_any_element()
+                                    },
+                                ))
+                            }),
+                    ),
+            )
+            .child(self.render_settings_args_source())
+    }
+
+    pub(super) fn render_settings_args_source(&self) -> gpui::Div {
+        let is_jvm = self.settings_argument_kind == ArgumentKind::Jvm;
+        let label = if is_jvm {
+            "当前选中入口的额外 JVM 参数"
+        } else {
+            "当前选中入口的应用参数"
+        };
+        let Some(config) = self.selected_config() else {
+            return settings_card(label).child(settings_detail(
+                "在主工作区选中启动入口后，这里会展示该入口最终生效的参数来源与参数列表。",
+            ));
+        };
+        if is_jvm && config.kind != "maven" {
+            return settings_card(label).child(settings_detail("请选择一个 Maven 启动入口。"));
+        }
+        let (args, source) = config.arguments(self.settings_argument_kind);
+        let card = settings_card(label).child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(kind_badge(&config.kind))
+                        .child(
+                            div()
+                                .text_size(ui_length(13.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(TEXT))
+                                .truncate()
+                                .child(config.name.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(rgb(BACKGROUND))
+                        .border_1()
+                        .border_color(rgb(BORDER_SUBTLE))
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(format!(
+                            "来源：{} · {} 个参数",
+                            argument_source_label(source),
+                            args.len()
+                        )),
+                ),
+        );
+        if args.is_empty() {
+            return card.child(settings_detail("当前入口在此分类下没有配置生效的参数。"));
+        }
+        card.child(
+            div()
+                .id("settings-effective-args-preview")
+                .max_h(ui_length(140.))
+                .overflow_y_scroll()
+                .p_3()
+                .rounded_md()
+                .bg(rgb(BACKGROUND))
+                .border_1()
+                .border_color(rgb(BORDER_SUBTLE))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(args.iter().enumerate().map(|(index, arg)| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(ui_length(22.))
+                                .text_right()
+                                .text_xs()
+                                .font_family("monospace")
+                                .text_color(rgb(SUBTLE_TEXT))
+                                .child(format!("{}", index + 1)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family("monospace")
+                                .text_xs()
+                                .text_color(rgb(TEXT))
+                                .child(arg.clone()),
+                        )
+                })),
+        )
+    }
+
+    pub(super) fn render_settings_runtime_logs(&self, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(settings_page_header(
+                "运行与日志",
+                "配置服务构建运行期间的状态同步频率与输出视图切换行为。",
+                None,
+            ))
+            .child(
+                settings_card("实时监控与输出切换")
+                    .child(settings_toggle_row(
+                        "toggle-auto-poll-logs",
+                        "自动刷新运行状态与日志",
+                        "构建或运行期间每 1.5 秒自动同步服务状态与当前日志流。",
+                        self.auto_poll_logs,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.auto_poll_logs = !this.auto_poll_logs;
+                            if this.auto_poll_logs {
+                                this.ensure_live_polling(cx);
+                            }
+                            this.save_preferences(cx);
+                        }),
+                    ))
+                    .child(div().h(px(1.)).bg(rgb(BORDER_SUBTLE)))
+                    .child(settings_toggle_row(
+                        "toggle-auto-switch-stdout",
+                        "运行后自动切换到标准输出",
+                        "当前选中入口由构建阶段进入运行状态时，自动从构建输出切到标准输出。",
+                        self.auto_switch_stdout,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.auto_switch_stdout = !this.auto_switch_stdout;
+                            this.save_preferences(cx);
+                        }),
+                    )),
+            )
+    }
+
+    pub(super) fn render_settings_ai(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let executable = std::env::current_exe();
+        let copy_path = executable
+            .as_ref()
+            .ok()
+            .and_then(|path| path.to_str())
+            .map(str::to_owned);
+        let executable_display = match &executable {
+            Ok(path) => path.display().to_string(),
+            Err(error) => format!("无法定位：{error}"),
+        };
+        let checking = self.pending.contains("settings:cli-check");
+        let installing = self.pending.contains(SKILL_INSTALL_KEY);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(settings_page_header(
+                "AI 接入",
+                "配置 quaker-projects Skill 与本地 CLI，使 AI 助手能够检索同组项目的源码目录与启动入口。",
+                None,
+            ))
+            .child(
+                settings_card("Quaker CLI 与连通性检查")
+                    .child(copyable_path_row(
+                        "settings-copy-cli-inline",
+                        "Quaker CLI 可执行文件路径",
+                        None,
+                        executable_display,
+                        copy_path.clone(),
+                        cx.listener({
+                            let copy_path = copy_path.clone();
+                            move |this, _, _, cx| {
+                                if let Some(path) = &copy_path {
+                                    this.copy_setting(path.clone(), "已复制 CLI 路径", cx);
+                                }
+                            }
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(spinning_secondary_button(
+                                "settings-check-cli",
+                                "icons/refresh.svg",
+                                if checking { "正在检查…" } else { "检查本地 CLI" }.into(),
+                                executable.is_ok() && !checking,
+                                checking,
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Ok(path) = &executable {
+                                        this.check_cli(path.clone(), cx);
+                                    }
+                                }),
+                            ))
+                            .child(secondary_button(
+                                "settings-copy-cli-path",
+                                Some("icons/copy.svg"),
+                                "复制 CLI 路径".into(),
+                                copy_path.is_some(),
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(path) = &copy_path {
+                                        this.copy_setting(path.clone(), "已复制 CLI 路径", cx);
+                                    }
+                                }),
+                            )),
+                    )
+                    .child({
+                        let current_banner = self.cli_check.as_ref().map(|result| match result {
+                            Ok(check) => (
+                                false,
+                                format!(
+                                    "本地 CLI 连通正常 · 后台已登记 {} 个项目。",
+                                    check.registered_projects
+                                ),
+                            ),
+                            Err(error) => (true, format!("本地 CLI 检查失败：{error}")),
+                        });
+                        if let Some(banner) = &current_banner {
+                            *self.last_cli_check_banner.borrow_mut() = Some(banner.clone());
+                        }
+                        let (is_error, message) = current_banner
+                            .clone()
+                            .or_else(|| self.last_cli_check_banner.borrow().clone())
+                            .unwrap_or((false, String::new()));
+                        animated_collapse(
+                            "settings-cli-check-collapse",
+                            current_banner.is_some(),
+                            DURATION_FAST,
+                            settings_notice_banner(is_error, message),
+                        )
+                    }),
+            )
+            .child(
+                settings_card("Agent Skill（quaker-projects/SKILL.md）")
+                    .child(settings_detail(
+                        "默认安装到 ~/.agents/skills/quaker-projects/SKILL.md。AI 客户端可通过 PATH 或上方的路径调用 quaker。",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_3()
+                            .child(primary_button(
+                                "settings-install-skill",
+                                None,
+                                if installing { "正在安装…" } else { "安装 Skill" }.into(),
+                                !installing,
+                                cx.listener(|this, _, _, cx| this.install_skill(cx)),
+                            ))
+                            .child(secondary_button(
+                                "settings-copy-skill",
+                                Some("icons/copy.svg"),
+                                "复制 Skill 内容".into(),
+                                true,
+                                cx.listener(|this, _, _, cx| {
+                                    this.copy_setting(SKILL.into(), "已复制 SKILL.md 内容", cx);
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("settings-skill-preview")
+                            .max_h(ui_length(160.))
+                            .overflow_y_scroll()
+                            .p_3()
+                            .rounded_md()
+                            .bg(rgb(CONSOLE_BG))
+                            .border_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .font_family("monospace")
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(SKILL),
+                    ),
+            )
+    }
+
+    pub(super) fn render_settings_diagnostics(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let status = if self.list_loading {
+            "正在同步…"
+        } else if self.connected {
+            "后台已连接"
+        } else {
+            "未连接"
+        };
+        let socket = self.client.as_ref().map(|client| client.socket_path());
+        let socket_copy = socket.as_ref().map(|path| path.display().to_string());
+        let socket_display = socket_copy
+            .clone()
+            .unwrap_or_else(|| "未定位到 XDG_RUNTIME_DIR".into());
+
+        let daemon_log_path = socket
+            .and_then(|path| path.parent())
+            .map(|path| path.join("daemon.log"));
+        let log_exists = daemon_log_path.as_ref().is_some_and(|path| path.is_file());
+        let daemon_log_copy = daemon_log_path
+            .as_ref()
+            .map(|path| path.display().to_string());
+        let daemon_log = daemon_log_copy
+            .clone()
+            .unwrap_or_else(|| "不可用".into());
+        let log_badge = daemon_log_path.as_ref().map(|_| {
+            if log_exists { "已生成" } else { "未找到" }
+        });
+
+        let state_path = state::state_file_path();
+        let state_exists = state_path.as_ref().is_some_and(|path| path.is_file());
+        let state_copy = state_path.as_ref().map(|path| path.display().to_string());
+        let desktop_state = state_copy.clone().unwrap_or_else(|| "不可用".into());
+        let state_badge = state_path.as_ref().map(|_| {
+            if state_exists { "已保存" } else { "未生成" }
+        });
+
+        let version = format!(
+            "Quaker {} · {} / {}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        let connection_error = self
+            .error
+            .as_ref()
+            .filter(|error| error.transport && !self.list_loading && !self.connected);
+        let mut report = format!(
+            "{version}\n连接状态：{status}\n控制 Socket：{socket_display}\n后台启动日志：{daemon_log}\n桌面状态文件：{desktop_state}"
+        );
+        if let Some(error) = connection_error {
+            report.push_str(&format!("\n错误代码：{}\n错误信息：{}", error.code, error.message));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(settings_page_header(
+                "后台与诊断",
+                "查看守护进程连接状态、工作区统计概览以及本地日志与状态文件路径。",
+                Some(
+                    status_badge(
+                        (self.connected && !self.list_loading).then_some("running"),
+                        status.into(),
+                    )
+                    .into_any_element(),
+                ),
+            ))
+            .child(animated_collapse(
+                "settings-diag-err-collapse",
+                connection_error.is_some(),
+                DURATION_FAST,
+                settings_notice_banner(
+                    true,
+                    connection_error
+                        .map(|error| format!("{} · {}", error.code, error.message))
+                        .unwrap_or_default(),
+                ),
+            ))
+            .child(
+                settings_card("工作区概览与连接操作")
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .child(settings_stat_tile("已登记项目", self.projects.len(), TEXT))
+                            .child(settings_stat_tile("项目组", self.groups.len(), TEXT))
+                            .child(settings_stat_tile("启动入口", self.configs.len(), TEXT))
+                            .child(settings_stat_tile(
+                                "运行中实例",
+                                self.running_count(),
+                                if self.running_count() > 0 {
+                                    SUCCESS_BRIGHT
+                                } else {
+                                    MUTED
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(spinning_secondary_button(
+                                "settings-refresh-workspace",
+                                "icons/refresh.svg",
+                                if self.list_loading {
+                                    "正在同步…"
+                                } else {
+                                    "重连并刷新项目"
+                                }
+                                .into(),
+                                self.client.is_some() && !self.list_loading,
+                                self.list_loading,
+                                cx.listener(|this, _, _, cx| {
+                                    this.settings_feedback = None;
+                                    this.refresh(cx);
+                                }),
+                            ))
+                            .child(secondary_button(
+                                "settings-copy-diagnostics",
+                                Some("icons/copy.svg"),
+                                "复制完整诊断信息".into(),
+                                true,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.copy_setting(report.clone(), "已复制诊断信息", cx);
+                                }),
+                            )),
+                    ),
+            )
+            .child(
+                settings_card("环境与运行文件")
+                    .child(kv_row("软件版本", version))
+                    .child(div().h(px(1.)).bg(rgb(BORDER_SUBTLE)))
+                    .child(copyable_path_row(
+                        "settings-copy-socket-path",
+                        "控制 Socket",
+                        None,
+                        socket_display,
+                        socket_copy.clone(),
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(path) = &socket_copy {
+                                this.copy_setting(path.clone(), "已复制控制 Socket 路径", cx);
+                            }
+                        }),
+                    ))
+                    .child(copyable_path_row(
+                        "settings-copy-state-path",
+                        "桌面状态文件",
+                        state_badge,
+                        desktop_state,
+                        state_copy.clone(),
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(path) = &state_copy {
+                                this.copy_setting(path.clone(), "已复制桌面状态文件路径", cx);
+                            }
+                        }),
+                    ))
+                    .child(copyable_path_row(
+                        "settings-copy-daemon-log-path",
+                        "后台启动日志",
+                        log_badge,
+                        daemon_log,
+                        daemon_log_copy.clone(),
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(path) = &daemon_log_copy {
+                                this.copy_setting(path.clone(), "已复制后台日志路径", cx);
+                            }
+                        }),
+                    )),
+            )
+    }
+}
+
+fn settings_page_header(
+    title: &'static str,
+    description: &'static str,
+    right: Option<gpui::AnyElement>,
+) -> gpui::Div {
+    div()
+        .pb_3()
+        .border_b_1()
+        .border_color(rgb(BORDER_SUBTLE))
+        .flex()
+        .items_start()
+        .justify_between()
+        .gap_4()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(description),
+                ),
+        )
+        .when_some(right, |header, element| {
+            header.child(div().flex_none().child(element))
+        })
+}
+
+pub(super) fn settings_card(title: &'static str) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_3p5()
+        .p_4()
+        .rounded_lg()
+        .bg(rgb(SURFACE))
+        .border_1()
+        .border_color(rgb(BORDER_SUBTLE))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(TEXT))
+                .child(title),
+        )
+}
+
+fn settings_detail(message: &'static str) -> gpui::Div {
+    div().text_xs().text_color(rgb(MUTED)).child(message)
+}
+
+fn settings_toggle_row(
+    id: impl Into<gpui::ElementId>,
+    title: &'static str,
+    detail: &'static str,
+    enabled: bool,
+    interactive: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .py_1()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(ui_length(13.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(TEXT))
+                        .child(title),
+                )
+                .child(div().text_xs().text_color(rgb(MUTED)).child(detail)),
+        )
+        .child(
+            div()
+                .flex_none()
+                .when(!interactive, |el| el.opacity(0.55))
+                .child(toggle_switch(id, enabled, move |event, window, cx| {
+                    if interactive {
+                        on_click(event, window, cx);
+                    }
+                })),
+        )
+}
+
+pub(super) fn kv_row(label: &'static str, value: impl Into<SharedString>) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .py_0p5()
+        .child(
+            div()
+                .flex_none()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .child(label),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .text_xs()
+                .text_color(rgb(TEXT))
+                .text_right()
+                .truncate()
+                .child(value.into()),
+        )
+}
+
+pub(super) fn copyable_path_row(
+    copy_id: &'static str,
+    label: &'static str,
+    status_tag: Option<&'static str>,
+    display_value: String,
+    copy_value: Option<String>,
+    on_copy: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+                .when_some(status_tag, |row, tag| {
+                    row.child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(rgb(BACKGROUND))
+                            .border_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .text_xs()
+                            .text_color(rgb(SUBTLE_TEXT))
+                            .child(tag),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .bg(rgb(BACKGROUND))
+                .border_1()
+                .border_color(rgb(BORDER_SUBTLE))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family("monospace")
+                        .text_xs()
+                        .text_color(rgb(TEXT))
+                        .truncate()
+                        .child(display_value),
+                )
+                .child(icon_button(
+                    copy_id,
+                    "icons/copy.svg",
+                    copy_value.is_some(),
+                    on_copy,
+                )),
+        )
+}
+
+fn settings_stat_tile(label: &'static str, value: usize, value_color: u32) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .px_3()
+        .py_2p5()
+        .rounded_md()
+        .bg(rgb(BACKGROUND))
+        .border_1()
+        .border_color(rgb(BORDER_SUBTLE))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .truncate()
+                .child(label),
+        )
+        .child(
+            div()
+                .text_lg()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(value_color))
+                .child(format!("{value}")),
+        )
+}
+
+fn settings_notice_banner(is_error: bool, message: impl Into<SharedString>) -> impl IntoElement {
+    let (accent, icon_path) = if is_error {
+        (DANGER, "icons/alert.svg")
+    } else {
+        (SUCCESS, "icons/check.svg")
+    };
+    let text_color = if is_error { DANGER } else { SUCCESS_BRIGHT };
+    div()
+        .px_3()
+        .py_2p5()
+        .rounded_md()
+        .bg(with_opacity(accent, 0.12))
+        .border_1()
+        .border_color(with_opacity(accent, 0.35))
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(svg_icon(icon_path, 14., text_color))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(rgb(text_color))
+                .child(message.into()),
+        )
+}

@@ -1,9 +1,10 @@
 use std::{
     env, fmt, fs,
     io::{BufRead, BufReader, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
+use quaker_backend::ArgumentKind;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -26,7 +27,27 @@ pub struct Config {
     pub package: String,
     pub bin: String,
     pub args: Vec<String>,
+    #[serde(default)]
+    pub jvm_args: Vec<String>,
+    #[serde(default)]
+    pub jvm_args_source: String,
     pub current_run: Option<Run>,
+}
+
+impl Config {
+    pub fn arguments(&self, kind: ArgumentKind) -> (&[String], &str) {
+        match kind {
+            ArgumentKind::App => (&self.args, &self.args_source),
+            ArgumentKind::Jvm => (&self.jvm_args, &self.jvm_args_source),
+        }
+    }
+}
+
+fn argument_params(mut params: Value, kind: ArgumentKind) -> Value {
+    if kind == ArgumentKind::Jvm {
+        params["argument_kind"] = json!(kind);
+    }
+    params
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -62,6 +83,16 @@ pub struct ScanWarning {
 #[derive(Clone, Debug, Deserialize)]
 pub struct TypeSettings {
     pub args: Vec<String>,
+    pub configured: Option<bool>,
+}
+
+impl TypeSettings {
+    pub fn into_override(self) -> Option<Vec<String>> {
+        // Older v1 daemons report [] for both inherited and explicit empty settings.
+        self.configured
+            .unwrap_or(!self.args.is_empty())
+            .then_some(self.args)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -75,6 +106,17 @@ pub struct Run {
     pub config_id: String,
     pub status: String,
     pub detail: String,
+}
+
+#[derive(Deserialize)]
+pub struct DeletedRun {
+    pub cleanup_pending: bool,
+}
+
+impl Run {
+    pub fn can_delete(&self) -> bool {
+        matches!(self.status.as_str(), "exited" | "failed")
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -118,6 +160,10 @@ pub struct IpcError {
 }
 
 impl IpcError {
+    pub const BACKEND_UPDATE_REQUIRED: &'static str = "BACKEND_UPDATE_REQUIRED";
+    pub const JVM_UPDATE_MESSAGE: &'static str =
+        "当前后台版本不支持 JVM 参数。请使用新版 Quaker 重启后台后重试。";
+
     fn transport(message: impl Into<String>) -> Self {
         Self {
             code: "DISCONNECTED".into(),
@@ -133,6 +179,39 @@ impl IpcError {
             transport: false,
         }
     }
+
+    fn backend(error: ResponseError, method: &str, params: &Value) -> Self {
+        if error.code == "INVALID" {
+            let message = if params["argument_kind"] == "jvm"
+                && error.message.contains("unknown field `argument_kind`")
+            {
+                Some(Self::JVM_UPDATE_MESSAGE)
+            } else if method == "type_configure"
+                && params["args"].is_null()
+                && error.message == "invalid type: null, expected a sequence"
+            {
+                Some("当前后台版本不支持恢复类型默认参数。请使用新版 Quaker 重启后台后重试。")
+            } else if method == "delete_run" && error.message == "未知方法" {
+                Some("当前后台版本不支持删除运行记录。请使用新版 Quaker 重启后台后重试。")
+            } else if method == "runtime_dashboard" && error.message == "未知方法" {
+                Some("当前后台版本不支持运行看板。请使用新版 Quaker 重启后台后重试。")
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                return Self {
+                    code: Self::BACKEND_UPDATE_REQUIRED.into(),
+                    message: message.into(),
+                    transport: false,
+                };
+            }
+        }
+        Self {
+            code: error.code,
+            message: error.message,
+            transport: false,
+        }
+    }
 }
 
 impl fmt::Display for IpcError {
@@ -145,7 +224,7 @@ impl fmt::Display for IpcError {
 struct Request<'a> {
     version: u8,
     method: &'a str,
-    params: Value,
+    params: &'a Value,
 }
 
 #[derive(Deserialize)]
@@ -175,8 +254,16 @@ impl IpcClient {
         })
     }
 
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
     pub fn list(&self) -> Result<Vec<Config>, IpcError> {
         self.call("list", json!({}))
+    }
+
+    pub fn runtime_dashboard(&self) -> Result<quaker_backend::runtime::Snapshot, IpcError> {
+        self.call("runtime_dashboard", json!({}))
     }
 
     pub fn projects(&self) -> Result<Vec<Project>, IpcError> {
@@ -220,30 +307,52 @@ impl IpcClient {
         )
     }
 
-    pub fn type_settings(&self, kind: String) -> Result<TypeSettings, IpcError> {
-        self.call("type_settings", json!({ "kind": kind }))
+    pub fn type_settings(
+        &self,
+        kind: String,
+        argument_kind: ArgumentKind,
+    ) -> Result<TypeSettings, IpcError> {
+        self.call(
+            "type_settings",
+            argument_params(json!({ "kind": kind }), argument_kind),
+        )
     }
 
     pub fn type_configure(
         &self,
         kind: String,
-        args: Vec<String>,
+        argument_kind: ArgumentKind,
+        args: Option<Vec<String>>,
     ) -> Result<TypeSettings, IpcError> {
-        self.call("type_configure", json!({ "kind": kind, "args": args }))
+        self.call(
+            "type_configure",
+            argument_params(json!({ "kind": kind, "args": args }), argument_kind),
+        )
     }
 
-    pub fn project_settings(&self, project_id: String) -> Result<ProjectSettings, IpcError> {
-        self.call("project_settings", json!({ "project_id": project_id }))
+    pub fn project_settings(
+        &self,
+        project_id: String,
+        argument_kind: ArgumentKind,
+    ) -> Result<ProjectSettings, IpcError> {
+        self.call(
+            "project_settings",
+            argument_params(json!({ "project_id": project_id }), argument_kind),
+        )
     }
 
     pub fn project_configure(
         &self,
         project_id: String,
+        argument_kind: ArgumentKind,
         args: Option<Vec<String>>,
     ) -> Result<ProjectSettings, IpcError> {
         self.call(
             "project_configure",
-            json!({ "project_id": project_id, "args": args }),
+            argument_params(
+                json!({ "project_id": project_id, "args": args }),
+                argument_kind,
+            ),
         )
     }
 
@@ -271,9 +380,16 @@ impl IpcClient {
     pub fn configure(
         &self,
         config_id: String,
+        argument_kind: ArgumentKind,
         args: Option<Vec<String>>,
     ) -> Result<Config, IpcError> {
-        self.call("configure", json!({ "config_id": config_id, "args": args }))
+        self.call(
+            "configure",
+            argument_params(
+                json!({ "config_id": config_id, "args": args }),
+                argument_kind,
+            ),
+        )
     }
 
     pub fn start(&self, config_id: String) -> Result<Run, IpcError> {
@@ -286,6 +402,13 @@ impl IpcClient {
 
     pub fn runs(&self, config_id: String) -> Result<Vec<Run>, IpcError> {
         self.call("runs", json!({ "config_id": config_id }))
+    }
+
+    pub fn delete_run(&self, config_id: &str, run_id: &str) -> Result<DeletedRun, IpcError> {
+        self.call(
+            "delete_run",
+            json!({ "config_id": config_id, "run_id": run_id }),
+        )
     }
 
     pub fn logs(&self, run_id: String, stream: LogStream) -> Result<LogOutput, IpcError> {
@@ -304,10 +427,15 @@ impl IpcClient {
                 ))
             })?;
 
+        if method == "runtime_dashboard" {
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(12)))
+                .map_err(|error| IpcError::transport(format!("设置看板读取超时失败：{error}")))?;
+        }
         let request = serde_json::to_vec(&Request {
             version: PROTOCOL_VERSION,
             method,
-            params,
+            params: &params,
         })
         .map_err(|error| IpcError::protocol(format!("无法编码请求：{error}")))?;
         stream
@@ -334,17 +462,45 @@ impl IpcClient {
             let data = response
                 .data
                 .ok_or_else(|| IpcError::protocol("quakerd 成功响应缺少 data"))?;
-            serde_json::from_value(data)
-                .map_err(|error| IpcError::protocol(format!("响应 data 不符合 IPC v1：{error}")))
+            serde_json::from_value(data).map_err(|error| {
+                IpcError::protocol(format!("{method} 的响应 data 不符合 IPC v1：{error}"))
+            })
         } else {
             let error = response
                 .error
                 .ok_or_else(|| IpcError::protocol("quakerd 失败响应缺少 error"))?;
-            Err(IpcError {
-                code: error.code,
-                message: error.message,
-                transport: false,
-            })
+            Err(IpcError::backend(error, method, &params))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TypeSettings;
+    use serde_json::{from_value, json};
+
+    #[test]
+    fn type_settings_accept_legacy_responses_without_configured() {
+        let legacy: TypeSettings =
+            from_value(json!({"kind": "maven", "args": ["--server.port=8081"]})).unwrap();
+        assert_eq!(legacy.configured, None);
+        assert_eq!(
+            legacy.into_override(),
+            Some(vec!["--server.port=8081".into()])
+        );
+
+        let legacy_empty: TypeSettings = from_value(json!({"kind": "cargo", "args": []})).unwrap();
+        assert_eq!(legacy_empty.into_override(), None);
+    }
+
+    #[test]
+    fn type_settings_preserve_explicit_empty_overrides() {
+        let explicit: TypeSettings =
+            from_value(json!({"kind": "cargo", "args": [], "configured": true})).unwrap();
+        let inherited: TypeSettings =
+            from_value(json!({"kind": "cargo", "args": [], "configured": false})).unwrap();
+        assert_eq!(explicit.into_override(), Some(vec![]));
+        assert_eq!(inherited.into_override(), None);
+        assert!(from_value::<TypeSettings>(json!({"configured": false})).is_err());
     }
 }

@@ -1,25 +1,27 @@
 mod cargo;
 mod catalog;
+pub mod cli;
 pub mod launcher;
 mod maven;
 pub mod mcp;
 mod node;
+pub mod runtime;
 mod service;
 mod store;
 
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     env, fmt,
     fs::{self, File},
-    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write},
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -62,15 +64,45 @@ struct Import {
 struct ByConfig {
     config_id: String,
 }
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArgumentKind {
+    #[default]
+    App,
+    Jvm,
+}
+
+impl ArgumentKind {
+    fn check_project_kind(self, kind: &str) -> Result<()> {
+        ensure!(
+            self != Self::Jvm || kind == "maven",
+            invalid("JVM 参数仅支持 Maven 项目")
+        );
+        Ok(())
+    }
+
+    fn settings_key(self, kind: &str) -> Result<&str> {
+        validate_kind(kind)?;
+        self.check_project_kind(kind)?;
+        Ok(match self {
+            Self::App => kind,
+            Self::Jvm => "maven:jvm",
+        })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Configure {
     config_id: String,
     args: Value,
+    #[serde(default)]
+    argument_kind: ArgumentKind,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Stop {
+struct ByRun {
     config_id: String,
     run_id: String,
 }
@@ -102,23 +134,31 @@ struct ByGroup {
 #[serde(deny_unknown_fields)]
 struct ByProject {
     project_id: String,
+    #[serde(default)]
+    argument_kind: ArgumentKind,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectArgs {
     project_id: String,
     args: Value,
+    #[serde(default)]
+    argument_kind: ArgumentKind,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TypeArgs {
     kind: String,
-    args: Vec<String>,
+    args: Value,
+    #[serde(default)]
+    argument_kind: ArgumentKind,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ByType {
     kind: String,
+    #[serde(default)]
+    argument_kind: ArgumentKind,
 }
 
 fn validate_kind(kind: &str) -> Result<()> {
@@ -137,9 +177,13 @@ fn valid_args(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn override_args(value: Value) -> Result<Option<Vec<String>>> {
+fn override_args(value: Value, argument_kind: ArgumentKind) -> Result<Option<Vec<String>>> {
     let args: Option<Vec<String>> = decode(value)?;
-    valid_args(args.as_deref().unwrap_or_default())?;
+    let values = args.as_deref().unwrap_or_default();
+    valid_args(values)?;
+    if argument_kind == ArgumentKind::Jvm {
+        maven::validate_jvm_args(values).map_err(invalid)?;
+    }
     Ok(args)
 }
 
@@ -150,6 +194,7 @@ fn decode<T: serde::de::DeserializeOwned>(v: Value) -> Result<T> {
 struct Backend {
     db: Store,
     runs: PathBuf,
+    pending_log_deletions: PathBuf,
     busy: Mutex<HashSet<String>>,
 }
 struct Reservation<'a> {
@@ -173,26 +218,30 @@ impl Backend {
     }
 
     fn refresh(&self, id: &str) -> Result<Config> {
+        self.refresh_observed(id).map(|(config, _)| config)
+    }
+
+    fn refresh_observed(&self, id: &str) -> Result<(Config, Option<service::Observation>)> {
         let cfg = self.db.config(id)?;
         if let Some(run) = &cfg.current_run {
             let observed = service::observe(run);
-            let (status, detail) = match observed {
+            let (status, detail, observation) = match observed {
                 Ok(obs) => {
                     if run.invocation.is_none()
-                        && let Some(invocation) = obs.invocation
+                        && let Some(invocation) = &obs.invocation
                     {
-                        self.db.bind_invocation(&run.id, &invocation)?;
+                        self.db.bind_invocation(&run.id, invocation)?;
                     }
-                    (obs.status, obs.detail)
+                    (obs.status, obs.detail.clone(), Some(obs))
                 }
-                Err(e) => ("unknown", e.to_string()),
+                Err(e) => ("unknown", e.to_string(), None),
             };
             if run.status != status || run.detail != detail {
                 self.db.set(&run.id, status, &detail)?;
             }
-            return self.db.config(id);
+            return Ok((self.db.config(id)?, observation));
         }
-        Ok(cfg)
+        Ok((cfg, None))
     }
 
     fn view(&self, id: &str) -> Result<Config> {
@@ -200,6 +249,29 @@ impl Backend {
             return self.db.config(id);
         };
         self.refresh(id)
+    }
+
+    fn runtime_dashboard(&self) -> Result<runtime::Snapshot> {
+        let mut snapshot = runtime::Snapshot::new();
+        let mut sockets = runtime::SocketTables::default();
+        for id in self.db.active_config_ids()? {
+            let (config, observation) = match self.reserve(&id) {
+                Ok(_guard) => self.refresh_observed(&id)?,
+                Err(_) => {
+                    let config = self.db.config(&id)?;
+                    let observation = config
+                        .current_run
+                        .as_ref()
+                        .filter(|run| run.invocation.is_some())
+                        .and_then(|run| service::observe(run).ok());
+                    (config, observation)
+                }
+            };
+            if let Some(instance) = runtime::Instance::sample(config, observation, &mut sockets) {
+                snapshot.instances.push(instance);
+            }
+        }
+        Ok(snapshot)
     }
 
     fn start(&self, id: &str) -> Result<Run> {
@@ -270,6 +342,65 @@ impl Backend {
         ensure_stopped(&run)?;
         Ok(run)
     }
+
+    fn delete_run(&self, config_id: &str, run_id: &str) -> Result<bool> {
+        let _guard = self.reserve(config_id)?;
+        let run = self.db.run(run_id)?;
+        ensure!(
+            run.config_id == config_id,
+            Fault("NOT_FOUND", "此启动入口下没有该运行记录".into())
+        );
+        ensure!(
+            matches!(run.status.as_str(), "exited" | "failed"),
+            Fault("BUSY", "只可删除已结束或失败的运行记录".into())
+        );
+        let mut components = Path::new(run_id).components();
+        ensure!(
+            matches!(components.next(), Some(Component::Normal(name)) if name == run_id)
+                && components.next().is_none(),
+            invalid("无效的运行记录 ID")
+        );
+
+        let live = self.runs.join(run_id);
+        let staged = self.pending_log_deletions.join(run_id);
+        // Move logs out of the way first so readers never see a partly deleted directory.
+        match fs::rename(&live, &staged) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound && !live.try_exists()? => {}
+            Err(error) => return Err(system(format!("移出运行日志失败：{error}")).into()),
+        }
+        if let Err(error) = self.db.delete_run(config_id, run_id) {
+            if let Err(restore) = fs::rename(&staged, &live)
+                && restore.kind() != ErrorKind::NotFound
+            {
+                eprintln!("恢复运行日志 {run_id} 失败：{restore}");
+            }
+            return Err(error);
+        }
+        Ok(!remove_staged_logs(&staged))
+    }
+
+    fn recover_log_deletions(&self) -> Result<()> {
+        for entry in fs::read_dir(&self.pending_log_deletions)? {
+            let entry = entry?;
+            let filename = entry.file_name();
+            let Some(run_id) = filename.to_str() else {
+                continue;
+            };
+            if self.db.find_run(run_id)?.is_some() {
+                let live = self.runs.join(&filename);
+                if !live.try_exists()?
+                    && let Err(error) = fs::rename(entry.path(), live)
+                {
+                    eprintln!("恢复运行日志 {run_id} 失败：{error}");
+                }
+            } else {
+                remove_staged_logs(&entry.path());
+            }
+        }
+        Ok(())
+    }
+
     fn handle(&self, req: Request) -> Result<Value> {
         if req.version != 1 {
             return Err(invalid("不支持的协议版本").into());
@@ -283,6 +414,10 @@ impl Backend {
                     configs.push(self.view(&id)?)
                 }
                 json!(configs)
+            }
+            "runtime_dashboard" => {
+                let _: Empty = decode(p)?;
+                json!(self.runtime_dashboard()?)
             }
             "import" | "scan_group" => {
                 let input: Import = decode(p)?;
@@ -342,37 +477,49 @@ impl Backend {
             }
             "configure" => {
                 let input: Configure = decode(p)?;
+                let args = override_args(input.args, input.argument_kind)?;
                 self.db
-                    .configure(&input.config_id, override_args(input.args)?.as_deref())?;
+                    .configure(&input.config_id, input.argument_kind, args.as_deref())?;
                 json!(self.view(&input.config_id)?)
             }
             "project_settings" => {
                 let input: ByProject = decode(p)?;
-                json!({"project_id":input.project_id, "args":self.db.project_args(&input.project_id)?})
+                let args = self
+                    .db
+                    .project_args(&input.project_id, input.argument_kind)?;
+                json!({"project_id":input.project_id, "args":args})
             }
             "project_configure" => {
                 let input: ProjectArgs = decode(p)?;
-                let args = override_args(input.args)?;
-                self.db
-                    .set_project_args(&input.project_id, args.as_deref())?;
+                let args = override_args(input.args, input.argument_kind)?;
+                self.db.set_project_args(
+                    &input.project_id,
+                    input.argument_kind,
+                    args.as_deref(),
+                )?;
                 json!({"project_id":input.project_id, "args":args})
             }
             "type_configure" => {
                 let input: TypeArgs = decode(p)?;
-                validate_kind(&input.kind)?;
-                valid_args(&input.args)?;
-                self.db.set_type_args(&input.kind, &input.args)?;
-                json!({"kind":input.kind,"args":input.args})
+                let key = input.argument_kind.settings_key(&input.kind)?;
+                let args = override_args(input.args, input.argument_kind)?;
+                self.db.set_type_args(key, args.as_deref())?;
+                type_settings(&input.kind, args)
             }
             "type_settings" => {
                 let input: ByType = decode(p)?;
-                validate_kind(&input.kind)?;
-                json!({"kind":input.kind,"args":self.db.type_args(&input.kind)?})
+                let key = input.argument_kind.settings_key(&input.kind)?;
+                type_settings(&input.kind, self.db.type_args(key)?)
             }
             "start" => json!(self.start(&decode::<ByConfig>(p)?.config_id)?),
             "stop" => {
-                let input: Stop = decode(p)?;
+                let input: ByRun = decode(p)?;
                 json!(self.stop(&input.config_id, &input.run_id)?)
+            }
+            "delete_run" => {
+                let input: ByRun = decode(p)?;
+                let cleanup_pending = self.delete_run(&input.config_id, &input.run_id)?;
+                json!({"run_id": input.run_id, "cleanup_pending": cleanup_pending})
             }
             "runs" => {
                 let id = decode::<ByConfig>(p)?.config_id;
@@ -385,11 +532,42 @@ impl Backend {
                     return Err(invalid("未知日志流").into());
                 }
                 let run = self.db.run(&input.run_id)?;
-                tail(&self.runs.join(run.id).join(input.stream))?
+                let file = match File::open(self.runs.join(&run.id).join(&input.stream)) {
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        // A reader may have fetched the record while its logs were being staged.
+                        match File::open(
+                            self.pending_log_deletions.join(&run.id).join(&input.stream),
+                        ) {
+                            Err(error) if error.kind() == ErrorKind::NotFound => {
+                                self.db.run(&run.id)?;
+                                Err(error)
+                            }
+                            result => result,
+                        }
+                    }
+                    result => result,
+                }
+                .context("日志文件不可用")?;
+                tail(file)?
             }
             _ => return Err(invalid("未知方法").into()),
         })
     }
+}
+
+fn remove_staged_logs(path: &Path) -> bool {
+    match fs::remove_dir_all(path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == ErrorKind::NotFound => true,
+        Err(error) => {
+            eprintln!("清理运行日志 {} 失败：{error}", path.display());
+            false
+        }
+    }
+}
+
+fn type_settings(kind: &str, args: Option<Vec<String>>) -> Value {
+    json!({"kind": kind, "configured": args.is_some(), "args": args.unwrap_or_default()})
 }
 
 fn ensure_stopped(run: &Run) -> Result<()> {
@@ -399,8 +577,7 @@ fn ensure_stopped(run: &Run) -> Result<()> {
     Ok(())
 }
 
-fn tail(path: &Path) -> Result<Value> {
-    let mut file = File::open(path).context("日志文件不可用")?;
+fn tail(mut file: File) -> Result<Value> {
     let len = file.metadata()?.len();
     let start = len.saturating_sub(64 * 1024);
     file.seek(SeekFrom::Start(start))?;
@@ -478,11 +655,17 @@ pub fn run() -> Result<()> {
     state_lock.try_lock().context("状态库已在使用")?;
     let runs = state.join("runs");
     private_dir(&runs)?;
+    let pending_log_deletions = state.join("pending-run-deletions");
+    private_dir(&pending_log_deletions)?;
     let backend = Arc::new(Backend {
         db: Store::open(&state.join("state.db"))?,
         runs,
+        pending_log_deletions,
         busy: Mutex::default(),
     });
+    if let Err(error) = backend.recover_log_deletions() {
+        eprintln!("恢复运行日志删除失败：{error:#}");
+    }
     let socket = runtime.join("control.sock");
     if socket.try_exists()? {
         fs::remove_file(&socket)?;

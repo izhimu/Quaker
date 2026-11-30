@@ -2,18 +2,9 @@
 
 本文是首版实现提案。贯穿设计的场景是：开发者在同一台机器上启动一个 Kotlin Spring Boot 后端、一个 Rust 工具和一个 Vue 或 React 前端，在桌面端修改配置后，让 AI 查询某次运行的日志或重启指定实例。两个入口共享配置、运行记录和操作结果。
 
-## 范围与参考实现
+## 范围
 
 集中管理的单位是**当前用户登记的本地项目**。首版支持多个仓库、一个仓库中的多个目标，以及一个目标的多份启动配置。每份配置同时至多有一个活跃实例；需要并行运行两套环境时，复制配置并分别设置端口等参数。多机调度、容器部署、项目间依赖编排和外部 IDE 进程接管留待后续需求。
-
-参考来源为同级目录 `../jdock` 的本地工作副本，检查时 HEAD 为 `6df0bb7db2935c7f6a601ba196798f088361c9a8`，其中包含未提交修改。以下是从该工作副本核对的行为；Quaker 的路径、数据结构、程序入口和协议均为本设计提出的契约。
-
-| JDock 源码位置 | 已有行为 | Quaker 的设计取舍 |
-| --- | --- | --- |
-| `src/maven.rs` 的 `discover`、`compile`、`java_command` | 发现 Maven 服务，优先 mvnw，组合模块输出与依赖 classpath，组织独立 JVM 参数 | 保留构建和 Java 进程分离的方式；按所选模块的依赖闭包构造 classpath，将 Maven profile 与应用 profile 单独配置 |
-| `src/config.rs`、`src/process.rs` | 按模块合并配置，记录 PID、进程身份、模块、工作目录和日志 | 引入稳定配置 ID 和每次启动唯一的运行 ID，同一 PID 可对应多次历史运行 |
-| `src/lifecycle.rs`、`src/JdockReload.java` | 先编译再停旧进程；按 class 摘要找变化，核对类来源并区分已替换和待加载 | 保留身份、基线与重启顺序；在桌面和 AI 返回同一份结构化结果 |
-| `src/main.rs`、`src/logview.rs` | CLI 支持非交互查询及有限日志读取，停止需要终端确认 | 提供独立 stdio 协议，查询按运行 ID 定位，控制权限按配置授予 |
 
 ## 进程与模块边界
 
@@ -22,8 +13,8 @@
 ```mermaid
 flowchart LR
     UI["Rust / GPUI 桌面端"] -->|本机 socket| D["quakerd"]
-    AI["AI 客户端"] <-->|MCP stdio| M["quaker mcp"]
-    M -->|本机 socket| D
+    AI["AI 客户端 + quaker-projects Skill"] <-->|命令行 / JSON| CLI["quaker CLI"]
+    CLI -->|本机 socket| D
     D --> DB["SQLite 配置、运行和操作记录"]
     D --> A["JVM（Maven、Gradle） / Cargo / Node 包脚本"]
     A -->|构建或启动计划| D
@@ -37,13 +28,13 @@ flowchart LR
 
 | 拟建 Rust 模块 | 责任与接口 |
 | --- | --- |
-| `core` | ID、配置版本、状态、能力判断、请求与错误类型。生命周期用例在这里编排，桌面和 MCP 都通过同一用例提交操作 |
+| `core` | ID、配置版本、状态、能力判断、请求与错误类型。生命周期用例在这里编排，桌面和授权后的 CLI 通过同一用例提交操作 |
 | `adapters` | 按类型实现 `discover(root)`、`validate(config)`、`prepare(config)` 和 `reload_capability(run)`。prepare 可以请求构建，最终产出包含绝对程序路径、argv、cwd、env 的启动计划 |
 | `quakerd` | 唯一写入者。解析配置、维护锁、执行计划、订阅用户总线、记录日志位置和审计；对外提供查询、操作提交和事件订阅 |
 | `desktop` | GPUI 窗口、配置草稿、状态投影和日志虚拟列表。按钮可用性取自后台能力结果 |
-| `mcp` | 协议协商、工具注册、参数校验、输出限流，将工具调用映射为后台请求 |
+| `cli` | 校验命令参数，将查询映射为后台请求，在 stdout 输出 JSON，在 stderr 报告失败 |
 
-桌面和后台在独立 crate 中开发，对外打包为一个 `quaker` 可执行文件。桌面连接本地 socket 时按需启动同一程序的无窗口后台模式；后续 MCP 桥接可复用这套激活流程。后台端点位于 `$XDG_RUNTIME_DIR/quaker/`，目录权限 0700，校验 socket 对端 UID。IPC 带协议版本、请求 ID 和客户端来源；版本不兼容时在入口提示升级。每次连接先取状态快照及其事件序号，再订阅增量；积压超过有界缓存或后台重启时重新取快照。关闭窗口或 stdio EOF 仅释放对应订阅。GPUI 的后台任务负责 IPC 和日志分页，UI 线程仅合并可见状态并重绘；实现阶段固定经过验证的 GPUI 版本或提交。[GPUI 项目说明](https://github.com/zed-industries/zed/blob/main/crates/gpui/README.md)
+桌面和后台在独立 crate 中开发，对外打包为一个 `quaker` 可执行文件。桌面连接本地 socket 时按需启动同一程序的无窗口后台模式；CLI 复用这套激活流程。后台端点位于 `$XDG_RUNTIME_DIR/quaker/`，目录权限 0700，校验 socket 对端 UID。IPC 带协议版本、请求 ID 和客户端来源；版本不兼容时在入口提示升级。每次连接先取状态快照及其事件序号，再订阅增量；积压超过有界缓存或后台重启时重新取快照。关闭窗口或 CLI 退出仅释放对应连接。GPUI 的后台任务负责 IPC 和日志分页，UI 线程仅合并可见状态并重绘；实现阶段固定经过验证的 GPUI 版本或提交。[GPUI 项目说明](https://github.com/zed-industries/zed/blob/main/crates/gpui/README.md)
 
 ## 项目、配置与运行记录
 
@@ -151,23 +142,23 @@ Rust 的更新操作为“构建并重启”。可选文件监听覆盖目标及
 
 ## AI 控制协议
 
-已提供 `quaker mcp --stdio` 的只读项目目录查询入口。目录查询可见本机用户已登记的项目和组，只返回名称、类型、目录及入口标识。下表的运行控制、配置权限及日志工具属于后续阶段。首版选定 MCP **2025-11-25** 为兼容基线，实现该版本的初始化协商、`notifications/initialized`、`tools/list` 和 `tools/call`，声明 tools capability；其他版本按协商结果处理。每行一个 UTF-8 JSON-RPC 消息，stdout 专供协议，桥接诊断写 stderr。构建输出和应用日志只能作为有界工具结果返回。[MCP stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) · [MCP 工具](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
+当前采用 `quaker-projects` Skill 和本地 CLI。`quaker resolve-path <绝对路径>` 与 `quaker group-projects <组ID>` 查询当前用户已登记的项目和组，返回项目元数据和启动入口。`quaker check` 检查后台连接。CLI 成功时在 stdout 返回 JSON，失败时以非零状态退出并在 stderr 给出错误。已有 MCP 配置可继续使用兼容入口。下表的运行控制、配置权限和日志查询属于后续设计。 [项目查询 Skill](../skills/quaker-projects/SKILL.md)
 
-| 拟定工具 | 输入 | 结果 |
+| 拟定 CLI 命令 | 输入 | 结果 |
 | --- | --- | --- |
-| `quaker_list_configs` | 可选 project_id、cursor | 获授权的项目、目标、config_id、revision、显示名、在途操作及实际可用动作 |
-| `quaker_get_status` | config_id | 当前 run_id、状态、就绪度、能力和不可用原因、最近操作 ID |
-| `quaker_list_runs` | config_id，可选 cursor | 分页历史 run_id、时间、退出原因和日志可用性 |
-| `quaker_start` | config_id、revision、request_key | operation_id；已运行时返回对应 run_id |
-| `quaker_stop`、`quaker_restart`、`quaker_reload` | config_id、expected_run_id、request_key | operation_id。restart 使用运行快照；reload 只映射到可执行的显式热更新 |
-| `quaker_get_operation` | operation_id | 阶段、终态、诊断码、旧/新 run_id 或热替换统计；可轮询至结束 |
-| `quaker_read_logs` | run_id 或 operation_id（二选一）、stream，可选 cursor、limit、文本或最低级别 | 脱敏行、next_cursor、has_more、truncated；未产生日志时返回空列表 |
+| `list-configs` | 可选 project_id、cursor | 获授权的项目、目标、config_id、revision、显示名、在途操作及实际可用动作 |
+| `get-status` | config_id | 当前 run_id、状态、就绪度、能力和不可用原因、最近操作 ID |
+| `list-runs` | config_id，可选 cursor | 分页历史 run_id、时间、退出原因和日志可用性 |
+| `start` | config_id、revision、request_key | operation_id，已运行时返回对应 run_id |
+| `stop`、`restart`、`reload` | config_id、expected_run_id、request_key | operation_id。restart 使用运行快照，reload 只映射到可执行的显式热更新 |
+| `get-operation` | operation_id | 阶段、终态、诊断码、旧/新 run_id 或热替换统计，可轮询至结束 |
+| `read-logs` | run_id 或 operation_id（二选一）、stream，可选 cursor、limit、文本或最低级别 | 脱敏行、next_cursor、has_more、truncated。未产生日志时返回空列表 |
 
-所有 ID 和 request_key 为非空字符串，revision、limit 为正整数；stream 取 stdout 或 stderr。工具声明 JSON Schema 必填项、枚举和互斥项，默认拒绝未知字段。分页 cursor 不可透传为文件路径。工具结果使用 structuredContent，另附简短 text 供客户端显示。
+所有 ID 和 request_key 为非空字符串，revision、limit 为正整数，stream 取 stdout 或 stderr。CLI 校验必填项、枚举和互斥项。分页 cursor 不可透传为文件路径。命令结果使用 JSON。
 
 **一次重启的调用顺序。** AI 用 list_configs 找到用户指定配置，名称重复时按项目路径消歧；用 get_status 取得当下 run_id，带此 ID 和本次请求键调用 restart。收到 operation_id 仅代表受理。随后轮询 get_operation：构建失败时按 operation_id 读构建日志；成功时按 new_run_id 查询运行日志，再读取就绪结果。断线重连后沿用同一请求键取回原操作。若另一入口已切换实例，返回 `STALE_RUN`，避免迟到请求作用于后来启动的进程。
 
-协议错误按 JSON-RPC/MCP 处理；已识别工具的执行失败用 `isError: true` 返回 `code / message / retryable` 与可用的关联 ID。异步操作受理后的失败记在 operation 结果。领域错误涵盖 `PERMISSION_DENIED`、`STALE_CONFIG`、`STALE_RUN`、`BUSY`、`TOOLCHAIN_MISSING`、`BUILD_FAILED`、`STOP_TIMEOUT`、`UNSUPPORTED_ACTION`、`LOG_EXPIRED`。AI 重试只使用相同意图与请求键，按错误提示重新查询状态。
+命令执行失败以非零状态退出，诊断包含 `code / message / retryable` 与可用的关联 ID。异步操作受理后的失败记在 operation 结果。领域错误涵盖 `PERMISSION_DENIED`、`STALE_CONFIG`、`STALE_RUN`、`BUSY`、`TOOLCHAIN_MISSING`、`BUILD_FAILED`、`STOP_TIMEOUT`、`UNSUPPORTED_ACTION`、`LOG_EXPIRED`。AI 重试只使用相同意图与请求键，按错误提示重新查询状态。
 
 **授权与审计。** 用户在桌面选择 AI 可见配置和每份配置的读日志、启动、停止、重启、热更新权限；未授予的配置不出现在列表。后台对每次调用及关联日志重新核验作用域，包括历史运行。桥接只接受既有配置 ID，不接受任意程序、argv、环境覆盖、文件读取路径或新项目注册。后台记录调用渠道、时间、目标 ID、请求键和结果。此权限用于限制暴露给模型的工具，同一 OS 账户本身仍是本机信任边界。原始日志可能含应用自行打印的敏感数据，文件限当前用户访问；返回 AI 前屏蔽已知敏感值并限制长度，正则与已知值脱敏无法识别所有秘密。
 
@@ -180,7 +171,7 @@ Rust 的更新操作为“构建并重启”。可选文件监听覆盖目标及
 | 1 · 单目标闭环 | 桌面导入一个 Cargo bin，编辑、启动、看日志、停止；打通 SQLite、IPC 和用户服务 | 有空态；含空格的路径与参数逐项传递；关闭并重开窗口仍看到同一 run；停止后该服务控制组为空 |
 | 2 · 多项目与适配器 | Maven 与 Gradle 的 Java/Kotlin 应用（含 Spring Boot）及 Vue/React workspace | 分别以 Maven、Gradle 启动 Java 和 Kotlin 入口，并在两种构建工具下验证 Boot profile 生效；同一 Boot 入口只登记一次；JVM/Cargo 构建失败保留旧进程，Vue 和 React 包可分别启动、停止并释放端口 |
 | 3 · 更新语义 | JVM HotSwap、Boot DevTools、Rust 文件监听、Vue HMR 和 React Fast Refresh | Java 和 Kotlin 分别验证方法体变更后 PID 不变且实际行为改变；结构变化显式失败，待加载类单列；Rust 连续保存不重复启动，成功后 run ID 更新；DevTools 上下文重启与进程重启分别记账；用真实浏览器分别观察 Vue 单文件组件和 React 组件修改生效 |
-| 4 · AI 与恢复 | stdio、授权、幂等、脱敏、后台故障恢复 | 标准 MCP 客户端在无窗口时完成查询和重启；并发桌面/AI 操作最多生成一个新实例；过期 run、无权限与同键异参均拒绝；stdout 逐行可解析 |
+| 4 · AI 与恢复 | Skill + CLI、授权、幂等、脱敏、后台故障恢复 | AI 客户端通过 CLI 在无窗口时完成查询和授权重启。并发桌面与 AI 操作最多生成一个新实例，拒绝过期 run、无权限与同键异参，stdout 输出可解析 JSON |
 | 5 · 故障与容量 | 停止超时、断线、日志截断及归档清理 | 模拟拒绝退出的子进程时不创建第二实例；在构建、停止、spawn 前后终止后台可恢复或报告中断；大量 stdout/stderr 不阻塞 UI，超限返回截断标记，过期返回明确错误 |
 
 第一阶段原型优先验证三个会影响后续设计的条件：目标 Linux 桌面能运行所选 GPUI 版本；systemd 用户服务可在后台离线期间保留运行与日志；真实 Maven 和 Gradle 多模块项目均能定位 Kotlin/Java 输出目录和运行时依赖。将这些结果和实际支持版本写入后续 README 的安装与故障排查章节。
