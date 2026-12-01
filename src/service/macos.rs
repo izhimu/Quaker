@@ -7,6 +7,8 @@ use std::{
     env,
     path::Path,
     process::{Command, Output},
+    thread,
+    time::{Duration, Instant},
 };
 
 fn domain() -> String {
@@ -84,16 +86,18 @@ pub fn launch(run: &Run, plan: &Launch, logs: &Path) -> Result<()> {
     Ok(())
 }
 
+fn service_missing(output: &Output) -> bool {
+    output.status.code() == Some(113)
+        || String::from_utf8_lossy(&output.stderr).contains("Could not find service")
+}
+
 pub fn observe(run: &Run) -> Result<Observation> {
     let target = format!("{}/{}", domain(), label(&run.id));
     let output = launchctl(&["print", &target])?;
     if !output.status.success() {
         // launchctl returns ESRCH (113 on some versions) for a missing service.
         let message = String::from_utf8_lossy(&output.stderr);
-        ensure!(
-            message.contains("Could not find service") || output.status.code() == Some(113),
-            "launchctl print: {message}"
-        );
+        ensure!(service_missing(&output), "launchctl print: {message}");
         return Ok(Observation::native(
             "exited",
             "launchd 服务已结束".into(),
@@ -113,6 +117,7 @@ pub fn observe(run: &Run) -> Result<Observation> {
     let pid = field("pid").and_then(|p| p.parse().ok());
     let (status, detail) = match field("state") {
         Some("running") if pid.is_some() => ("running", String::new()),
+        Some("SIGTERMed") => ("stopping", String::new()),
         Some("not running" | "exited") => {
             let code = field("last exit code");
             let status = if code == Some("0") {
@@ -142,10 +147,30 @@ pub fn observe(run: &Run) -> Result<Observation> {
 pub fn stop(id: &str) -> Result<()> {
     let target = format!("{}/{}", domain(), label(id));
     let out = launchctl(&["bootout", &target])?;
+    if service_missing(&out) {
+        return Ok(());
+    }
     ensure!(
-        out.status.success() || out.status.code() == Some(113),
+        out.status.success(),
         "launchctl bootout: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    Ok(())
+    // bootout returns while launchd may still report SIGTERMed and own the job.
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        let output = launchctl(&["print", &target])?;
+        if service_missing(&output) {
+            return Ok(());
+        }
+        ensure!(
+            output.status.success(),
+            "launchctl print: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        ensure!(
+            Instant::now() < deadline,
+            "等待 launchd 移除服务 {target} 超时"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
 }
