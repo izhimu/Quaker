@@ -1005,7 +1005,7 @@ fn build_memory_summary(total: &MetricTotal<u128>) -> TotalCardModel {
             badge_tone: None,
             value: "—".into(),
             value_muted: true,
-            detail: "暂未采到活动项目常驻内存数据".into(),
+            detail: "暂未采到活动项目内存用量数据".into(),
             detail_color: SUBTLE_TEXT,
         },
         MetricTotal::Partial {
@@ -1021,7 +1021,7 @@ fn build_memory_summary(total: &MetricTotal<u128>) -> TotalCardModel {
             badge_tone: Some(WARNING),
             value: format_bytes(*total as f64),
             value_muted: false,
-            detail: format!("常驻内存 · 仅覆盖已采样 {sampled} / {active} 个活动项目"),
+            detail: format!("内存用量 · 仅覆盖已采样 {sampled} / {active} 个活动项目"),
             detail_color: WARNING,
         },
         MetricTotal::Complete { total, active } => TotalCardModel {
@@ -1033,7 +1033,7 @@ fn build_memory_summary(total: &MetricTotal<u128>) -> TotalCardModel {
             badge_tone: Some(SUCCESS_BRIGHT),
             value: format_bytes(*total as f64),
             value_muted: false,
-            detail: format!("常驻内存 · 已聚合全部 {active} 个活动项目"),
+            detail: format!("内存用量 · 已聚合全部 {active} 个活动项目"),
             detail_color: SUBTLE_TEXT,
         },
     }
@@ -1810,6 +1810,17 @@ mod tests {
         let mem_card = build_memory_summary(&totals.memory);
         assert_eq!(mem_card.value, "4.0 KiB");
         assert_eq!(mem_card.badge, "已采样 3/3");
+        assert!(mem_card.detail.contains("内存用量"));
+        assert!(!mem_card.detail.contains("常驻内存"));
+
+        let mem_partial = build_memory_summary(&MetricTotal::Partial {
+            total: 2048,
+            sampled: 1,
+            active: 2,
+        });
+        assert_eq!(mem_partial.badge, "仅已采样 1/2");
+        assert!(mem_partial.detail.contains("内存用量"));
+        assert!(mem_partial.detail.contains("仅覆盖已采样 1 / 2"));
 
         // Legacy daemon without sampled_at and cpu_percent -> Unavailable CPU with distinct message
         let legacy = vec![sample_instance("cfg-1", "run-1", None, None)];
@@ -1824,6 +1835,10 @@ mod tests {
         assert_eq!(
             build_cpu_summary(&totals.cpu, true).detail,
             "等待第 2 份采样完成以计算 CPU"
+        );
+        assert_eq!(
+            build_memory_summary(&totals.memory).detail,
+            "暂未采到活动项目内存用量数据"
         );
     }
 }
