@@ -103,6 +103,13 @@ impl QuakerApp {
         }
     }
 
+    pub(super) fn quit_desktop(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+        self.close_prompt = None;
+        window.remove_window();
+        #[cfg(not(target_os = "linux"))]
+        _cx.quit();
+    }
+
     pub(super) fn cancel_close_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(prompt) = self.close_prompt.take() {
             if prompt.visible {
@@ -190,11 +197,8 @@ impl QuakerApp {
             .is_some_and(|prompt| prompt.remember_choice);
         let prefer_tray = self.prefer_tray && !tray_unavailable;
         let on_tray = Rc::new(cx.listener(|this, _, window, cx| this.close_to_tray(window, cx)));
-        let on_quit = Rc::new(cx.listener(|this, _, window, _cx| {
-            this.close_prompt = None;
-            window.remove_window();
-            #[cfg(not(target_os = "linux"))]
-            _cx.quit();
+        let on_quit = Rc::new(cx.listener(|this, _, window, cx| {
+            this.quit_desktop(window, cx);
         }));
         let on_cancel = Rc::new(cx.listener(|this, _, window, cx| {
             this.cancel_close_prompt(window, cx);

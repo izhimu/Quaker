@@ -2,11 +2,11 @@ mod font_picker;
 
 pub(super) use font_picker::TerminalFontPicker;
 
-use std::{ops::RangeInclusive, path::PathBuf, process::Command, rc::Rc};
+use std::{ops::RangeInclusive, path::PathBuf, process::Command, rc::Rc, time::Duration};
 
 use gpui::{
-    Context, Entity, Focusable, KeyDownEvent, SharedString, Subscription, TextSystem, Window, div,
-    font, prelude::*, px, rgb,
+    Context, Entity, Focusable, KeyDownEvent, SharedString, Subscription, Task, TextSystem, Window,
+    div, font, prelude::*, px, relative, rgb,
 };
 use quaker_backend::{
     ArgumentKind,
@@ -18,7 +18,7 @@ use quaker_backend::{
 
 use super::{
     EditorScope, JVM_ARGUMENTS_HINT, NotificationKind, QuakerApp, argument_kind_bar,
-    argument_source_label,
+    argument_source_label, runtime_dashboard::format_bytes,
 };
 use crate::{
     components::{
@@ -36,7 +36,7 @@ use crate::{
         ACCENT, BACKGROUND, BORDER_SUBTLE, CONSOLE_BG, DANGER, MUTED, PANEL, SUBTLE_TEXT, SUCCESS,
         SUCCESS_BRIGHT, SURFACE, TEXT, WARNING, kind_label, ui_length, with_opacity,
     },
-    update::{self, Check as UpdateCheck},
+    update::{self, UpdatePhase, UpdateSnapshot, Updater},
 };
 
 const SKILL_CHECK_KEY: &str = "settings:skill-check";
@@ -63,13 +63,30 @@ impl SettingsTab {
     ];
 }
 
-pub(super) enum UpdateState {
-    Idle,
-    Checking,
-    Checked(UpdateCheck),
-    Installing,
-    Installed(String),
-    Error(String),
+const UPDATE_POLL_INTERVAL: Duration = Duration::from_millis(150);
+
+#[derive(Default)]
+pub(super) struct UpdateUiState {
+    updater: Option<Updater>,
+    snapshot: Option<UpdateSnapshot>,
+    in_flight: bool,
+    restarting: bool,
+    poll_task: Option<Task<()>>,
+}
+
+impl UpdateUiState {
+    fn should_poll(&self) -> bool {
+        self.in_flight
+            || self.snapshot.as_ref().is_some_and(|snapshot| {
+                matches!(
+                    snapshot.phase,
+                    UpdatePhase::Checking
+                        | UpdatePhase::Downloading
+                        | UpdatePhase::Verifying
+                        | UpdatePhase::Installing
+                )
+            })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -196,6 +213,11 @@ impl QuakerApp {
             self.ensure_settings_type_editor(cx);
         } else if tab == SettingsTab::Ai {
             self.check_skill_status(cx);
+        }
+        if tab == SettingsTab::Updates {
+            self.on_open_updates_view(cx);
+        } else {
+            self.on_leave_updates_view();
         }
         cx.notify();
     }
@@ -481,23 +503,96 @@ impl QuakerApp {
         .detach();
     }
 
+    pub(super) fn init_updater(&mut self, cx: &mut Context<Self>) {
+        let task = cx.background_executor().spawn(async { Updater::default() });
+        cx.spawn(async move |this, cx| {
+            let updater = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.update_ui.updater = Some(updater);
+                this.sync_update_snapshot();
+                if this.settings_open && this.settings_tab == SettingsTab::Updates {
+                    this.ensure_update_polling(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn sync_update_snapshot(&mut self) {
+        if let Some(updater) = &self.update_ui.updater {
+            self.update_ui.snapshot = Some(updater.snapshot());
+        }
+    }
+
+    pub(super) fn on_open_updates_view(&mut self, cx: &mut Context<Self>) {
+        self.sync_update_snapshot();
+        self.ensure_update_polling(cx);
+    }
+
+    pub(super) fn on_leave_updates_view(&mut self) {
+        self.update_ui.poll_task = None;
+    }
+
+    fn ensure_update_polling(&mut self, cx: &mut Context<Self>) {
+        let should_poll = self.settings_open
+            && self.settings_tab == SettingsTab::Updates
+            && self.update_ui.should_poll();
+        if !should_poll {
+            self.update_ui.poll_task = None;
+            return;
+        }
+        if self.update_ui.poll_task.is_some() {
+            return;
+        }
+        self.update_ui.poll_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(UPDATE_POLL_INTERVAL).await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        this.sync_update_snapshot();
+                        let active = this.settings_open
+                            && this.settings_tab == SettingsTab::Updates
+                            && this.update_ui.should_poll();
+                        if !active {
+                            this.update_ui.poll_task = None;
+                        }
+                        cx.notify();
+                        active
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
     fn check_for_update(&mut self, cx: &mut Context<Self>) {
-        if matches!(
-            self.update_state,
-            UpdateState::Checking | UpdateState::Installing | UpdateState::Installed(_)
+        let Some(updater) = self.update_ui.updater.clone() else {
+            return;
+        };
+        if self.update_ui.in_flight || self.update_ui.restarting {
+            return;
+        }
+        let snapshot = updater.snapshot();
+        self.update_ui.snapshot = Some(snapshot.clone());
+        if !matches!(
+            snapshot.phase,
+            UpdatePhase::Idle | UpdatePhase::Available | UpdatePhase::Failed
         ) {
             return;
         }
-        self.update_state = UpdateState::Checking;
+        self.update_ui.in_flight = true;
+        self.ensure_update_polling(cx);
         cx.notify();
-        let task = cx.background_executor().spawn(async { update::check() });
+        let task = cx.background_executor().spawn(async move { updater.check() });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let _result = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.update_state = match result {
-                    Ok(result) => UpdateState::Checked(result),
-                    Err(error) => UpdateState::Error(format!("检查更新失败：{error:#}")),
-                };
+                this.update_ui.in_flight = false;
+                this.update_ui.poll_task = None;
+                this.sync_update_snapshot();
                 cx.notify();
             });
         })
@@ -505,55 +600,328 @@ impl QuakerApp {
     }
 
     fn install_update(&mut self, cx: &mut Context<Self>) {
-        let UpdateState::Checked(UpdateCheck::Available(release)) = &self.update_state else {
+        let Some(updater) = self.update_ui.updater.clone() else {
             return;
         };
-        let release = release.clone();
-        self.update_state = UpdateState::Installing;
+        if self.update_ui.in_flight || self.update_ui.restarting {
+            return;
+        }
+        let snapshot = updater.snapshot();
+        self.update_ui.snapshot = Some(snapshot.clone());
+        if !snapshot.supported || snapshot.phase != UpdatePhase::Available {
+            return;
+        }
+        self.update_ui.in_flight = true;
+        self.ensure_update_polling(cx);
         cx.notify();
-        let task = cx.background_executor().spawn(async move {
-            release.install()?;
-            Ok::<_, anyhow::Error>(release.version.to_string())
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { updater.install() });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let _result = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.update_state = match result {
-                    Ok(version) => UpdateState::Installed(version),
-                    Err(error) => UpdateState::Error(format!("安装更新失败：{error:#}")),
-                };
+                this.update_ui.in_flight = false;
+                this.update_ui.poll_task = None;
+                this.sync_update_snapshot();
                 cx.notify();
             });
         })
         .detach();
     }
 
+    fn cancel_update_install(&mut self, cx: &mut Context<Self>) {
+        let Some(updater) = &self.update_ui.updater else {
+            return;
+        };
+        if updater.cancel() {
+            self.sync_update_snapshot();
+            cx.notify();
+        }
+    }
+
+    fn restart_for_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(updater) = self.update_ui.updater.clone() else {
+            return;
+        };
+        if self.update_ui.in_flight || self.update_ui.restarting {
+            return;
+        }
+        let snapshot = updater.snapshot();
+        self.update_ui.snapshot = Some(snapshot.clone());
+        if snapshot.phase != UpdatePhase::ReadyToRestart {
+            return;
+        }
+        self.update_ui.restarting = true;
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { updater.restart() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = cx.update(|window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.update_ui.restarting = false;
+                    this.sync_update_snapshot();
+                    if result.is_ok() {
+                        this.quit_desktop(window, cx);
+                    } else {
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn render_settings_updates(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let install_hint = update::manual_install_hint();
-        let checking = matches!(self.update_state, UpdateState::Checking);
-        let installing = matches!(self.update_state, UpdateState::Installing);
-        let installed = matches!(self.update_state, UpdateState::Installed(_));
-        let available = matches!(
-            self.update_state,
-            UpdateState::Checked(UpdateCheck::Available(_))
-        );
-        let status = match &self.update_state {
-            UpdateState::Idle | UpdateState::Checking => None,
-            UpdateState::Checked(UpdateCheck::NoRelease) => Some("GitHub 暂无正式发行版。".into()),
-            UpdateState::Checked(UpdateCheck::Current) => {
-                Some("GitHub 暂无比当前版本更新的正式发行版。".into())
+        let snapshot = self.update_ui.snapshot.as_ref();
+        let in_flight = self.update_ui.in_flight;
+        let restarting = self.update_ui.restarting;
+        let phase = snapshot.map(|snap| effective_update_phase(snap, in_flight));
+        let current_version = snapshot
+            .map(|snap| snap.current_version.as_str())
+            .unwrap_or(env!("CARGO_PKG_VERSION"));
+        let header_badge = match (snapshot, phase) {
+            (Some(_), Some(UpdatePhase::ReadyToRestart)) => {
+                Some(status_badge(Some("running"), "待重启生效".into()).into_any_element())
             }
-            UpdateState::Checked(UpdateCheck::Unavailable(version)) => {
-                Some(format!("已发布 {version}，当前架构暂无可校验的安装包。"))
+            (Some(snap), Some(UpdatePhase::Available)) if snap.supported => {
+                Some(status_badge(Some("building"), "发现新版本".into()).into_any_element())
             }
-            UpdateState::Checked(UpdateCheck::Available(release)) => {
-                Some(format!("发现新版本 {}。", release.version))
+            (Some(_), Some(UpdatePhase::Failed)) => {
+                Some(status_badge(Some("failed"), "更新失败".into()).into_any_element())
             }
-            UpdateState::Installing => Some("正在下载、校验并安装，请保持 Quaker 打开。".into()),
-            UpdateState::Installed(version) => Some(format!(
-                "已安装 {version}。保存当前编辑后，退出并重新打开 Quaker。正在运行的后台会在下次启动时载入新版。"
-            )),
-            UpdateState::Error(message) => Some(message.clone()),
+            _ => None,
+        };
+
+        let mut card = settings_card("版本信息").child(kv_row(
+            "当前运行版本",
+            format!("Quaker {current_version}"),
+        ));
+        if let Some(target_version) = snapshot.and_then(|snap| snap.target_version.as_deref()) {
+            card = card.child(kv_row("目标版本", format!("Quaker {target_version}")));
+        }
+
+        let card = match (snapshot, phase) {
+            (None, _) => card
+                .child(div().text_xs().text_color(rgb(MUTED)).child("正在检测当前安装方式…"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(spinning_secondary_button(
+                            "settings-check-update",
+                            "icons/refresh.svg",
+                            "检查更新".into(),
+                            false,
+                            false,
+                            |_, _, _| {},
+                        ))
+                        .child(secondary_button(
+                            "settings-open-releases",
+                            None,
+                            "查看 GitHub 发行版".into(),
+                            true,
+                            |_, _, cx| cx.open_url(update::RELEASES_PAGE),
+                        )),
+                ),
+            (Some(snap), Some(phase)) => {
+                let cancelling = snap.message.as_deref() == Some("正在取消下载。");
+                let card = match phase {
+                    UpdatePhase::Idle => {
+                        let status = snap.message.as_deref().map(|message| {
+                            let color = if !snap.supported && snap.target_version.is_none() {
+                                MUTED
+                            } else {
+                                TEXT
+                            };
+                            (message.to_owned(), color)
+                        });
+                        card.when_some(status, |card, (message, color)| {
+                            card.child(div().text_xs().text_color(rgb(color)).child(message))
+                        })
+                    }
+                    UpdatePhase::Checking => card.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("正在从 GitHub Releases 检查最新版本…"),
+                    ),
+                    UpdatePhase::Available => {
+                        let (message, color) = if snap.supported {
+                            let msg = snap.message.clone().unwrap_or_else(|| {
+                                format!(
+                                    "发现新版本 {}，确认后将在应用内直接下载、校验并安装。",
+                                    snap.target_version.as_deref().unwrap_or_default()
+                                )
+                            });
+                            (msg, TEXT)
+                        } else {
+                            let msg = snap
+                                .message
+                                .clone()
+                                .unwrap_or_else(|| "当前安装需通过 GitHub Releases 手动升级。".into());
+                            (msg, MUTED)
+                        };
+                        card.child(div().text_xs().text_color(rgb(color)).child(message))
+                    }
+                    UpdatePhase::Downloading => {
+                        let progress = describe_download_progress(
+                            snap.downloaded_bytes,
+                            snap.total_bytes,
+                        );
+                        let stage = if cancelling {
+                            "正在取消下载…"
+                        } else {
+                            "正在下载更新包…"
+                        };
+                        card.child(render_update_progress(stage, progress, false))
+                    }
+                    UpdatePhase::Verifying => {
+                        let progress = describe_download_progress(
+                            snap.downloaded_bytes,
+                            snap.total_bytes,
+                        );
+                        card.child(render_update_progress(
+                            "正在校验文件大小与 SHA-256 摘要…",
+                            progress,
+                            false,
+                        ))
+                    }
+                    UpdatePhase::Installing => {
+                        let progress = describe_download_progress(
+                            snap.downloaded_bytes,
+                            snap.total_bytes,
+                        );
+                        card.child(render_update_progress(
+                            "正在安装并验证新版 Quaker，请保持应用打开…",
+                            progress,
+                            true,
+                        ))
+                    }
+                    UpdatePhase::ReadyToRestart => {
+                        if snap.retryable {
+                            let msg = snap
+                                .message
+                                .as_deref()
+                                .unwrap_or("启动新版 Quaker 失败，可以重试。");
+                            card.child(settings_notice_banner(true, msg.to_owned()))
+                        } else {
+                            let msg = format!(
+                                "已完成 {} 安装与验证。点击「立即重启」切换到新版，现有服务与后台会继续运行。",
+                                snap.target_version.as_deref().unwrap_or("新版本")
+                            );
+                            card.child(settings_notice_banner(false, msg))
+                        }
+                    }
+                    UpdatePhase::Failed => {
+                        let msg = snap.message.as_deref().unwrap_or("检查或安装更新失败");
+                        card.child(settings_notice_banner(true, msg.to_owned()))
+                    }
+                };
+
+                let mut actions = div().flex().flex_wrap().items_center().gap_2();
+                match phase {
+                    UpdatePhase::Idle
+                    | UpdatePhase::Checking
+                    | UpdatePhase::Available
+                    | UpdatePhase::Failed => {
+                        let checking = phase == UpdatePhase::Checking;
+                        let can_check = !in_flight
+                            && !restarting
+                            && (phase != UpdatePhase::Failed || snap.retryable);
+                        let check_label = if checking {
+                            "正在检查…"
+                        } else if phase == UpdatePhase::Failed && snap.retryable {
+                            "重试"
+                        } else {
+                            "检查更新"
+                        };
+                        actions = actions.child(spinning_secondary_button(
+                            "settings-check-update",
+                            "icons/refresh.svg",
+                            check_label.into(),
+                            can_check,
+                            checking,
+                            cx.listener(|this, _, _, cx| this.check_for_update(cx)),
+                        ));
+                        if phase == UpdatePhase::Available && snap.supported {
+                            let on_install = Rc::new(cx.listener(|this, _, _, cx| {
+                                this.install_update(cx);
+                            }));
+                            actions = actions.child(animated_enter(
+                                "settings-install-btn-enter",
+                                DURATION_FAST,
+                                ease_out_cubic,
+                                move |delta| {
+                                    let on_install = Rc::clone(&on_install);
+                                    div()
+                                        .opacity(delta)
+                                        .child(primary_button(
+                                            "settings-install-update",
+                                            None,
+                                            "下载并安装".into(),
+                                            !in_flight && !restarting,
+                                            move |e, w, cx| on_install(e, w, cx),
+                                        ))
+                                        .into_any_element()
+                                },
+                            ));
+                        }
+                        if !snap.supported && snap.target_version.is_some() && !checking {
+                            actions = actions.child(primary_button(
+                                "settings-open-releases",
+                                None,
+                                "查看 GitHub 发行版".into(),
+                                true,
+                                |_, _, cx| cx.open_url(update::RELEASES_PAGE),
+                            ));
+                        } else {
+                            actions = actions.child(secondary_button(
+                                "settings-open-releases",
+                                None,
+                                "查看 GitHub 发行版".into(),
+                                true,
+                                |_, _, cx| cx.open_url(update::RELEASES_PAGE),
+                            ));
+                        }
+                    }
+                    UpdatePhase::Downloading => {
+                        actions = actions.child(secondary_button(
+                            "settings-cancel-update",
+                            None,
+                            if cancelling {
+                                "正在取消…"
+                            } else {
+                                "取消下载"
+                            }
+                            .into(),
+                            !cancelling,
+                            cx.listener(|this, _, _, cx| this.cancel_update_install(cx)),
+                        ));
+                    }
+                    UpdatePhase::Verifying | UpdatePhase::Installing => {}
+                    UpdatePhase::ReadyToRestart => {
+                        let restart_label = if restarting {
+                            "正在重启…"
+                        } else if snap.retryable {
+                            "重试重启"
+                        } else {
+                            "立即重启"
+                        };
+                        actions = actions.child(primary_button(
+                            "settings-restart-update",
+                            Some("icons/refresh.svg"),
+                            restart_label.into(),
+                            !restarting,
+                            cx.listener(|this, _, window, cx| this.restart_for_update(window, cx)),
+                        ));
+                    }
+                }
+                card.child(actions)
+            }
+            _ => unreachable!(),
         };
 
         div()
@@ -563,87 +931,9 @@ impl QuakerApp {
             .child(settings_page_header(
                 "软件更新",
                 "从 GitHub Releases 获取正式版本。",
-                None,
+                header_badge,
             ))
-            .child(
-                settings_card("版本信息")
-                    .child(kv_row(
-                        "当前运行版本",
-                        concat!("Quaker ", env!("CARGO_PKG_VERSION")),
-                    ))
-                    .when_some(install_hint, |card, hint| {
-                        card.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child(hint),
-                        )
-                    })
-                    .child(animated_collapse(
-                        "settings-update-status-collapse",
-                        status.is_some(),
-                        DURATION_FAST,
-                        div()
-                            .text_sm()
-                            .text_color(rgb(
-                                if matches!(self.update_state, UpdateState::Error(_)) {
-                                    DANGER
-                                } else {
-                                    TEXT
-                                },
-                            ))
-                            .child(status.unwrap_or_default()),
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(spinning_secondary_button(
-                                "settings-check-update",
-                                "icons/refresh.svg",
-                                if checking {
-                                    "正在检查…"
-                                } else {
-                                    "检查更新"
-                                }
-                                .into(),
-                                !checking && !installing && !installed,
-                                checking,
-                                cx.listener(|this, _, _, cx| this.check_for_update(cx)),
-                            ))
-                            .when(install_hint.is_none() && available, |actions| {
-                                let on_install = Rc::new(cx.listener(|this, _, _, cx| {
-                                    this.install_update(cx);
-                                }));
-                                actions.child(animated_enter(
-                                    "settings-install-btn-enter",
-                                    DURATION_FAST,
-                                    ease_out_cubic,
-                                    move |delta| {
-                                        let on_install = Rc::clone(&on_install);
-                                        div()
-                                            .opacity(delta)
-                                            .child(secondary_button(
-                                                "settings-install-update",
-                                                None,
-                                                "下载并安装".into(),
-                                                true,
-                                                move |e, w, cx| on_install(e, w, cx),
-                                            ))
-                                            .into_any_element()
-                                    },
-                                ))
-                            })
-                            .child(secondary_button(
-                                "settings-open-releases",
-                                None,
-                                "查看 GitHub 发行版".into(),
-                                true,
-                                |_, _, cx| cx.open_url(update::RELEASES_PAGE),
-                            )),
-                    ),
-            )
+            .child(card)
     }
 
     pub(super) fn render_settings_appearance(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -2054,4 +2344,181 @@ fn settings_notice_banner(is_error: bool, message: impl Into<SharedString>) -> i
                 .text_color(rgb(text_color))
                 .child(message.into()),
         )
+}
+
+#[derive(Debug, PartialEq)]
+struct DownloadProgress {
+    label: String,
+    ratio: Option<f32>,
+}
+
+fn effective_update_phase(snapshot: &UpdateSnapshot, in_flight: bool) -> UpdatePhase {
+    if !in_flight {
+        return snapshot.phase;
+    }
+    match snapshot.phase {
+        UpdatePhase::Idle | UpdatePhase::Failed => UpdatePhase::Checking,
+        UpdatePhase::Available => UpdatePhase::Downloading,
+        phase => phase,
+    }
+}
+
+fn describe_download_progress(
+    downloaded_bytes: Option<u64>,
+    total_bytes: Option<u64>,
+) -> DownloadProgress {
+    match (downloaded_bytes, total_bytes) {
+        (Some(downloaded), Some(total)) if total > 0 => {
+            let ratio = (downloaded as f64 / total as f64).clamp(0.0, 1.0);
+            DownloadProgress {
+                label: format!(
+                    "{} / {}（{:.0}%）",
+                    format_bytes(downloaded as f64),
+                    format_bytes(total as f64),
+                    ratio * 100.0
+                ),
+                ratio: Some(ratio as f32),
+            }
+        }
+        (None, Some(total)) if total > 0 => DownloadProgress {
+            label: format!("0 B / {}（0%）", format_bytes(total as f64)),
+            ratio: Some(0.0),
+        },
+        (Some(downloaded), _) => DownloadProgress {
+            label: format!("已接收 {}（总大小未知）", format_bytes(downloaded as f64)),
+            ratio: None,
+        },
+        (None, _) => DownloadProgress {
+            label: "总大小未知，等待数据…".into(),
+            ratio: None,
+        },
+    }
+}
+
+fn render_update_progress(
+    stage: &'static str,
+    progress: DownloadProgress,
+    installing: bool,
+) -> impl IntoElement {
+    let accent = if installing { SUCCESS_BRIGHT } else { ACCENT };
+    let bar = match progress.ratio {
+        Some(ratio) => div()
+            .h(ui_length(6.))
+            .w_full()
+            .rounded_full()
+            .overflow_hidden()
+            .bg(rgb(BACKGROUND))
+            .border_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .child(
+                div()
+                    .h_full()
+                    .w(relative(ratio))
+                    .rounded_full()
+                    .bg(rgb(accent)),
+            )
+            .into_any_element(),
+        None => div()
+            .text_xs()
+            .text_color(rgb(SUBTLE_TEXT))
+            .child("未提供总字节数，无法预估剩余百分比。")
+            .into_any_element(),
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded_md()
+        .bg(rgb(BACKGROUND))
+        .border_1()
+        .border_color(rgb(BORDER_SUBTLE))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(spinning_icon(
+                            "settings-update-stage-spin",
+                            true,
+                            "icons/refresh.svg",
+                            13.,
+                            accent,
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(TEXT))
+                                .truncate()
+                                .child(stage),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .whitespace_nowrap()
+                        .child(progress.label),
+                ),
+        )
+        .child(bar)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describes_known_and_unknown_total_download_progress_honestly() {
+        let known = describe_download_progress(Some(512), Some(1024));
+        assert_eq!(known.label, "512 B / 1.0 KiB（50%）");
+        assert_eq!(known.ratio, Some(0.5));
+
+        let unknown_bytes = describe_download_progress(Some(2048), None);
+        assert_eq!(unknown_bytes.label, "已接收 2.0 KiB（总大小未知）");
+        assert_eq!(unknown_bytes.ratio, None);
+
+        let zero_total = describe_download_progress(Some(256), Some(0));
+        assert_eq!(zero_total.label, "已接收 256 B（总大小未知）");
+        assert_eq!(zero_total.ratio, None);
+
+        let empty_unknown = describe_download_progress(None, None);
+        assert_eq!(empty_unknown.label, "总大小未知，等待数据…");
+        assert_eq!(empty_unknown.ratio, None);
+    }
+
+    #[test]
+    fn effective_update_phase_masks_dispatch_lag_without_altering_active_phases() {
+        let mut snap = UpdateSnapshot {
+            current_version: "0.1.1".into(),
+            target_version: Some("0.1.2".into()),
+            supported: true,
+            phase: UpdatePhase::Idle,
+            downloaded_bytes: None,
+            total_bytes: None,
+            message: None,
+            retryable: false,
+        };
+        assert_eq!(effective_update_phase(&snap, false), UpdatePhase::Idle);
+        assert_eq!(effective_update_phase(&snap, true), UpdatePhase::Checking);
+
+        snap.phase = UpdatePhase::Available;
+        assert_eq!(effective_update_phase(&snap, true), UpdatePhase::Downloading);
+
+        snap.phase = UpdatePhase::Verifying;
+        assert_eq!(effective_update_phase(&snap, true), UpdatePhase::Verifying);
+
+        snap.phase = UpdatePhase::Failed;
+        assert_eq!(effective_update_phase(&snap, true), UpdatePhase::Checking);
+    }
 }

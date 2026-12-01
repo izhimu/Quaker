@@ -14,7 +14,7 @@ use std::{
 use log_console::{LogConsole, LogFollowChanged};
 use run_history::{RunDeletion, RunDeletionSnapshot};
 use runtime_dashboard::RuntimeDashboard;
-use settings::{AppearanceInputs, SettingsTab, TerminalFontPicker, UpdateState};
+use settings::{AppearanceInputs, SettingsTab, TerminalFontPicker, UpdateUiState};
 #[cfg(target_os = "linux")]
 use std::sync::mpsc::Sender;
 use window_tray::ClosePrompt;
@@ -185,7 +185,7 @@ pub struct QuakerApp {
     runs_generation: u64,
     logs_generation: u64,
     polling_active: bool,
-    runtime_dashboard: Option<RuntimeDashboard>,
+    runtime_dashboard: RuntimeDashboard,
     dashboard_focus: FocusHandle,
     dashboard_trigger_focus: FocusHandle,
     editor_scope: EditorScope,
@@ -208,7 +208,7 @@ pub struct QuakerApp {
     cli_check: Option<Result<quaker_backend::cli::Check, String>>,
     last_cli_check_banner: std::cell::RefCell<Option<(bool, String)>>,
     skill_status: Option<Result<quaker_backend::cli::SkillStatusReport, String>>,
-    update_state: UpdateState,
+    update_ui: UpdateUiState,
     auto_poll_logs: bool,
     follow_log_output: bool,
     auto_switch_stdout: bool,
@@ -314,7 +314,7 @@ impl QuakerApp {
             runs_generation: 0,
             logs_generation: 0,
             polling_active: false,
-            runtime_dashboard: None,
+            runtime_dashboard: RuntimeDashboard::default(),
             dashboard_focus: cx.focus_handle(),
             dashboard_trigger_focus: cx.focus_handle(),
             editor_scope: EditorScope::Target,
@@ -337,7 +337,7 @@ impl QuakerApp {
             cli_check: None,
             last_cli_check_banner: std::cell::RefCell::new(None),
             skill_status: None,
-            update_state: UpdateState::Idle,
+            update_ui: UpdateUiState::default(),
             auto_poll_logs: ui_state.auto_poll_logs,
             follow_log_output: ui_state.follow_log_output,
             auto_switch_stdout: ui_state.auto_switch_stdout,
@@ -385,6 +385,7 @@ impl QuakerApp {
             app.restore_window(resume, cx);
         }
         Self::register_close_handler(window, cx);
+        app.init_updater(cx);
         app.refresh(cx);
         app
     }
@@ -456,7 +457,7 @@ impl QuakerApp {
             || self.notifications_open
             || self.remove_confirmation.is_some()
             || self.settings_open
-            || self.runtime_dashboard.is_some()
+            || self.runtime_dashboard.is_open()
             || self.params_modal_open
             || self.detail_info_open
     }
@@ -473,11 +474,13 @@ impl QuakerApp {
         }
         self.settings_open = true;
         window.focus(&self.settings_focus);
+        self.sync_update_snapshot();
         self.select_settings_tab(self.settings_tab, cx);
     }
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
+        self.on_leave_updates_view();
         self.terminal_font_picker.close();
         window.focus(&self.tree_focus);
         cx.notify();
@@ -541,6 +544,7 @@ impl QuakerApp {
     fn set_error(&mut self, error: IpcError) {
         if error.transport {
             self.connected = false;
+            self.runtime_dashboard.clear_samples();
         }
         self.push_notification(
             NotificationKind::Error,
@@ -649,6 +653,7 @@ impl QuakerApp {
                         this.prune_tree_state();
                         this.replace_configs(configs, cx);
                         this.ensure_live_polling(cx);
+                        this.sync_runtime_dashboard_polling(cx);
                     }
                     Err(error) => {
                         if !quiet || error.transport {
@@ -1013,7 +1018,7 @@ impl QuakerApp {
     fn on_tree_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_open
             || self.params_modal_open
-            || self.runtime_dashboard.is_some()
+            || self.runtime_dashboard.is_open()
             || self.detail_info_open
             || self.remove_confirmation.is_some()
             || self.close_prompt.is_some()
@@ -1914,6 +1919,7 @@ impl QuakerApp {
                         this.refresh_quiet(cx);
                         this.load_runs(cx);
                         this.ensure_live_polling(cx);
+                        this.sync_runtime_dashboard_polling(cx);
                     }
                     Err(error) => {
                         let build_failed = error.code == "BUILD_FAILED";
@@ -1999,6 +2005,7 @@ impl QuakerApp {
                         this.set_notice(format!("停止完成：{} · {}", run.id, run.status));
                         this.refresh_quiet(cx);
                         this.load_runs(cx);
+                        this.sync_runtime_dashboard_polling(cx);
                     }
                     Err(error) => {
                         this.set_error(error);
@@ -3647,6 +3654,14 @@ impl QuakerApp {
                                 .as_ref()
                                 .map(|run| status_label(&run.status))
                         };
+                        let sampled_metrics = config.current_run.as_ref().and_then(|run| {
+                            self.runtime_dashboard.instance_metrics(&config.id, &run.id)
+                        });
+                        let row_metrics = config_row_metrics(
+                            self.connected,
+                            config.current_run.as_ref(),
+                            sampled_metrics,
+                        );
                         let on_select_config = Rc::new(cx.listener(move |this, _, _, cx| {
                             this.tree_keyboard_active = false;
                             this.select_config(id.clone(), cx);
@@ -3674,13 +3689,16 @@ impl QuakerApp {
                             move |[bg, text_color, cursor_border]| {
                                 let on_select_config = Rc::clone(&on_select_config);
                                 let status_text = status_text.clone();
+                                let row_metrics = row_metrics.clone();
                                 div()
                                     .id(SharedString::from(format!("config-{config_id_for_row}")))
-                                    .h(ui_length(28.))
+                                    .min_h(ui_length(28.))
                                     .px_2p5()
+                                    .py_1()
                                     .flex()
-                                    .items_center()
-                                    .gap_2()
+                                    .flex_col()
+                                    .justify_center()
+                                    .gap_1()
                                     .rounded_sm()
                                     .cursor_pointer()
                                     .border_1()
@@ -3693,37 +3711,107 @@ impl QuakerApp {
                                     .on_click(move |event, window, cx| {
                                         on_select_config(event, window, cx)
                                     })
-                                    .child(svg_icon(
-                                        "icons/box.svg",
-                                        12.,
-                                        if selected { TEXT } else { MUTED },
-                                    ))
                                     .child(
                                         div()
-                                            .flex_1()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
                                             .min_w_0()
-                                            .text_xs()
-                                            .text_color(text_color)
-                                            .truncate()
-                                            .child(target_name.clone()),
+                                            .child(svg_icon(
+                                                "icons/box.svg",
+                                                12.,
+                                                if selected { TEXT } else { MUTED },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .text_color(text_color)
+                                                    .truncate()
+                                                    .child(target_name.clone()),
+                                            )
+                                            .child(pulse_dot(
+                                                SharedString::from(format!(
+                                                    "config-dot-{config_id_for_row}"
+                                                )),
+                                                status_color,
+                                                status_active,
+                                                6.,
+                                            ))
+                                            .when_some(status_text, |row, label| {
+                                                row.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(status_color))
+                                                        .whitespace_nowrap()
+                                                        .child(label),
+                                                )
+                                            }),
                                     )
-                                    .child(pulse_dot(
-                                        SharedString::from(format!(
-                                            "config-dot-{config_id_for_row}"
-                                        )),
-                                        status_color,
-                                        status_active,
-                                        6.,
-                                    ))
-                                    .when_some(status_text, |row, label| {
-                                        row.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(rgb(status_color))
-                                                .whitespace_nowrap()
-                                                .child(label),
-                                        )
-                                    })
+                                    .when_some(
+                                        row_metrics,
+                                        |col, (cpu_text, cpu_color, mem_text, mem_color)| {
+                                            let cpu_weight = if cpu_text == "—" {
+                                                gpui::FontWeight::NORMAL
+                                            } else {
+                                                gpui::FontWeight::MEDIUM
+                                            };
+                                            let mem_weight = if mem_text == "—" {
+                                                gpui::FontWeight::NORMAL
+                                            } else {
+                                                gpui::FontWeight::MEDIUM
+                                            };
+                                            col.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "config-metrics-{config_id_for_row}"
+                                                    )))
+                                                    .pl(ui_length(20.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_end()
+                                                    .gap_2p5()
+                                                    .text_size(ui_length(11.))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .child(
+                                                                div()
+                                                                    .text_color(rgb(SUBTLE_TEXT))
+                                                                    .child("CPU"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .font_weight(cpu_weight)
+                                                                    .text_color(rgb(cpu_color))
+                                                                    .whitespace_nowrap()
+                                                                    .child(cpu_text),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .child(
+                                                                div()
+                                                                    .text_color(rgb(SUBTLE_TEXT))
+                                                                    .child("内存"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .font_weight(mem_weight)
+                                                                    .text_color(rgb(mem_color))
+                                                                    .whitespace_nowrap()
+                                                                    .child(mem_text),
+                                                            ),
+                                                    ),
+                                            )
+                                        },
+                                    )
                                     .into_any_element()
                             },
                         ))
@@ -6026,7 +6114,7 @@ impl Render for QuakerApp {
                     } else if this.run_deletion.is_some() {
                         this.cancel_run_deletion(window, cx);
                         cx.stop_propagation();
-                    } else if this.runtime_dashboard.is_some() {
+                    } else if this.runtime_dashboard.is_open() {
                         this.close_runtime_dashboard(window, cx);
                         cx.stop_propagation();
                     } else if this.settings_open {
@@ -6297,6 +6385,35 @@ fn settings_nav_item(
     })
 }
 
+fn config_row_metrics(
+    connected: bool,
+    run: Option<&Run>,
+    sampled: Option<(Option<f64>, Option<u64>)>,
+) -> Option<(String, u32, String, u32)> {
+    if !connected {
+        return None;
+    }
+    let run = run?;
+    let show = run.status == "running"
+        || sampled.is_some_and(|(cpu, mem)| cpu.is_some() || mem.is_some());
+    if !show {
+        return None;
+    }
+    let (cpu, mem) = sampled.unwrap_or((None, None));
+    let cpu_text = runtime_dashboard::format_percent(cpu);
+    let cpu_color = match cpu {
+        Some(value) if value >= 80.0 => WARNING,
+        Some(_) => TEXT,
+        None => MUTED,
+    };
+    let mem_text = mem.map_or_else(
+        || "—".to_string(),
+        |bytes| runtime_dashboard::format_bytes(bytes as f64),
+    );
+    let mem_color = if mem.is_some() { TEXT } else { MUTED };
+    Some((cpu_text, cpu_color, mem_text, mem_color))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6307,6 +6424,38 @@ mod tests {
             kind,
             message: format!("msg-{id}"),
         }
+    }
+
+    #[test]
+    fn config_row_metrics_handles_zero_unavailable_and_disconnected_states() {
+        let running = Run {
+            id: "run-1".into(),
+            config_id: "cfg-1".into(),
+            status: "running".into(),
+            detail: String::new(),
+        };
+        let building = Run {
+            id: "run-2".into(),
+            config_id: "cfg-1".into(),
+            status: "building".into(),
+            detail: String::new(),
+        };
+
+        assert_eq!(config_row_metrics(false, Some(&running), Some((Some(12.0), Some(1024)))), None);
+        assert_eq!(config_row_metrics(true, None, Some((Some(12.0), Some(1024)))), None);
+        assert_eq!(config_row_metrics(true, Some(&building), None), None);
+        assert_eq!(
+            config_row_metrics(true, Some(&running), None),
+            Some(("—".into(), MUTED, "—".into(), MUTED))
+        );
+        assert_eq!(
+            config_row_metrics(true, Some(&running), Some((Some(0.0), Some(0)))),
+            Some(("0.0%".into(), TEXT, "0 B".into(), TEXT))
+        );
+        assert_eq!(
+            config_row_metrics(true, Some(&running), Some((Some(142.3), Some(2048)))),
+            Some(("142.3%".into(), WARNING, "2.0 KiB".into(), TEXT))
+        );
     }
 
     #[test]

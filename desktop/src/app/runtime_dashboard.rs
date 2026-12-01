@@ -26,59 +26,143 @@ use crate::{
 
 const INTERVAL: Duration = Duration::from_secs(2);
 
+#[derive(Default)]
 pub(super) struct RuntimeDashboard {
+    open: bool,
     current: Option<(Instant, Snapshot)>,
     previous: Option<(Instant, Snapshot)>,
     error: Option<String>,
+    generation: u64,
     _poll: Option<Task<()>>,
 }
 
+impl RuntimeDashboard {
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub(super) fn instance_metrics(
+        &self,
+        config_id: &str,
+        run_id: &str,
+    ) -> Option<(Option<f64>, Option<u64>)> {
+        if self.error.is_some() {
+            return None;
+        }
+        let (_, snapshot) = self.current.as_ref()?;
+        let row = snapshot
+            .instances
+            .iter()
+            .find(|row| row.config_id == config_id && row.run_id == run_id)?;
+        Some((valid_cpu_percent(row.cpu_percent), row.memory_bytes))
+    }
+
+    pub(super) fn clear_samples(&mut self) {
+        self.generation += 1;
+        self.current = None;
+        self.previous = None;
+        self.error = None;
+        self._poll = None;
+    }
+
+    fn apply_snapshot(&mut self, generation: u64, sampled_at: Instant, snapshot: Snapshot) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        if let Some((_, current)) = &self.current
+            && !should_accept_sampled_at(current.sampled_at, snapshot.sampled_at)
+        {
+            return false;
+        }
+        self.previous = self.current.replace((sampled_at, snapshot));
+        self.error = None;
+        true
+    }
+
+    fn apply_error(&mut self, generation: u64, message: String) {
+        if generation != self.generation {
+            return;
+        }
+        self.current = None;
+        self.previous = None;
+        self.error = Some(message);
+    }
+}
+
+fn should_accept_sampled_at(previous: Option<u64>, next: Option<u64>) -> bool {
+    !matches!((previous, next), (Some(prev), Some(curr)) if curr < prev)
+}
+
+fn valid_cpu_percent(value: Option<f64>) -> Option<f64> {
+    value.filter(|pct| pct.is_finite() && *pct >= 0.0)
+}
+
 impl QuakerApp {
+    pub(super) fn sync_runtime_dashboard_polling(&mut self, cx: &mut Context<Self>) {
+        let should_poll =
+            self.runtime_dashboard.open || (self.connected && self.has_active_work());
+        if !should_poll {
+            self.runtime_dashboard.clear_samples();
+            return;
+        }
+        if self.runtime_dashboard._poll.is_some() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            if self.runtime_dashboard.open {
+                self.runtime_dashboard.error = Some("无法定位 Quaker 后台".into());
+            }
+            return;
+        };
+        self.runtime_dashboard.generation += 1;
+        let generation = self.runtime_dashboard.generation;
+        self.runtime_dashboard.error = None;
+        self.runtime_dashboard._poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let client = client.clone();
+                let task = cx.background_executor().spawn(async move {
+                    let sampled_at = Instant::now();
+                    client
+                        .runtime_dashboard()
+                        .map(|snapshot| (sampled_at, snapshot))
+                });
+                let result = task.await;
+                let keep_going = this.update(cx, |this, cx| {
+                    let still_active =
+                        this.runtime_dashboard.open || (this.connected && this.has_active_work());
+                    if !still_active || generation != this.runtime_dashboard.generation {
+                        if !still_active {
+                            this.runtime_dashboard.clear_samples();
+                            cx.notify();
+                        }
+                        return false;
+                    }
+                    match result {
+                        Ok((sampled_at, snapshot)) => {
+                            this.runtime_dashboard
+                                .apply_snapshot(generation, sampled_at, snapshot);
+                        }
+                        Err(error) => {
+                            this.runtime_dashboard
+                                .apply_error(generation, error.message);
+                        }
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+                cx.background_executor().timer(INTERVAL).await;
+            }
+        }));
+    }
+
     fn open_runtime_dashboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_overlays();
         window.focus(&self.dashboard_focus);
-        let poll = self.client.clone().map(|client| {
-            cx.spawn(async move |this, cx| {
-                loop {
-                    let client = client.clone();
-                    let task = cx.background_executor().spawn(async move {
-                        let sampled_at = Instant::now();
-                        client
-                            .runtime_dashboard()
-                            .map(|snapshot| (sampled_at, snapshot))
-                    });
-                    let result = task.await;
-                    let keep_going = this.update(cx, |this, cx| {
-                        let Some(dashboard) = &mut this.runtime_dashboard else {
-                            return false;
-                        };
-                        match result {
-                            Ok(sample) => {
-                                dashboard.previous = dashboard.current.replace(sample);
-                                dashboard.error = None;
-                            }
-                            Err(error) => {
-                                dashboard.current = None;
-                                dashboard.previous = None;
-                                dashboard.error = Some(error.message);
-                            }
-                        }
-                        cx.notify();
-                        true
-                    });
-                    if !matches!(keep_going, Ok(true)) {
-                        break;
-                    }
-                    cx.background_executor().timer(INTERVAL).await;
-                }
-            })
-        });
-        self.runtime_dashboard = Some(RuntimeDashboard {
-            current: None,
-            previous: None,
-            error: poll.is_none().then(|| "无法定位 Quaker 后台".into()),
-            _poll: poll,
-        });
+        self.runtime_dashboard.open = true;
+        self.sync_runtime_dashboard_polling(cx);
         cx.notify();
     }
 
@@ -88,7 +172,8 @@ impl QuakerApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.runtime_dashboard = None;
+        self.runtime_dashboard.open = false;
+        self.sync_runtime_dashboard_polling(cx);
         if let Some(project_id) = self
             .configs
             .iter()
@@ -118,7 +203,8 @@ impl QuakerApp {
     pub(super) fn close_runtime_dashboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let displayed_count = self.runtime_trigger_count();
         let cached_count = self.running_count();
-        self.runtime_dashboard = None;
+        self.runtime_dashboard.open = false;
+        self.sync_runtime_dashboard_polling(cx);
         if displayed_count > 0 && cached_count > 0 {
             window.focus(&self.dashboard_trigger_focus);
         } else {
@@ -132,8 +218,9 @@ impl QuakerApp {
 
     pub(super) fn runtime_trigger_count(&self) -> usize {
         self.runtime_dashboard
+            .current
             .as_ref()
-            .and_then(|dashboard| dashboard.current.as_ref())
+            .filter(|_| self.runtime_dashboard.error.is_none())
             .map_or_else(
                 || self.running_count(),
                 |(_, snapshot)| {
@@ -186,11 +273,12 @@ impl QuakerApp {
     }
 
     pub(super) fn render_runtime_dashboard(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let open = self.runtime_dashboard.is_some();
+        let open = self.runtime_dashboard.open;
         let on_jump = Rc::new(cx.listener(|this, config_id: &str, window, cx| {
             this.jump_to_runtime_instance(config_id.to_string(), window, cx);
         }));
-        let body = self.runtime_dashboard.as_ref().map(|dashboard| {
+        let body = open.then(|| {
+            let dashboard = &self.runtime_dashboard;
             if let Some(error) = &dashboard.error {
                 let error = error.clone();
                 animated_enter(
@@ -483,8 +571,7 @@ fn render_snapshot(
             }
             let old = old_rows.get(row.run_id.as_str()).copied();
             let elapsed = seconds.unwrap_or(1.);
-            let cpu_pct = delta(row.cpu_usec.zip(old.and_then(|r| r.cpu_usec)), elapsed)
-                .map(|usec| usec / 10_000.);
+            let cpu_pct = valid_cpu_percent(row.cpu_percent);
             let disk = old.and_then(|old| instance_disk_rate(row, old, elapsed));
             let network = row
                 .network
@@ -546,8 +633,14 @@ fn render_snapshot(
     } else {
         format!("{listeners} 监听端点")
     };
-    let cpu_sub = if previous.is_none() {
-        "等待第 2 份样本计算速率".to_string()
+    let cpu_sub = if count == 0 {
+        "暂无托管实例".to_string()
+    } else if cpu.count == 0 {
+        if snapshot.sampled_at.is_none() {
+            "后台暂未上报 CPU 采样".to_string()
+        } else {
+            "等待第 2 份样本采样".to_string()
+        }
     } else {
         format!("已采样 {} / {count} 个实例", cpu.count)
     };
@@ -1267,19 +1360,23 @@ fn total_rate<T: Copy>(
         })
 }
 
+pub(super) fn format_percent(value: Option<f64>) -> String {
+    valid_cpu_percent(value).map_or("—".into(), |n| format!("{n:.1}%"))
+}
+
 fn percent(value: Option<f64>) -> String {
-    value.map_or("—".into(), |n| format!("{n:.1}%"))
+    format_percent(value)
 }
 
 fn amount(value: Option<f64>) -> String {
-    value.map_or("—".into(), bytes)
+    value.map_or("—".into(), format_bytes)
 }
 
 fn rate(value: f64) -> String {
-    format!("{}/s", bytes(value))
+    format!("{}/s", format_bytes(value))
 }
 
-fn bytes(mut value: f64) -> String {
+pub(super) fn format_bytes(mut value: f64) -> String {
     for unit in ["B", "KiB", "MiB", "GiB", "TiB"] {
         if value < 1024. || unit == "TiB" {
             return if unit == "B" {
@@ -1297,6 +1394,40 @@ fn bytes(mut value: f64) -> String {
 mod tests {
     use super::*;
 
+    fn sample_instance(
+        config_id: &str,
+        run_id: &str,
+        cpu_percent: Option<f64>,
+        memory_bytes: Option<u64>,
+    ) -> Instance {
+        Instance {
+            config_id: config_id.into(),
+            run_id: run_id.into(),
+            name: "proj / svc".into(),
+            kind: "cargo".into(),
+            status: "running".into(),
+            pid: Some(100),
+            processes: Some(1),
+            listeners: Vec::new(),
+            listeners_complete: true,
+            cpu_usec: Some(500),
+            cpu_percent,
+            memory_bytes,
+            io: None,
+            process_io: None,
+            network: None,
+        }
+    }
+
+    fn sample_snapshot(sampled_at: Option<u64>, instances: Vec<Instance>) -> Snapshot {
+        Snapshot {
+            sampled_at,
+            instances,
+            interfaces: None,
+            disks: None,
+        }
+    }
+
     #[test]
     fn splits_project_prefix_from_instance_name() {
         assert_eq!(
@@ -1309,10 +1440,15 @@ mod tests {
 
     #[test]
     fn formats_bytes_and_rates_with_consistent_units() {
-        assert_eq!(bytes(512.0), "512 B");
-        assert_eq!(bytes(1536.0), "1.5 KiB");
+        assert_eq!(format_bytes(0.0), "0 B");
+        assert_eq!(format_bytes(512.0), "512 B");
+        assert_eq!(format_bytes(1536.0), "1.5 KiB");
         assert_eq!(rate(2.0 * 1024.0 * 1024.0), "2.0 MiB/s");
+        assert_eq!(percent(Some(0.0)), "0.0%");
         assert_eq!(percent(Some(12.34)), "12.3%");
+        assert_eq!(percent(Some(145.67)), "145.7%");
+        assert_eq!(percent(Some(-1.0)), "—");
+        assert_eq!(percent(Some(f64::NAN)), "—");
         assert_eq!(percent(None), "—");
     }
 
@@ -1328,5 +1464,70 @@ mod tests {
         total.record(Some(15.0));
         assert_eq!(total.get(), Some(25.0));
         assert_eq!(total.coverage_badge(3), "2/3");
+    }
+
+    #[test]
+    fn runtime_dashboard_matches_by_config_and_run_rejects_older_samples_and_clears_on_error() {
+        let mut dashboard = RuntimeDashboard::default();
+        let generation = dashboard.generation;
+
+        // First sample: cpu_percent is None (first observation), memory is 0 B (real zero)
+        let first = sample_snapshot(
+            Some(2000),
+            vec![sample_instance("cfg-1", "run-1", None, Some(0))],
+        );
+        assert!(dashboard.apply_snapshot(generation, Instant::now(), first));
+        assert_eq!(
+            dashboard.instance_metrics("cfg-1", "run-1"),
+            Some((None, Some(0)))
+        );
+        // Different run_id (restarted service) must not receive stale metrics
+        assert_eq!(dashboard.instance_metrics("cfg-1", "run-2"), None);
+
+        // Older sampled_at is rejected
+        let stale = sample_snapshot(
+            Some(1000),
+            vec![sample_instance("cfg-1", "run-1", Some(99.0), Some(999))],
+        );
+        assert!(!dashboard.apply_snapshot(generation, Instant::now(), stale));
+        assert_eq!(
+            dashboard.instance_metrics("cfg-1", "run-1"),
+            Some((None, Some(0)))
+        );
+
+        // Newer sampled_at updates both fields atomically, including > 100% CPU
+        let newer = sample_snapshot(
+            Some(4000),
+            vec![sample_instance("cfg-1", "run-1", Some(164.2), Some(2048))],
+        );
+        assert!(dashboard.apply_snapshot(generation, Instant::now(), newer));
+        assert_eq!(
+            dashboard.instance_metrics("cfg-1", "run-1"),
+            Some((Some(164.2), Some(2048)))
+        );
+
+        // IPC error clears stale metrics
+        dashboard.apply_error(generation, "ipc disconnected".into());
+        assert_eq!(dashboard.instance_metrics("cfg-1", "run-1"), None);
+
+        // Legacy daemon omitting sampled_at and cpu_percent stays explicit unavailable for CPU
+        let legacy = sample_snapshot(
+            None,
+            vec![sample_instance("cfg-1", "run-1", None, Some(4096))],
+        );
+        assert!(dashboard.apply_snapshot(generation, Instant::now(), legacy));
+        assert_eq!(
+            dashboard.instance_metrics("cfg-1", "run-1"),
+            Some((None, Some(4096)))
+        );
+
+        // clear_samples invalidates in-flight older generation responses
+        dashboard.clear_samples();
+        assert!(!dashboard.apply_snapshot(
+            generation,
+            Instant::now(),
+            sample_snapshot(Some(5000), vec![sample_instance("cfg-1", "run-1", Some(10.0), Some(1024))]),
+        ));
+        assert_eq!(dashboard.instance_metrics("cfg-1", "run-1"), None);
     }
 }
