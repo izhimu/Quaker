@@ -212,6 +212,7 @@ pub struct QuakerApp {
     auto_poll_logs: bool,
     follow_log_output: bool,
     auto_switch_stdout: bool,
+    smooth_scroll: bool,
     reduce_motion: bool,
     prefer_tray: bool,
     appearance: AppearancePreferences,
@@ -341,6 +342,7 @@ impl QuakerApp {
             auto_poll_logs: ui_state.auto_poll_logs,
             follow_log_output: ui_state.follow_log_output,
             auto_switch_stdout: ui_state.auto_switch_stdout,
+            smooth_scroll: ui_state.smooth_scroll,
             reduce_motion: ui_state.reduce_motion,
             prefer_tray: ui_state.prefer_tray,
             appearance: ui_state.appearance,
@@ -544,7 +546,11 @@ impl QuakerApp {
     fn set_error(&mut self, error: IpcError) {
         if error.transport {
             self.connected = false;
-            self.runtime_dashboard.clear_samples();
+            if self.runtime_dashboard.is_open() {
+                self.runtime_dashboard.reset_with_error(error.message.clone());
+            } else {
+                self.runtime_dashboard.clear_samples();
+            }
         }
         self.push_notification(
             NotificationKind::Error,
@@ -644,6 +650,7 @@ impl QuakerApp {
                 this.list_loading = false;
                 match result {
                     Ok((configs, projects, groups)) => {
+                        let was_connected = this.connected;
                         this.connected = true;
                         if this.error.as_ref().is_some_and(|error| error.transport) {
                             this.clear_error();
@@ -653,6 +660,9 @@ impl QuakerApp {
                         this.prune_tree_state();
                         this.replace_configs(configs, cx);
                         this.ensure_live_polling(cx);
+                        if !was_connected || this.runtime_dashboard.has_error() {
+                            this.runtime_dashboard.clear_samples();
+                        }
                         this.sync_runtime_dashboard_polling(cx);
                     }
                     Err(error) => {
@@ -780,6 +790,7 @@ impl QuakerApp {
             auto_poll_logs: self.auto_poll_logs,
             follow_log_output: self.follow_log_output,
             auto_switch_stdout: self.auto_switch_stdout,
+            smooth_scroll: self.smooth_scroll,
             reduce_motion: self.reduce_motion,
             prefer_tray: self.prefer_tray,
             sidebar_width: self
@@ -2192,12 +2203,16 @@ impl QuakerApp {
                     Ok(logs) => {
                         this.connected = true;
                         let follow = this.follow_log_output;
+                        let smooth_scroll = this.smooth_scroll;
                         if let Some(console) = &this.logs {
-                            let console_changed =
-                                console.update(cx, |console, cx| console.set_output(logs, follow, cx));
+                            let console_changed = console.update(cx, |console, cx| {
+                                console.set_smooth_scroll(smooth_scroll, cx);
+                                console.set_output(logs, follow, cx)
+                            });
                             changed |= console_changed;
                         } else {
-                            let console = cx.new(|cx| LogConsole::new(logs, follow, cx));
+                            let console =
+                                cx.new(|cx| LogConsole::new(logs, follow, smooth_scroll, cx));
                             this.logs_subscription = Some(cx.subscribe(
                                 &console,
                                 |this, console, _: &LogFollowChanged, cx| {
@@ -3654,14 +3669,6 @@ impl QuakerApp {
                                 .as_ref()
                                 .map(|run| status_label(&run.status))
                         };
-                        let sampled_metrics = config.current_run.as_ref().and_then(|run| {
-                            self.runtime_dashboard.instance_metrics(&config.id, &run.id)
-                        });
-                        let row_metrics = config_row_metrics(
-                            self.connected,
-                            config.current_run.as_ref(),
-                            sampled_metrics,
-                        );
                         let on_select_config = Rc::new(cx.listener(move |this, _, _, cx| {
                             this.tree_keyboard_active = false;
                             this.select_config(id.clone(), cx);
@@ -3689,16 +3696,13 @@ impl QuakerApp {
                             move |[bg, text_color, cursor_border]| {
                                 let on_select_config = Rc::clone(&on_select_config);
                                 let status_text = status_text.clone();
-                                let row_metrics = row_metrics.clone();
                                 div()
                                     .id(SharedString::from(format!("config-{config_id_for_row}")))
-                                    .min_h(ui_length(28.))
+                                    .h(ui_length(28.))
                                     .px_2p5()
-                                    .py_1()
                                     .flex()
-                                    .flex_col()
-                                    .justify_center()
-                                    .gap_1()
+                                    .items_center()
+                                    .gap_2()
                                     .rounded_sm()
                                     .cursor_pointer()
                                     .border_1()
@@ -3711,107 +3715,37 @@ impl QuakerApp {
                                     .on_click(move |event, window, cx| {
                                         on_select_config(event, window, cx)
                                     })
+                                    .child(svg_icon(
+                                        "icons/box.svg",
+                                        12.,
+                                        if selected { TEXT } else { MUTED },
+                                    ))
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
+                                            .flex_1()
                                             .min_w_0()
-                                            .child(svg_icon(
-                                                "icons/box.svg",
-                                                12.,
-                                                if selected { TEXT } else { MUTED },
-                                            ))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_xs()
-                                                    .text_color(text_color)
-                                                    .truncate()
-                                                    .child(target_name.clone()),
-                                            )
-                                            .child(pulse_dot(
-                                                SharedString::from(format!(
-                                                    "config-dot-{config_id_for_row}"
-                                                )),
-                                                status_color,
-                                                status_active,
-                                                6.,
-                                            ))
-                                            .when_some(status_text, |row, label| {
-                                                row.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(rgb(status_color))
-                                                        .whitespace_nowrap()
-                                                        .child(label),
-                                                )
-                                            }),
+                                            .text_xs()
+                                            .text_color(text_color)
+                                            .truncate()
+                                            .child(target_name.clone()),
                                     )
-                                    .when_some(
-                                        row_metrics,
-                                        |col, (cpu_text, cpu_color, mem_text, mem_color)| {
-                                            let cpu_weight = if cpu_text == "—" {
-                                                gpui::FontWeight::NORMAL
-                                            } else {
-                                                gpui::FontWeight::MEDIUM
-                                            };
-                                            let mem_weight = if mem_text == "—" {
-                                                gpui::FontWeight::NORMAL
-                                            } else {
-                                                gpui::FontWeight::MEDIUM
-                                            };
-                                            col.child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "config-metrics-{config_id_for_row}"
-                                                    )))
-                                                    .pl(ui_length(20.))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_end()
-                                                    .gap_2p5()
-                                                    .text_size(ui_length(11.))
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap_1()
-                                                            .child(
-                                                                div()
-                                                                    .text_color(rgb(SUBTLE_TEXT))
-                                                                    .child("CPU"),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .font_weight(cpu_weight)
-                                                                    .text_color(rgb(cpu_color))
-                                                                    .whitespace_nowrap()
-                                                                    .child(cpu_text),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap_1()
-                                                            .child(
-                                                                div()
-                                                                    .text_color(rgb(SUBTLE_TEXT))
-                                                                    .child("内存"),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .font_weight(mem_weight)
-                                                                    .text_color(rgb(mem_color))
-                                                                    .whitespace_nowrap()
-                                                                    .child(mem_text),
-                                                            ),
-                                                    ),
-                                            )
-                                        },
-                                    )
+                                    .child(pulse_dot(
+                                        SharedString::from(format!(
+                                            "config-dot-{config_id_for_row}"
+                                        )),
+                                        status_color,
+                                        status_active,
+                                        6.,
+                                    ))
+                                    .when_some(status_text, |row, label| {
+                                        row.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(status_color))
+                                                .whitespace_nowrap()
+                                                .child(label),
+                                        )
+                                    })
                                     .into_any_element()
                             },
                         ))
@@ -6385,35 +6319,6 @@ fn settings_nav_item(
     })
 }
 
-fn config_row_metrics(
-    connected: bool,
-    run: Option<&Run>,
-    sampled: Option<(Option<f64>, Option<u64>)>,
-) -> Option<(String, u32, String, u32)> {
-    if !connected {
-        return None;
-    }
-    let run = run?;
-    let show = run.status == "running"
-        || sampled.is_some_and(|(cpu, mem)| cpu.is_some() || mem.is_some());
-    if !show {
-        return None;
-    }
-    let (cpu, mem) = sampled.unwrap_or((None, None));
-    let cpu_text = runtime_dashboard::format_percent(cpu);
-    let cpu_color = match cpu {
-        Some(value) if value >= 80.0 => WARNING,
-        Some(_) => TEXT,
-        None => MUTED,
-    };
-    let mem_text = mem.map_or_else(
-        || "—".to_string(),
-        |bytes| runtime_dashboard::format_bytes(bytes as f64),
-    );
-    let mem_color = if mem.is_some() { TEXT } else { MUTED };
-    Some((cpu_text, cpu_color, mem_text, mem_color))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6424,38 +6329,6 @@ mod tests {
             kind,
             message: format!("msg-{id}"),
         }
-    }
-
-    #[test]
-    fn config_row_metrics_handles_zero_unavailable_and_disconnected_states() {
-        let running = Run {
-            id: "run-1".into(),
-            config_id: "cfg-1".into(),
-            status: "running".into(),
-            detail: String::new(),
-        };
-        let building = Run {
-            id: "run-2".into(),
-            config_id: "cfg-1".into(),
-            status: "building".into(),
-            detail: String::new(),
-        };
-
-        assert_eq!(config_row_metrics(false, Some(&running), Some((Some(12.0), Some(1024)))), None);
-        assert_eq!(config_row_metrics(true, None, Some((Some(12.0), Some(1024)))), None);
-        assert_eq!(config_row_metrics(true, Some(&building), None), None);
-        assert_eq!(
-            config_row_metrics(true, Some(&running), None),
-            Some(("—".into(), MUTED, "—".into(), MUTED))
-        );
-        assert_eq!(
-            config_row_metrics(true, Some(&running), Some((Some(0.0), Some(0)))),
-            Some(("0.0%".into(), TEXT, "0 B".into(), TEXT))
-        );
-        assert_eq!(
-            config_row_metrics(true, Some(&running), Some((Some(142.3), Some(2048)))),
-            Some(("142.3%".into(), WARNING, "2.0 KiB".into(), TEXT))
-        );
     }
 
     #[test]

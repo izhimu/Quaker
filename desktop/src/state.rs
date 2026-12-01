@@ -71,6 +71,8 @@ pub struct UiState {
     pub follow_log_output: bool,
     #[serde(default = "default_true")]
     pub auto_switch_stdout: bool,
+    #[serde(default = "default_true")]
+    pub smooth_scroll: bool,
     #[serde(default)]
     pub reduce_motion: bool,
     #[serde(default = "default_true", rename = "close_to_tray")]
@@ -91,6 +93,7 @@ impl Default for UiState {
             auto_poll_logs: true,
             follow_log_output: true,
             auto_switch_stdout: true,
+            smooth_scroll: true,
             reduce_motion: false,
             prefer_tray: true,
             sidebar_width: default_sidebar_width(),
@@ -188,6 +191,7 @@ mod tests {
                 auto_poll_logs: false,
                 follow_log_output: false,
                 auto_switch_stdout: true,
+                smooth_scroll: false,
                 reduce_motion: true,
                 prefer_tray: false,
                 sidebar_width: 340,
@@ -203,6 +207,7 @@ mod tests {
         assert!(!loaded.auto_poll_logs);
         assert!(!loaded.follow_log_output);
         assert!(loaded.auto_switch_stdout);
+        assert!(!loaded.smooth_scroll);
         assert!(loaded.reduce_motion);
         assert!(!loaded.prefer_tray);
         assert_eq!(loaded.sidebar_width, 340);
@@ -219,6 +224,7 @@ mod tests {
         let loaded = load_from(&path);
         assert!(!loaded.auto_poll_logs);
         assert!(loaded.follow_log_output);
+        assert!(loaded.smooth_scroll);
         assert_eq!(loaded.sidebar_width, 340);
         assert_eq!(loaded.appearance, AppearancePreferences::default());
 

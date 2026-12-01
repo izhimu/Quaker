@@ -988,6 +988,27 @@ impl QuakerApp {
                         cx.listener(|this, _, _, cx| {
                             this.reduce_motion = !this.reduce_motion;
                             set_reduced(cx, this.reduce_motion);
+                            if let Some(console) = &this.logs {
+                                console.update(cx, |_, cx| cx.notify());
+                            }
+                            this.save_preferences(cx);
+                        }),
+                    ))
+                    .child(div().h(px(1.)).bg(rgb(BORDER_SUBTLE)))
+                    .child(settings_toggle_row(
+                        "toggle-smooth-scroll",
+                        "平滑滚动",
+                        "控制实时日志跟随与「回到最新」的滚动动画；减弱动画开启时自动跳过动画。",
+                        self.smooth_scroll,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.smooth_scroll = !this.smooth_scroll;
+                            if let Some(console) = &this.logs {
+                                let enabled = this.smooth_scroll;
+                                console.update(cx, |console, cx| {
+                                    console.set_smooth_scroll(enabled, cx);
+                                });
+                            }
                             this.save_preferences(cx);
                         }),
                     )),

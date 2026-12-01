@@ -69,6 +69,7 @@ struct SelectionDrag {
 #[derive(Clone, Debug, PartialEq)]
 struct ScrollFollowMachine {
     follow_enabled: bool,
+    smooth_scroll: bool,
     follow_paused: bool,
     need_initial_snap: bool,
     scroll_to_bottom_active: bool,
@@ -79,9 +80,10 @@ struct ScrollFollowMachine {
 }
 
 impl ScrollFollowMachine {
-    fn new(follow_enabled: bool) -> Self {
+    fn new(follow_enabled: bool, smooth_scroll: bool) -> Self {
         Self {
             follow_enabled,
+            smooth_scroll,
             follow_paused: false,
             need_initial_snap: follow_enabled,
             scroll_to_bottom_active: false,
@@ -90,6 +92,10 @@ impl ScrollFollowMachine {
             scrollable: false,
             show_jump_to_latest: false,
         }
+    }
+
+    fn set_smooth_scroll(&mut self, enabled: bool) {
+        self.smooth_scroll = enabled;
     }
 
     fn is_following(&self) -> bool {
@@ -199,7 +205,9 @@ impl ScrollFollowMachine {
 
         let mut animating = false;
         if self.is_following() || self.scroll_to_bottom_active {
-            let (next_y, still_moving) = advance_smooth_scroll(y, target_y, dt_secs, reduced_motion);
+            let disable_animation = reduced_motion || !self.smooth_scroll;
+            let (next_y, still_moving) =
+                advance_smooth_scroll(y, target_y, dt_secs, disable_animation);
             y = next_y;
             animating = still_moving;
             if !still_moving {
@@ -276,13 +284,18 @@ pub(super) struct LogConsole {
 impl EventEmitter<LogFollowChanged> for LogConsole {}
 
 impl LogConsole {
-    pub(super) fn new(output: LogOutput, follow_enabled: bool, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(
+        output: LogOutput,
+        follow_enabled: bool,
+        smooth_scroll: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut console = Self {
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
             jump_to_latest_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             scroll_handle: ScrollHandle::new(),
             scroll_runtime: Rc::new(RefCell::new(ScrollDriverRuntime {
-                machine: ScrollFollowMachine::new(follow_enabled),
+                machine: ScrollFollowMachine::new(follow_enabled, smooth_scroll),
                 last_tick: None,
                 last_line_height: px(18.),
                 was_showing_jump: false,
@@ -412,6 +425,22 @@ impl LogConsole {
             }
         }
         cx.notify();
+    }
+
+    pub(super) fn set_smooth_scroll(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let changed = {
+            let mut runtime = self.scroll_runtime.borrow_mut();
+            if runtime.machine.smooth_scroll == enabled {
+                false
+            } else {
+                runtime.machine.set_smooth_scroll(enabled);
+                runtime.last_tick = None;
+                true
+            }
+        };
+        if changed {
+            cx.notify();
+        }
     }
 
     pub(super) fn resume_follow(&mut self, cx: &mut Context<Self>) {

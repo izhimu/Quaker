@@ -141,7 +141,7 @@ fn shift_range_preserves_in_window_selection_and_clears_evicted_selection() {
 
 #[test]
 fn scroll_follow_machine_pauses_on_manual_up_and_resumes_at_bottom() {
-    let mut m = ScrollFollowMachine::new(true);
+    let mut m = ScrollFollowMachine::new(true, true);
     let (y, anim, _) = m.reconcile_frame(0.0, 500.0, 1.0 / 60.0, false);
     assert_eq!(y, -500.0);
     assert!(!anim);
@@ -183,7 +183,7 @@ fn scroll_follow_machine_pauses_on_manual_up_and_resumes_at_bottom() {
 
 #[test]
 fn smooth_scroll_converges_without_restarting_and_respects_reduced_motion() {
-    let mut m = ScrollFollowMachine::new(true);
+    let mut m = ScrollFollowMachine::new(true, true);
     // Initial snap.
     let (mut y, _, _) = m.reconcile_frame(0.0, 500.0, 1.0 / 60.0, false);
     assert_eq!(y, -500.0);
@@ -228,4 +228,60 @@ fn smooth_scroll_converges_without_restarting_and_respects_reduced_motion() {
     let (y_end, anim_end, _) = m.reconcile_frame(-200.0, 900.0, 1.0 / 60.0, true);
     assert_eq!(y_end, -900.0);
     assert!(!anim_end);
+}
+
+#[test]
+fn disabled_smooth_scroll_snaps_directly_while_preserving_follow_pause_and_resume() {
+    let mut m = ScrollFollowMachine::new(true, false);
+    // Initial snap.
+    let (y, anim, _) = m.reconcile_frame(0.0, 400.0, 1.0 / 60.0, false);
+    assert_eq!(y, -400.0);
+    assert!(!anim);
+    assert!(m.is_following());
+
+    // Live output appends -> snaps directly to new bottom without animation frames.
+    let (y, anim, _) = m.reconcile_frame(y, 650.0, 1.0 / 60.0, false);
+    assert_eq!(y, -650.0);
+    assert!(!anim);
+    assert!(m.is_following());
+
+    // Manual scroll up pauses follow and surfaces "回到最新".
+    assert!(m.on_manual_scroll_up(650.0));
+    assert!(m.follow_paused);
+    assert!(!m.is_following());
+    assert!(m.show_jump_to_latest);
+
+    // New output while paused stays at manual scroll position.
+    let (y, anim, _) = m.reconcile_frame(-300.0, 800.0, 1.0 / 60.0, false);
+    assert_eq!(y, -300.0);
+    assert!(!anim);
+    assert!(m.follow_paused);
+
+    // Jump to latest ("回到最新") snaps directly to bottom and resumes following.
+    m.resume_follow();
+    let (y, anim, _) = m.reconcile_frame(-300.0, 800.0, 1.0 / 60.0, false);
+    assert_eq!(y, -800.0);
+    assert!(!anim);
+    assert!(m.is_following());
+    assert!(!m.show_jump_to_latest);
+
+    // Scroll up again and scroll manually back to bottom -> resumes follow.
+    assert!(m.on_manual_scroll_up(800.0));
+    assert!(m.on_manual_scroll_down(-798.0, 800.0));
+    assert!(!m.follow_paused);
+    assert!(m.is_following());
+    let (y, anim, _) = m.reconcile_frame(-798.0, 900.0, 1.0 / 60.0, false);
+    assert_eq!(y, -900.0);
+    assert!(!anim);
+
+    // Toggling smooth_scroll ON mid-session animates smoothly, then toggling OFF snaps immediately.
+    m.set_smooth_scroll(true);
+    let (y_mid, anim, _) = m.reconcile_frame(-900.0, 1100.0, 1.0 / 60.0, false);
+    assert!(anim);
+    assert!(y_mid < -900.0 && y_mid > -1100.0);
+
+    m.set_smooth_scroll(false);
+    let (y_snapped, anim, _) = m.reconcile_frame(y_mid, 1100.0, 1.0 / 60.0, false);
+    assert_eq!(y_snapped, -1100.0);
+    assert!(!anim);
 }
