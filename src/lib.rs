@@ -209,6 +209,7 @@ struct Backend {
     runs: PathBuf,
     pending_log_deletions: PathBuf,
     busy: Mutex<HashSet<String>>,
+    cpu_history: Mutex<runtime::CpuHistory>,
 }
 struct Reservation<'a> {
     backend: &'a Backend,
@@ -265,6 +266,20 @@ impl Backend {
     }
 
     fn runtime_dashboard(&self) -> Result<runtime::Snapshot> {
+        // Serialize concurrent clients so a delayed response cannot seed an older baseline.
+        let mut history = self.cpu_history.lock().unwrap();
+        let mut snapshot = match self.collect_runtime_snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                *history = runtime::CpuHistory::default();
+                return Err(error);
+            }
+        };
+        history.finish(&mut snapshot);
+        Ok(snapshot)
+    }
+
+    fn collect_runtime_snapshot(&self) -> Result<runtime::Snapshot> {
         let mut snapshot = runtime::Snapshot::new();
         let mut sockets = runtime::SocketTables::default();
         for id in self.db.active_config_ids()? {
@@ -701,6 +716,7 @@ pub fn run() -> Result<()> {
         runs,
         pending_log_deletions,
         busy: Mutex::default(),
+        cpu_history: Mutex::default(),
     });
     if let Err(error) = backend.recover_log_deletions() {
         eprintln!("恢复运行日志删除失败：{error:#}");

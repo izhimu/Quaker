@@ -12,6 +12,7 @@ impl Snapshot {
     pub(crate) fn new() -> Self {
         let networks = Networks::new_with_refreshed_list();
         Self {
+            sampled_at: None,
             instances: Vec::new(),
             interfaces: (!networks.is_empty()).then(|| {
                 networks

@@ -93,6 +93,13 @@ fn main() {
     }
     match args.as_slice() {
         [] => {}
+        #[cfg(target_os = "linux")]
+        [arg] if arg == "--after-update" => {
+            if let Err(error) = update::wait_for_old_desktop() {
+                eprintln!("Quaker: {error:#}");
+                std::process::exit(1);
+            }
+        }
         [m, mode] if m == "mcp" && mode == "--stdio" => {
             if let Err(error) = quaker_backend::mcp::run() {
                 eprintln!("Quaker MCP: {error:#}");

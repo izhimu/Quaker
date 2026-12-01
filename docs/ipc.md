@@ -7,7 +7,7 @@
 | method | params 字段 | 成功时的 data |
 | --- | --- | --- |
 | list | 无 | Config 数组 |
-| runtime_dashboard | 无 | {instances, interfaces, disks}，包含托管实例、本机网络接口和磁盘的采样数据 |
+| runtime_dashboard | 无 | {instances, interfaces, disks, sampled_at}，包含托管实例、本机网络接口和磁盘的采样数据 |
 | import | path: string，用户选定的受信任目录（绝对路径） | 本次发现或复用的 Config 数组，每个主类、bin 或启动脚本一份；项目可独立存在 |
 | configure | config_id: string，args: string[] 或 null | 修改后的 Config，参数逐项传递到下一次启动 |
 | start | config_id: string | Run |
@@ -53,7 +53,9 @@ Config 包含 id、project_id、kind、args_source、jvm_args_source、name、ro
 
 运行看板的每条 instance 含 config_id、run_id、name、kind、status、pid 和 processes。后两项分别表示主进程 PID 和采样到的进程数。listeners 返回实例进程持有的 TCP 监听、UDP 绑定端点，字段为 protocol、address、port。listeners_complete 表示本轮扫描是否完整。
 
-cpu_usec、io.read、io.write、network.rx、network.tx 为累计计数，CPU 使用微秒，其余使用字节。memory_bytes 表示控制组当前占用字节数。无法获取的指标为 null。控制组未提供磁盘 I/O 时，process_io 可返回进程级计数，每项含 pid、start_ticks 和 counters（{read, write}）。disks 按本机整盘设备名返回 {read, write}。实例网络数据依赖 systemd 的 IP 记账，interfaces 则按本机接口名返回 {rx, tx}，含回环接口。桌面用相邻样本的计数差计算速率，进程级 I/O 速率要求两次采样的进程身份一致。
+sampled_at 是本次快照的 Unix 毫秒时间戳。每条 instance 的 config_id 是服务配置 ID，run_id 区分该服务的每次启动。cpu_percent 是同一后台对同一 run_id 相邻两次采样的累计 CPU 时间差除以单调时钟间隔，单核满载为 100%，多核可超过 100%。首次采样、计数缺失或倒退时返回 null，实测无消耗返回 0。已退出的实例从快照移除，重启的实例从新 run_id 的首样开始。旧后台可能省略 sampled_at 与 cpu_percent。
+
+cpu_usec、io.read、io.write、network.rx、network.tx 为累计计数，CPU 使用微秒，其余使用字节。Linux 的 memory_bytes 取 cgroup v2 的 memory.current，包含该服务的子控制组与缓存；macOS 和 Windows 使用 sysinfo 汇总进程树驻留内存字节数。无法获取的指标为 null。控制组未提供磁盘 I/O 时，process_io 可返回进程级计数，每项含 pid、start_ticks 和 counters（{read, write}）。disks 按本机整盘设备名返回 {read, write}。实例网络数据依赖 systemd 的 IP 记账，interfaces 则按本机接口名返回 {rx, tx}，含回环接口。桌面用相邻样本的计数差计算速率，进程级 I/O 速率要求两次采样的进程身份一致。
 
 删除运行记录前先暂存其日志，再提交记录删除。后台启动时恢复尚未提交删除的运行日志，并清理已删除记录的暂存日志。活动或状态未知的记录返回 BUSY。记录不存在或属于其他启动入口时返回 NOT_FOUND。
 

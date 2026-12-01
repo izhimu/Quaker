@@ -6,7 +6,7 @@ Summary: Desktop launcher for local development projects
 License: Unspecified
 URL: https://github.com/izhimu/Quaker
 Source0: quaker.tar.gz
-Requires: ca-certificates, hicolor-icon-theme, libvulkan.so.1()(64bit), libwayland-client.so.0()(64bit)
+Requires: /usr/bin/pkexec, /usr/bin/dnf, fontconfig, ca-certificates, hicolor-icon-theme, libvulkan.so.1()(64bit), libwayland-client.so.0()(64bit)
 
 %description
 Quaker groups local development projects, starts and stops services,

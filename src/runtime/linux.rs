@@ -10,6 +10,7 @@ use std::{
 impl Snapshot {
     pub(crate) fn new() -> Self {
         Self {
+            sampled_at: None,
             instances: Vec::new(),
             interfaces: fs::read_to_string("/proc/net/dev")
                 .ok()
