@@ -1,7 +1,7 @@
 use std::{path::Path, sync::Mutex};
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -292,15 +292,52 @@ impl Store {
             .optional()?)
     }
 
-    pub fn delete_run(&self, config_id: &str, run_id: &str) -> Result<()> {
-        if self.0.lock().unwrap().execute(
-            "DELETE FROM runs WHERE id=? AND config_id=? AND status IN ('exited','failed')",
-            params![run_id, config_id],
-        )? != 1
+    pub fn delete_runs(
+        &self,
+        config_id: &str,
+        run_ids: &[String],
+        stage_logs: impl FnOnce(&[String]) -> Result<()>,
+    ) -> Result<Vec<String>> {
+        let selection = serde_json::to_string(run_ids)?;
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM configs WHERE id=?)",
+            [config_id],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(exists, Fault("NOT_FOUND", "配置不存在".into()));
+        // IN matches each stored ID once and ignores records already deleted.
+        let mut ids = Vec::new();
         {
-            return Err(Fault("STALE_RUN", "运行记录已变更，请刷新后重试".into()).into());
+            let mut query = tx.prepare(
+                "SELECT id,config_id,status FROM runs WHERE id IN (SELECT value FROM json_each(?))",
+            )?;
+            let mut rows = query.query([&selection])?;
+            while let Some(row) = rows.next()? {
+                anyhow::ensure!(
+                    row.get::<_, String>(1)? == config_id,
+                    Fault("NOT_FOUND", "此启动入口下没有该运行记录".into())
+                );
+                anyhow::ensure!(
+                    matches!(row.get::<_, String>(2)?.as_str(), "exited" | "failed"),
+                    Fault("BUSY", "只可删除已结束或失败的运行记录".into())
+                );
+                ids.push(row.get(0)?);
+            }
         }
-        Ok(())
+        let deleted = tx.execute(
+            "DELETE FROM runs WHERE config_id=? AND status IN ('exited','failed')
+             AND id IN (SELECT value FROM json_each(?))",
+            params![config_id, selection],
+        )?;
+        anyhow::ensure!(
+            deleted == ids.len(),
+            Fault("STALE_RUN", "运行记录已变更，请刷新后重试".into())
+        );
+        stage_logs(&ids)?;
+        tx.commit()?;
+        Ok(ids)
     }
 
     pub fn history(&self, config_id: &str) -> Result<Vec<Run>> {

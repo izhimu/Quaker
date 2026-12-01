@@ -521,6 +521,93 @@ QUAKER_APP_ENV = "from module"
         self.assertEqual(list(staged.iterdir()), [])
         self.assertIn("expected test failure", self.call("logs", run_id=other["id"], stream="build")["text"])
 
+    def test_delete_runs_batch_and_rollback(self):
+        import sqlite3
+        from concurrent.futures import ThreadPoolExecutor
+
+        failure = 'compile_error!("batch history test");'
+        (self.project / "src/main.rs").write_text(failure)
+        (self.project / "src/bin").mkdir()
+        (self.project / "src/bin/other.rs").write_text(failure)
+        cfg, other = self.call("import", path=str(self.project))
+        for config in [cfg, cfg, cfg, other]:
+            self.assertEqual(self.rpc("start", config_id=config["id"])["error"]["code"], "BUILD_FAILED")
+        cid = cfg["id"]
+        history = self.call("runs", config_id=cid)
+        kept, first, second = history
+        foreign, = self.call("runs", config_id=other["id"])
+        selected = [first["id"], second["id"]]
+
+        for ids, scope, code in [
+            ([], cid, "INVALID"), (selected + [" "], cid, "INVALID"),
+            (selected + ["../runs"], cid, "INVALID"), (selected + [None], cid, "INVALID"),
+            (selected + [foreign["id"]], cid, "NOT_FOUND"), (selected, "missing-config", "NOT_FOUND"),
+        ]:
+            with self.subTest(ids=ids, scope=scope):
+                self.assertEqual(self.rpc("delete_runs", config_id=scope, run_ids=ids)["error"]["code"], code)
+        state = self.root / "%n state/quaker"
+        staged = state / "pending-run-deletions"
+        collision = staged / second["id"]
+        collision.touch()
+        self.assertEqual(self.rpc("delete_runs", config_id=cid, run_ids=selected)["error"]["code"], "SYSTEM")
+        collision.unlink()
+        # Force COMMIT to fail after all selected log directories have been staged.
+        with sqlite3.connect(state / "state.db") as db:
+            db.execute("CREATE TABLE test_hold (id TEXT REFERENCES runs(id) DEFERRABLE INITIALLY DEFERRED)")
+            db.execute("INSERT INTO test_hold VALUES (?)", (first["id"],))
+        self.assertEqual(self.rpc("delete_runs", config_id=cid, run_ids=selected)["error"]["code"], "INTERNAL")
+        with sqlite3.connect(state / "state.db") as db:
+            db.execute("DROP TABLE test_hold")
+        self.assertEqual(list(staged.iterdir()), [])
+        self.assertEqual(self.call("runs", config_id=cid), history)
+        for run_id in selected:
+            self.assertIn("batch history test", self.call("logs", run_id=run_id, stream="build")["text"])
+            self.assertTrue((state / "runs" / run_id / "build").is_file())
+
+        request = dict(config_id=cid, run_ids=selected + [first["id"], "missing-run"])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(self.rpc, "delete_runs", **request) for _ in range(2)]
+            replies = [future.result() for future in futures]
+        counts = []
+        for reply in replies:
+            if reply["ok"]:
+                self.assertFalse(reply["data"]["cleanup_pending"])
+                counts.append(reply["data"]["deleted_count"])
+            else:
+                self.assertEqual(reply["error"]["code"], "BUSY")
+        self.assertEqual(sum(counts), 2)
+        self.assertIn(2, counts)
+        self.assertEqual(self.call("delete_runs", **request), {"deleted_count": 0, "cleanup_pending": False})
+        self.end_daemon(self.daemon)
+        self.launch_daemon()
+        self.assertEqual(self.call("runs", config_id=cid), [kept])
+        self.assertEqual(self.call("runs", config_id=other["id"]), [foreign])
+        for run_id in selected:
+            self.assertFalse((state / "runs" / run_id).exists())
+            self.assertEqual(self.rpc("logs", run_id=run_id, stream="build")["error"]["code"], "NOT_FOUND")
+        for run in [kept, foreign]:
+            self.assertIn("batch history test", self.call("logs", run_id=run["id"], stream="build")["text"])
+
+    @unittest.skipUnless(os.getenv("QUAKER_TEST_SYSTEMD") == "1", "requires systemd user manager")
+    def test_delete_runs_preserves_active_instance(self):
+        cfg, = self.call("import", path=str(self.project))
+        cid = cfg["id"]
+        first = self.call("start", config_id=cid)
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", f"quaker-{first['id']}.service"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.call("stop", config_id=cid, run_id=first["id"])
+        active = self.call("start", config_id=cid)
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", f"quaker-{active['id']}.service"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        before = self.call("runs", config_id=cid)
+        reply = self.rpc("delete_runs", config_id=cid, run_ids=[first["id"], active["id"]])
+        self.assertEqual(reply["error"]["code"], "BUSY")
+        self.assertEqual(self.call("runs", config_id=cid), before)
+        self.assertEqual(self.call("delete_runs", config_id=cid, run_ids=[first["id"]])["deleted_count"], 1)
+        remaining, = self.call("runs", config_id=cid)
+        self.assertEqual((remaining["id"], remaining["status"]), (active["id"], "running"))
+        self.assertIn("test service started", self.call("logs", run_id=active["id"], stream="stderr")["text"])
+
     @unittest.skipUnless(os.getenv("QUAKER_TEST_SYSTEMD") == "1", "requires systemd user manager")
     def test_launch_quaker_from_its_own_manifest(self):
         repo = Path(__file__).resolve().parents[1]

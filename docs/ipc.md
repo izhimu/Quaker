@@ -14,7 +14,10 @@
 | stop | config_id: string，run_id: string（用户当时看到的活跃实例） | Run |
 | runs | config_id: string | Run 数组，新到旧 |
 | delete_run | config_id: string，run_id: string | {run_id, cleanup_pending}。删除该入口下已结束或失败的记录与日志。cleanup_pending 表示日志暂存目录待后台下次启动时清理 |
+| delete_runs | config_id: string，run_ids: string[] | {deleted_count: 整数, cleanup_pending: bool}。deleted_count 是本次实际删除的记录数，cleanup_pending 与单删含义相同 |
 | logs | run_id: string，stream: stdout 或 stderr 或 build | {"text":string,"truncated":bool}，最近 64 KiB |
+
+批量删除使用同一个入口下由 `runs` 返回的 `Run.id`。数组至少包含一个 ID，空白 ID 和无效路径分量返回 `INVALID`。重复 ID 只计一次，已不存在的 ID 计零。只有 `exited`、`failed` 可删。入口正在执行互斥操作或选中了活动记录时返回 `BUSY`，入口不存在或选中其他入口的记录时返回 `NOT_FOUND`。整批在一个事务中提交，成功后客户端用原 `config_id` 再次调用 `runs` 刷新列表。
 
 ## 项目组和源码目录
 

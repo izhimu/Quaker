@@ -193,6 +193,8 @@ impl IpcError {
                 Some("当前后台版本不支持恢复类型默认参数。请使用新版 Quaker 重启后台后重试。")
             } else if method == "delete_run" && error.message == "未知方法" {
                 Some("当前后台版本不支持删除运行记录。请使用新版 Quaker 重启后台后重试。")
+            } else if method == "delete_runs" && error.message == "未知方法" {
+                Some("当前后台版本不支持批量删除运行记录。请使用新版 Quaker 重启后台后重试。")
             } else if method == "runtime_dashboard" && error.message == "未知方法" {
                 Some("当前后台版本不支持运行看板。请使用新版 Quaker 重启后台后重试。")
             } else {
@@ -404,6 +406,17 @@ impl IpcClient {
         self.call(
             "delete_run",
             json!({ "config_id": config_id, "run_id": run_id }),
+        )
+    }
+
+    pub fn delete_runs(
+        &self,
+        config_id: &str,
+        run_ids: &[String],
+    ) -> Result<quaker_backend::DeletedRuns, IpcError> {
+        self.call(
+            "delete_runs",
+            json!({ "config_id": config_id, "run_ids": run_ids }),
         )
     }
 

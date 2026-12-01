@@ -108,6 +108,19 @@ struct ByRun {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ByRuns {
+    config_id: String,
+    run_ids: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct DeletedRuns {
+    pub deleted_count: usize,
+    pub cleanup_pending: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Logs {
     run_id: String,
     stream: String,
@@ -351,41 +364,51 @@ impl Backend {
         Ok(run)
     }
 
-    fn delete_run(&self, config_id: &str, run_id: &str) -> Result<bool> {
+    fn delete_runs(&self, config_id: &str, run_ids: &[String]) -> Result<DeletedRuns> {
+        ensure!(
+            !config_id.trim().is_empty(),
+            invalid("启动入口 ID 不能为空")
+        );
+        ensure!(!run_ids.is_empty(), invalid("请选择要删除的运行记录"));
+        for id in run_ids {
+            let mut components = Path::new(id).components();
+            ensure!(
+                !id.trim().is_empty()
+                    && !id.contains('\0')
+                    && matches!(components.next(), Some(Component::Normal(name)) if name == id.as_str())
+                    && components.next().is_none(),
+                invalid("无效的运行记录 ID")
+            );
+        }
         let _guard = self.reserve(config_id)?;
-        let run = self.db.run(run_id)?;
-        ensure!(
-            run.config_id == config_id,
-            Fault("NOT_FOUND", "此启动入口下没有该运行记录".into())
-        );
-        ensure!(
-            matches!(run.status.as_str(), "exited" | "failed"),
-            Fault("BUSY", "只可删除已结束或失败的运行记录".into())
-        );
-        let mut components = Path::new(run_id).components();
-        ensure!(
-            matches!(components.next(), Some(Component::Normal(name)) if name == run_id)
-                && components.next().is_none(),
-            invalid("无效的运行记录 ID")
-        );
-
-        let live = self.runs.join(run_id);
-        let staged = self.pending_log_deletions.join(run_id);
-        // Move logs out of the way first so readers never see a partly deleted directory.
-        match fs::rename(&live, &staged) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound && !live.try_exists()? => {}
-            Err(error) => return Err(system(format!("移出运行日志失败：{error}")).into()),
-        }
-        if let Err(error) = self.db.delete_run(config_id, run_id) {
-            if let Err(restore) = fs::rename(&staged, &live)
-                && restore.kind() != ErrorKind::NotFound
-            {
-                eprintln!("恢复运行日志 {run_id} 失败：{restore}");
+        let mut moved = Vec::new();
+        let result = self.db.delete_runs(config_id, run_ids, |ids| {
+            for id in ids {
+                let live = self.runs.join(id);
+                let staged = self.pending_log_deletions.join(id);
+                match fs::rename(&live, &staged) {
+                    Ok(()) => moved.push((staged, live)),
+                    Err(error) if error.kind() == ErrorKind::NotFound && !live.try_exists()? => {}
+                    Err(error) => return Err(system(format!("移出运行日志失败：{error}")).into()),
+                }
             }
-            return Err(error);
+            Ok(())
+        });
+        let deleted = result.inspect_err(|_| {
+            for (staged, live) in moved {
+                if let Err(error) = fs::rename(&staged, &live) {
+                    eprintln!("恢复运行日志 {} 失败：{error}", live.display());
+                }
+            }
+        })?;
+        let mut cleanup_pending = false;
+        for id in &deleted {
+            cleanup_pending |= !remove_staged_logs(&self.pending_log_deletions.join(id));
         }
-        Ok(!remove_staged_logs(&staged))
+        Ok(DeletedRuns {
+            deleted_count: deleted.len(),
+            cleanup_pending,
+        })
     }
 
     fn recover_log_deletions(&self) -> Result<()> {
@@ -526,8 +549,17 @@ impl Backend {
             }
             "delete_run" => {
                 let input: ByRun = decode(p)?;
-                let cleanup_pending = self.delete_run(&input.config_id, &input.run_id)?;
-                json!({"run_id": input.run_id, "cleanup_pending": cleanup_pending})
+                let deleted =
+                    self.delete_runs(&input.config_id, std::slice::from_ref(&input.run_id))?;
+                ensure!(
+                    deleted.deleted_count == 1,
+                    Fault("NOT_FOUND", "运行记录不存在".into())
+                );
+                json!({"run_id": input.run_id, "cleanup_pending": deleted.cleanup_pending})
+            }
+            "delete_runs" => {
+                let input: ByRuns = decode(p)?;
+                json!(self.delete_runs(&input.config_id, &input.run_ids)?)
             }
             "runs" => {
                 let id = decode::<ByConfig>(p)?.config_id;
