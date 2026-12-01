@@ -660,7 +660,7 @@ impl QuakerApp {
                         this.prune_tree_state();
                         this.replace_configs(configs, cx);
                         this.ensure_live_polling(cx);
-                        if !was_connected || this.runtime_dashboard.has_error() {
+                        if !was_connected {
                             this.runtime_dashboard.clear_samples();
                         }
                         this.sync_runtime_dashboard_polling(cx);
@@ -1930,7 +1930,7 @@ impl QuakerApp {
                         this.refresh_quiet(cx);
                         this.load_runs(cx);
                         this.ensure_live_polling(cx);
-                        this.sync_runtime_dashboard_polling(cx);
+                        this.refresh_runtime_dashboard_now(cx);
                     }
                     Err(error) => {
                         let build_failed = error.code == "BUILD_FAILED";
@@ -2016,7 +2016,8 @@ impl QuakerApp {
                         this.set_notice(format!("停止完成：{} · {}", run.id, run.status));
                         this.refresh_quiet(cx);
                         this.load_runs(cx);
-                        this.sync_runtime_dashboard_polling(cx);
+                        this.runtime_dashboard.evict_instance(&run.config_id, &run.id);
+                        this.refresh_runtime_dashboard_now(cx);
                     }
                     Err(error) => {
                         this.set_error(error);

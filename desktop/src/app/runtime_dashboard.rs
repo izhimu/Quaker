@@ -61,6 +61,26 @@ impl RuntimeDashboard {
         self._poll = None;
     }
 
+    pub(super) fn evict_instance(&mut self, config_id: &str, run_id: &str) {
+        if let Some((_, snapshot)) = &mut self.current {
+            snapshot
+                .instances
+                .retain(|row| !(row.config_id == config_id && row.run_id == run_id));
+        }
+    }
+
+    fn trigger_totals(&self, connected: bool) -> TriggerTotals {
+        if !connected || self.error.is_some() {
+            return TriggerTotals::unavailable();
+        }
+        let Some((_, snapshot)) = &self.current else {
+            return TriggerTotals::unavailable();
+        };
+        let unique = dedup_instances(&snapshot.instances);
+        let totals = ActiveTotals::from_instances(&unique);
+        TriggerTotals::from_active_totals(&totals)
+    }
+
     fn apply_snapshot(&mut self, generation: u64, sampled_at: Instant, snapshot: Snapshot) -> bool {
         if generation != self.generation {
             return false;
@@ -94,8 +114,17 @@ fn valid_cpu_percent(value: Option<f64>) -> Option<f64> {
 }
 
 impl QuakerApp {
+    pub(super) fn refresh_runtime_dashboard_now(&mut self, cx: &mut Context<Self>) {
+        if self.runtime_dashboard._poll.take().is_some() {
+            self.runtime_dashboard.generation += 1;
+        }
+        self.sync_runtime_dashboard_polling(cx);
+    }
+
     pub(super) fn sync_runtime_dashboard_polling(&mut self, cx: &mut Context<Self>) {
-        if !self.runtime_dashboard.open {
+        let should_poll =
+            self.runtime_dashboard.open || (self.connected && self.has_active_work());
+        if !should_poll {
             self.runtime_dashboard.clear_samples();
             return;
         }
@@ -103,7 +132,12 @@ impl QuakerApp {
             return;
         }
         let Some(client) = self.client.clone() else {
-            self.runtime_dashboard.error = Some("无法定位 Quaker 后台".into());
+            if self.runtime_dashboard.open {
+                self.runtime_dashboard
+                    .reset_with_error("无法定位 Quaker 后台".into());
+            } else {
+                self.runtime_dashboard.clear_samples();
+            }
             return;
         };
         self.runtime_dashboard.generation += 1;
@@ -120,7 +154,8 @@ impl QuakerApp {
                 });
                 let result = task.await;
                 let keep_going = this.update(cx, |this, cx| {
-                    let still_active = this.runtime_dashboard.open;
+                    let still_active =
+                        this.runtime_dashboard.open || (this.connected && this.has_active_work());
                     if !still_active || generation != this.runtime_dashboard.generation {
                         if !still_active {
                             this.runtime_dashboard.clear_samples();
@@ -134,8 +169,21 @@ impl QuakerApp {
                                 .apply_snapshot(generation, sampled_at, snapshot);
                         }
                         Err(error) => {
+                            if !this.runtime_dashboard.open && error.transport {
+                                this.connected = false;
+                                this.runtime_dashboard.clear_samples();
+                                cx.notify();
+                                return false;
+                            }
+                            let unsupported =
+                                error.code == crate::ipc::IpcError::BACKEND_UPDATE_REQUIRED;
                             this.runtime_dashboard
                                 .apply_error(generation, error.message);
+                            if unsupported {
+                                this.runtime_dashboard._poll = None;
+                                cx.notify();
+                                return false;
+                            }
                         }
                     }
                     cx.notify();
@@ -211,13 +259,12 @@ impl QuakerApp {
         self.runtime_dashboard
             .current
             .as_ref()
-            .filter(|_| self.runtime_dashboard.error.is_none())
+            .filter(|_| self.connected && self.runtime_dashboard.error.is_none())
             .map_or_else(
                 || self.running_count(),
                 |(_, snapshot)| {
-                    snapshot
-                        .instances
-                        .iter()
+                    dedup_instances(&snapshot.instances)
+                        .into_iter()
                         .filter(|row| is_active_status(&row.status))
                         .count()
                 },
@@ -230,8 +277,22 @@ impl QuakerApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let focus = self.dashboard_trigger_focus.clone();
+        let totals = self.runtime_dashboard.trigger_totals(self.connected);
+        let live_connected = self.connected && !self.runtime_dashboard.has_error();
+        let dot_color = if live_connected {
+            SUCCESS_BRIGHT
+        } else {
+            MUTED
+        };
         let open = cx.listener(|this, _, window, cx| this.open_runtime_dashboard(window, cx));
+        let open_key = cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                this.open_runtime_dashboard(window, cx);
+                cx.stop_propagation();
+            }
+        });
         with_focus_visible(move |show_focus| {
+            let totals = totals.clone();
             div()
                 .id("open-runtime-dashboard")
                 .track_focus(&focus)
@@ -240,25 +301,56 @@ impl QuakerApp {
                 .px_2()
                 .flex()
                 .items_center()
-                .gap_1p5()
+                .gap_2()
                 .rounded_md()
+                .bg(rgb(SURFACE))
+                .border_1()
+                .border_color(rgb(BORDER_SUBTLE))
                 .when(show_focus, |el| {
-                    el.focus(|style| style.border_1().border_color(rgb(ACCENT)))
+                    el.focus(|style| style.border_color(rgb(ACCENT)))
                 })
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(HOVER)))
-                .active(|style| style.opacity(0.8))
+                .hover(|style| style.bg(rgb(HOVER)).border_color(rgb(BORDER)))
+                .active(|style| style.opacity(0.82))
                 .on_click(open)
-                .child(svg_icon("icons/layers.svg", 14., MUTED))
-                .child(pulse_dot("header-running-dot", SUCCESS_BRIGHT, true, 6.))
+                .on_key_down(open_key)
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(rgb(TEXT))
-                        .whitespace_nowrap()
-                        .child(running.to_string()),
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(svg_icon("icons/layers.svg", 14., MUTED))
+                        .child(pulse_dot(
+                            "header-running-dot",
+                            dot_color,
+                            live_connected,
+                            6.,
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(TEXT))
+                                .whitespace_nowrap()
+                                .child(running.to_string()),
+                        ),
                 )
+                .child(
+                    div()
+                        .w(px(1.))
+                        .h(ui_length(12.))
+                        .flex_none()
+                        .bg(rgb(BORDER_SUBTLE)),
+                )
+                .child(render_trigger_metric("CPU", totals.cpu))
+                .child(
+                    div()
+                        .w(px(1.))
+                        .h(ui_length(12.))
+                        .flex_none()
+                        .bg(rgb(BORDER_SUBTLE)),
+                )
+                .child(render_trigger_metric("内存", totals.memory))
                 .into_any_element()
         })
     }
@@ -583,6 +675,118 @@ fn classify_total<T>(active: usize, sampled: usize, total: T) -> MetricTotal<T> 
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TriggerMetricDisplay {
+    value: String,
+    partial: Option<String>,
+    muted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TriggerTotals {
+    cpu: TriggerMetricDisplay,
+    memory: TriggerMetricDisplay,
+}
+
+impl TriggerTotals {
+    fn unavailable() -> Self {
+        Self {
+            cpu: TriggerMetricDisplay {
+                value: "—".into(),
+                partial: None,
+                muted: true,
+            },
+            memory: TriggerMetricDisplay {
+                value: "—".into(),
+                partial: None,
+                muted: true,
+            },
+        }
+    }
+
+    fn from_active_totals(totals: &ActiveTotals) -> Self {
+        let cpu = match &totals.cpu {
+            MetricTotal::NoActive | MetricTotal::Unavailable => TriggerMetricDisplay {
+                value: "—".into(),
+                partial: None,
+                muted: true,
+            },
+            MetricTotal::Partial {
+                total,
+                sampled,
+                active,
+            } => TriggerMetricDisplay {
+                value: format!("{total:.1}%"),
+                partial: Some(format!("{sampled}/{active}")),
+                muted: false,
+            },
+            MetricTotal::Complete { total, .. } => TriggerMetricDisplay {
+                value: format!("{total:.1}%"),
+                partial: None,
+                muted: false,
+            },
+        };
+        let memory = match &totals.memory {
+            MetricTotal::NoActive | MetricTotal::Unavailable => TriggerMetricDisplay {
+                value: "—".into(),
+                partial: None,
+                muted: true,
+            },
+            MetricTotal::Partial {
+                total,
+                sampled,
+                active,
+            } => TriggerMetricDisplay {
+                value: format_bytes(*total as f64),
+                partial: Some(format!("{sampled}/{active}")),
+                muted: false,
+            },
+            MetricTotal::Complete { total, .. } => TriggerMetricDisplay {
+                value: format_bytes(*total as f64),
+                partial: None,
+                muted: false,
+            },
+        };
+        Self { cpu, memory }
+    }
+}
+
+fn render_trigger_metric(label: &'static str, metric: TriggerMetricDisplay) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .text_size(ui_length(11.))
+                .text_color(rgb(SUBTLE_TEXT))
+                .whitespace_nowrap()
+                .child(label),
+        )
+        .child(
+            div()
+                .text_xs()
+                .font_weight(if metric.muted {
+                    gpui::FontWeight::NORMAL
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .text_color(rgb(if metric.muted { MUTED } else { TEXT }))
+                .whitespace_nowrap()
+                .child(metric.value),
+        )
+        .when_some(metric.partial, |row, partial| {
+            row.child(
+                div()
+                    .text_size(ui_length(10.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(WARNING))
+                    .whitespace_nowrap()
+                    .child(partial),
+            )
+        })
+}
+
 #[derive(Default)]
 struct Total {
     value: f64,
@@ -622,8 +826,12 @@ fn render_snapshot(
         .map(|row| ((row.config_id.as_str(), row.run_id.as_str()), row))
         .collect();
     let unique_instances = dedup_instances(&snapshot.instances);
-    let totals = ActiveTotals::from_instances(&unique_instances);
-    let (mut read, mut write) = (Total::default(), Total::default());
+    let (mut cpu, mut memory, mut read, mut write) = (
+        Total::default(),
+        Total::default(),
+        Total::default(),
+        Total::default(),
+    );
     let mut listeners = 0;
     let mut partial_listeners = false;
     let mut active_running = 0usize;
@@ -648,6 +856,8 @@ fn render_snapshot(
                 .zip(old.and_then(|r| r.network))
                 .and_then(|(new, old)| network_rate(new, old, elapsed));
             let memory_bytes = row.memory_bytes.map(|bytes| bytes as f64);
+            cpu.record(cpu_pct);
+            memory.record(memory_bytes);
             read.record(disk.map(|(read, _)| read));
             write.record(disk.map(|(_, write)| write));
             listeners += row.listeners.len();
@@ -676,8 +886,12 @@ fn render_snapshot(
         )
     });
     let instance_disk = read.get().zip(write.get());
-    let (disk_label, disk_badge) = if instance_disk.is_some() {
-        ("实例磁盘 I/O", read.coverage_badge(count))
+    let (disk_label, disk_badge, disk_detail) = if instance_disk.is_some() {
+        (
+            "实例磁盘 I/O",
+            read.coverage_badge(count),
+            "控制组与稳定进程合计".to_string(),
+        )
     } else {
         (
             "本机磁盘 I/O",
@@ -685,6 +899,7 @@ fn render_snapshot(
                 .disks
                 .as_ref()
                 .map_or_else(|| "—".into(), |d| format!("{} 盘", d.len())),
+            "本机块设备读写合计".to_string(),
         )
     };
     let net_badge = snapshot
@@ -696,9 +911,18 @@ fn render_snapshot(
     } else {
         format!("{listeners} 监听端点")
     };
-
-    let cpu_summary = build_cpu_summary(&totals.cpu, snapshot.sampled_at.is_some());
-    let mem_summary = build_memory_summary(&totals.memory);
+    let cpu_sub = if count == 0 {
+        "暂无托管实例".to_string()
+    } else if cpu.count == 0 {
+        if snapshot.sampled_at.is_none() {
+            "后台暂未上报 CPU 采样".to_string()
+        } else {
+            "等待第 2 份样本采样".to_string()
+        }
+    } else {
+        format!("已采样 {} / {count} 个实例", cpu.count)
+    };
+    let mem_sub = format!("常驻内存 · 已采样 {} / {count}", memory.count);
 
     div()
         .flex_1()
@@ -706,22 +930,30 @@ fn render_snapshot(
         .flex()
         .flex_col()
         .p_5()
-        .gap_3()
+        .gap_3p5()
         .bg(rgb(BACKGROUND))
         .child(
             div()
                 .flex()
                 .flex_none()
                 .gap_3()
-                .child(summary_total_card(cpu_summary))
-                .child(summary_total_card(mem_summary)),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .gap_3()
-                .child(telemetry_strip_card(
+                .child(metric_card_single(
+                    "实例 CPU",
+                    "icons/sliders.svg",
+                    ACCENT,
+                    cpu.coverage_badge(count),
+                    percent(cpu.get()),
+                    cpu_sub,
+                ))
+                .child(metric_card_single(
+                    "实例内存",
+                    "icons/box.svg",
+                    SUCCESS_BRIGHT,
+                    memory.coverage_badge(count),
+                    amount(memory.get()),
+                    mem_sub,
+                ))
+                .child(metric_card_pair(
                     disk_label,
                     "icons/layers.svg",
                     WARNING,
@@ -729,8 +961,9 @@ fn render_snapshot(
                     instance_disk.or(local_disk),
                     "读",
                     "写",
+                    disk_detail,
                 ))
-                .child(telemetry_strip_card(
+                .child(metric_card_pair(
                     "本机网络",
                     "icons/terminal.svg",
                     ACCENT_HOVER,
@@ -738,6 +971,7 @@ fn render_snapshot(
                     local_network,
                     "收",
                     "发",
+                    "本机网络接口合计（含回环）".into(),
                 )),
         )
         .child(
@@ -908,311 +1142,37 @@ fn runtime_table_header() -> gpui::Div {
         )
 }
 
-struct TotalCardModel {
-    label: &'static str,
-    icon: &'static str,
-    accent: u32,
-    border_tint: Option<u32>,
-    badge: String,
-    badge_tone: Option<u32>,
-    value: String,
-    value_muted: bool,
-    detail: String,
-    detail_color: u32,
-}
-
-fn build_cpu_summary(total: &MetricTotal<f64>, has_sampled_at: bool) -> TotalCardModel {
-    match total {
-        MetricTotal::NoActive => TotalCardModel {
-            label: "运行项目 CPU 合计",
-            icon: "icons/sliders.svg",
-            accent: ACCENT,
-            border_tint: None,
-            badge: "无活动项目".into(),
-            badge_tone: None,
-            value: "—".into(),
-            value_muted: true,
-            detail: "当前没有运行中的项目实例".into(),
-            detail_color: SUBTLE_TEXT,
-        },
-        MetricTotal::Unavailable => TotalCardModel {
-            label: "运行项目 CPU 合计",
-            icon: "icons/sliders.svg",
-            accent: ACCENT,
-            border_tint: None,
-            badge: "暂无数据".into(),
-            badge_tone: None,
-            value: "—".into(),
-            value_muted: true,
-            detail: if has_sampled_at {
-                "等待第 2 份采样完成以计算 CPU".into()
-            } else {
-                "后台暂未上报 CPU 采样".into()
-            },
-            detail_color: SUBTLE_TEXT,
-        },
-        MetricTotal::Partial {
-            total,
-            sampled,
-            active,
-        } => TotalCardModel {
-            label: "运行项目 CPU 合计",
-            icon: "icons/sliders.svg",
-            accent: ACCENT,
-            border_tint: Some(WARNING),
-            badge: format!("仅已采样 {sampled}/{active}"),
-            badge_tone: Some(WARNING),
-            value: format!("{total:.1}%"),
-            value_muted: false,
-            detail: format!("仅覆盖已采样 {sampled} / {active} 个活动项目 · 单核 100%"),
-            detail_color: WARNING,
-        },
-        MetricTotal::Complete { total, active } => TotalCardModel {
-            label: "运行项目 CPU 合计",
-            icon: "icons/sliders.svg",
-            accent: ACCENT,
-            border_tint: Some(ACCENT),
-            badge: format!("已采样 {active}/{active}"),
-            badge_tone: Some(SUCCESS_BRIGHT),
-            value: format!("{total:.1}%"),
-            value_muted: false,
-            detail: format!("已聚合全部 {active} 个活动项目 · 单核 100%"),
-            detail_color: SUBTLE_TEXT,
-        },
-    }
-}
-
-fn build_memory_summary(total: &MetricTotal<u128>) -> TotalCardModel {
-    match total {
-        MetricTotal::NoActive => TotalCardModel {
-            label: "运行项目内存合计",
-            icon: "icons/box.svg",
-            accent: SUCCESS_BRIGHT,
-            border_tint: None,
-            badge: "无活动项目".into(),
-            badge_tone: None,
-            value: "—".into(),
-            value_muted: true,
-            detail: "当前没有运行中的项目实例".into(),
-            detail_color: SUBTLE_TEXT,
-        },
-        MetricTotal::Unavailable => TotalCardModel {
-            label: "运行项目内存合计",
-            icon: "icons/box.svg",
-            accent: SUCCESS_BRIGHT,
-            border_tint: None,
-            badge: "暂无数据".into(),
-            badge_tone: None,
-            value: "—".into(),
-            value_muted: true,
-            detail: "暂未采到活动项目内存用量数据".into(),
-            detail_color: SUBTLE_TEXT,
-        },
-        MetricTotal::Partial {
-            total,
-            sampled,
-            active,
-        } => TotalCardModel {
-            label: "运行项目内存合计",
-            icon: "icons/box.svg",
-            accent: SUCCESS_BRIGHT,
-            border_tint: Some(WARNING),
-            badge: format!("仅已采样 {sampled}/{active}"),
-            badge_tone: Some(WARNING),
-            value: format_bytes(*total as f64),
-            value_muted: false,
-            detail: format!("内存用量 · 仅覆盖已采样 {sampled} / {active} 个活动项目"),
-            detail_color: WARNING,
-        },
-        MetricTotal::Complete { total, active } => TotalCardModel {
-            label: "运行项目内存合计",
-            icon: "icons/box.svg",
-            accent: SUCCESS_BRIGHT,
-            border_tint: Some(SUCCESS_BRIGHT),
-            badge: format!("已采样 {active}/{active}"),
-            badge_tone: Some(SUCCESS_BRIGHT),
-            value: format_bytes(*total as f64),
-            value_muted: false,
-            detail: format!("内存用量 · 已聚合全部 {active} 个活动项目"),
-            detail_color: SUBTLE_TEXT,
-        },
-    }
-}
-
-fn summary_total_card(model: TotalCardModel) -> gpui::Div {
-    let border_color = match model.border_tint {
-        Some(color) => with_opacity(color, 0.34),
-        None => rgb(BORDER_SUBTLE).into(),
-    };
-    let (badge_bg, badge_border, badge_text): (Hsla, Hsla, Hsla) = match model.badge_tone {
-        Some(color) => (
-            with_opacity(color, 0.14),
-            with_opacity(color, 0.32),
-            rgb(color).into(),
-        ),
-        None => (
-            rgb(BACKGROUND).into(),
-            rgb(BORDER_SUBTLE).into(),
-            rgb(SUBTLE_TEXT).into(),
-        ),
-    };
-
-    div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .px_4()
-        .py_3()
-        .rounded_lg()
-        .bg(rgb(SURFACE))
-        .border_1()
-        .border_color(border_color)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .w(ui_length(24.))
-                                .h(ui_length(24.))
-                                .flex_none()
-                                .rounded_md()
-                                .bg(with_opacity(model.accent, 0.16))
-                                .border_1()
-                                .border_color(with_opacity(model.accent, 0.28))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(svg_icon(model.icon, 13., model.accent)),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT))
-                                .truncate()
-                                .child(model.label),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(badge_bg)
-                        .border_1()
-                        .border_color(badge_border)
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(badge_text)
-                        .whitespace_nowrap()
-                        .child(model.badge),
-                ),
-        )
-        .child(
-            div()
-                .text_size(ui_length(22.))
-                .line_height(ui_length(26.))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(if model.value_muted { MUTED } else { TEXT }))
-                .truncate()
-                .child(model.value),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(model.detail_color))
-                .truncate()
-                .child(model.detail),
-        )
-}
-
-fn telemetry_strip_card(
+fn metric_card_header(
     label: &'static str,
     icon: &'static str,
     accent: u32,
     badge: String,
-    pair: Option<(f64, f64)>,
-    first_tag: &'static str,
-    second_tag: &'static str,
 ) -> gpui::Div {
-    let values = match pair {
-        Some((first, second)) => div()
-            .flex()
-            .items_center()
-            .gap_2p5()
-            .min_w_0()
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap_1()
-                    .min_w_0()
-                    .child(div().text_xs().text_color(rgb(SUBTLE_TEXT)).child(first_tag))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
-                            .whitespace_nowrap()
-                            .child(rate(first)),
-                    ),
-            )
-            .child(div().w(px(1.)).h(ui_length(12.)).bg(rgb(BORDER_SUBTLE)))
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap_1()
-                    .min_w_0()
-                    .child(div().text_xs().text_color(rgb(SUBTLE_TEXT)).child(second_tag))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
-                            .whitespace_nowrap()
-                            .child(rate(second)),
-                    ),
-            ),
-        None => div()
-            .text_xs()
-            .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(rgb(MUTED))
-            .child("—"),
-    };
-
     div()
-        .flex_1()
-        .min_w_0()
-        .h(ui_length(40.))
-        .px_3p5()
-        .rounded_lg()
-        .bg(rgb(SURFACE))
-        .border_1()
-        .border_color(rgb(BORDER_SUBTLE))
         .flex()
         .items_center()
         .justify_between()
-        .gap_3()
+        .gap_2()
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_2()
                 .min_w_0()
-                .child(svg_icon(icon, 13., accent))
+                .child(
+                    div()
+                        .w(ui_length(22.))
+                        .h(ui_length(22.))
+                        .flex_none()
+                        .rounded_md()
+                        .bg(with_opacity(accent, 0.14))
+                        .border_1()
+                        .border_color(with_opacity(accent, 0.24))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(svg_icon(icon, 12., accent)),
+                )
                 .child(
                     div()
                         .text_xs()
@@ -1220,23 +1180,143 @@ fn telemetry_strip_card(
                         .text_color(rgb(MUTED))
                         .truncate()
                         .child(label),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_sm()
-                        .bg(rgb(BACKGROUND))
-                        .border_1()
-                        .border_color(rgb(BORDER_SUBTLE))
-                        .text_xs()
-                        .text_color(rgb(SUBTLE_TEXT))
-                        .whitespace_nowrap()
-                        .child(badge),
                 ),
         )
-        .child(values)
+        .child(
+            div()
+                .flex_none()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .bg(rgb(BACKGROUND))
+                .border_1()
+                .border_color(rgb(BORDER_SUBTLE))
+                .text_xs()
+                .text_color(rgb(SUBTLE_TEXT))
+                .whitespace_nowrap()
+                .child(badge),
+        )
+}
+
+fn metric_card_single(
+    label: &'static str,
+    icon: &'static str,
+    accent: u32,
+    badge: String,
+    value: String,
+    detail: String,
+) -> gpui::Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3p5()
+        .rounded_lg()
+        .bg(rgb(SURFACE))
+        .border_1()
+        .border_color(rgb(BORDER_SUBTLE))
+        .child(metric_card_header(label, icon, accent, badge))
+        .child(
+            div()
+                .text_lg()
+                .line_height(ui_length(24.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(if value == "—" { MUTED } else { TEXT }))
+                .truncate()
+                .child(value),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(SUBTLE_TEXT))
+                .truncate()
+                .child(detail),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn metric_card_pair(
+    label: &'static str,
+    icon: &'static str,
+    accent: u32,
+    badge: String,
+    pair: Option<(f64, f64)>,
+    first_tag: &'static str,
+    second_tag: &'static str,
+    detail: String,
+) -> gpui::Div {
+    let body = match pair {
+        Some((first, second)) => div()
+            .h(ui_length(24.))
+            .flex()
+            .items_center()
+            .gap_2p5()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_baseline()
+                    .gap_1()
+                    .child(div().text_xs().text_color(rgb(SUBTLE_TEXT)).child(first_tag))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .truncate()
+                            .child(rate(first)),
+                    ),
+            )
+            .child(div().w(px(1.)).h(ui_length(16.)).bg(rgb(BORDER_SUBTLE)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_baseline()
+                    .gap_1()
+                    .child(div().text_xs().text_color(rgb(SUBTLE_TEXT)).child(second_tag))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .truncate()
+                            .child(rate(second)),
+                    ),
+            ),
+        None => div()
+            .h(ui_length(24.))
+            .flex()
+            .items_center()
+            .text_lg()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(rgb(MUTED))
+            .child("—"),
+    };
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3p5()
+        .rounded_lg()
+        .bg(rgb(SURFACE))
+        .border_1()
+        .border_color(rgb(BORDER_SUBTLE))
+        .child(metric_card_header(label, icon, accent, badge))
+        .child(body)
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(SUBTLE_TEXT))
+                .truncate()
+                .child(detail),
+        )
 }
 
 fn split_instance_name(name: &str) -> (Option<&str>, &str) {
@@ -1729,15 +1809,17 @@ mod tests {
     }
 
     #[test]
-    fn active_totals_deduplicate_filter_inactive_preserve_zero_and_distinguish_partial() {
-        // Empty snapshot -> NoActive
+    fn active_totals_and_trigger_display_handle_zero_partial_legacy_and_disconnect() {
+        // Empty snapshot -> NoActive -> muted dashes
         let empty = dedup_instances(&[]);
         let totals = ActiveTotals::from_instances(&empty);
         assert_eq!(totals.active_instances, 0);
         assert_eq!(totals.cpu, MetricTotal::NoActive);
         assert_eq!(totals.memory, MetricTotal::NoActive);
-        assert_eq!(build_cpu_summary(&totals.cpu, true).badge, "无活动项目");
-        assert_eq!(build_memory_summary(&totals.memory).badge, "无活动项目");
+        assert_eq!(
+            TriggerTotals::from_active_totals(&totals),
+            TriggerTotals::unavailable()
+        );
 
         // Inactive-only snapshot -> NoActive (never sums exited rows)
         let mut exited = sample_instance("cfg-1", "run-1", Some(55.0), Some(1024));
@@ -1769,8 +1851,13 @@ mod tests {
                 active: 2
             }
         );
-        assert_eq!(build_cpu_summary(&totals.cpu, true).value, "0.0%");
-        assert_eq!(build_memory_summary(&totals.memory).value, "0 B");
+        let zero_display = TriggerTotals::from_active_totals(&totals);
+        assert_eq!(zero_display.cpu.value, "0.0%");
+        assert!(!zero_display.cpu.muted);
+        assert_eq!(zero_display.cpu.partial, None);
+        assert_eq!(zero_display.memory.value, "0 B");
+        assert!(!zero_display.memory.muted);
+        assert_eq!(zero_display.memory.partial, None);
 
         // Deduplicates identical (config_id, run_id), allows >100% CPU, ignores invalid negative/NaN,
         // and marks partial coverage explicitly while keeping full memory coverage separate.
@@ -1802,43 +1889,55 @@ mod tests {
                 active: 3
             }
         );
-        let cpu_card = build_cpu_summary(&totals.cpu, true);
-        assert_eq!(cpu_card.value, "125.5%");
-        assert_eq!(cpu_card.badge, "仅已采样 1/3");
-        assert!(cpu_card.detail.contains("仅覆盖已采样 1 / 3"));
+        let mixed_display = TriggerTotals::from_active_totals(&totals);
+        assert_eq!(mixed_display.cpu.value, "125.5%");
+        assert_eq!(mixed_display.cpu.partial.as_deref(), Some("1/3"));
+        assert!(!mixed_display.cpu.muted);
+        assert_eq!(mixed_display.memory.value, "4.0 KiB");
+        assert_eq!(mixed_display.memory.partial, None);
+        assert!(!mixed_display.memory.muted);
 
-        let mem_card = build_memory_summary(&totals.memory);
-        assert_eq!(mem_card.value, "4.0 KiB");
-        assert_eq!(mem_card.badge, "已采样 3/3");
-        assert!(mem_card.detail.contains("内存用量"));
-        assert!(!mem_card.detail.contains("常驻内存"));
-
-        let mem_partial = build_memory_summary(&MetricTotal::Partial {
-            total: 2048,
-            sampled: 1,
-            active: 2,
-        });
-        assert_eq!(mem_partial.badge, "仅已采样 1/2");
-        assert!(mem_partial.detail.contains("内存用量"));
-        assert!(mem_partial.detail.contains("仅覆盖已采样 1 / 2"));
-
-        // Legacy daemon without sampled_at and cpu_percent -> Unavailable CPU with distinct message
-        let legacy = vec![sample_instance("cfg-1", "run-1", None, None)];
+        // Legacy daemon without sampled_at and cpu_percent keeps memory visible while CPU is "—"
+        let legacy = vec![sample_instance("cfg-1", "run-1", None, Some(2048))];
         let deduped = dedup_instances(&legacy);
         let totals = ActiveTotals::from_instances(&deduped);
         assert_eq!(totals.cpu, MetricTotal::Unavailable);
-        assert_eq!(totals.memory, MetricTotal::Unavailable);
         assert_eq!(
-            build_cpu_summary(&totals.cpu, false).detail,
-            "后台暂未上报 CPU 采样"
+            totals.memory,
+            MetricTotal::Complete {
+                total: 2048,
+                active: 1
+            }
         );
-        assert_eq!(
-            build_cpu_summary(&totals.cpu, true).detail,
-            "等待第 2 份采样完成以计算 CPU"
-        );
-        assert_eq!(
-            build_memory_summary(&totals.memory).detail,
-            "暂未采到活动项目内存用量数据"
-        );
+        let legacy_display = TriggerTotals::from_active_totals(&totals);
+        assert_eq!(legacy_display.cpu.value, "—");
+        assert!(legacy_display.cpu.muted);
+        assert_eq!(legacy_display.memory.value, "2.0 KiB");
+        assert!(!legacy_display.memory.muted);
+
+        // Disconnected or error state clears stale numbers from trigger totals,
+        // and evict_instance drops stopped service without wiping remaining running service
+        let mut dashboard = RuntimeDashboard::default();
+        let generation = dashboard.generation;
+        assert!(dashboard.apply_snapshot(
+            generation,
+            Instant::now(),
+            sample_snapshot(
+                Some(2000),
+                vec![
+                    sample_instance("cfg-1", "run-1", Some(12.0), Some(1024)),
+                    sample_instance("cfg-2", "run-2", Some(8.0), Some(2048)),
+                ],
+            ),
+        ));
+        let connected_totals = dashboard.trigger_totals(true);
+        assert_eq!(connected_totals.cpu.value, "20.0%");
+        assert_eq!(connected_totals.memory.value, "3.0 KiB");
+        assert_eq!(dashboard.trigger_totals(false), TriggerTotals::unavailable());
+
+        dashboard.evict_instance("cfg-2", "run-2");
+        let after_evict = dashboard.trigger_totals(true);
+        assert_eq!(after_evict.cpu.value, "12.0%");
+        assert_eq!(after_evict.memory.value, "1.0 KiB");
     }
 }
