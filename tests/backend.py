@@ -443,8 +443,10 @@ QUAKER_APP_ENV = "from module"
             "        ports.append([tcp6.getsockname()[1], 'TCP', '::1'])\n"
             "    except OSError:\n"
             "        pass\n"
+            "buffer = bytearray(16 * 1024 * 1024)\n"
             "print(json.dumps(ports), flush=True)\n"
-            "time.sleep(90)\n"
+            "until = time.monotonic() + 90\n"
+            "while time.monotonic() < until: sum(buffer[:65536])\n"
         )
         cfg, = self.call("import", path=str(web))
         self.assertEqual(self.call("runtime_dashboard")["instances"], [])
@@ -454,7 +456,9 @@ QUAKER_APP_ENV = "from module"
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         def sample():
-            return self.call("runtime_dashboard")["instances"][0]
+            snapshot = self.call("runtime_dashboard")
+            self.assertLess(abs(time.time() * 1000 - snapshot["sampled_at"]), 5000)
+            return snapshot["instances"][0]
 
         for _ in range(100):
             output = self.call("logs", run_id=run["id"], stream="stdout")["text"]
@@ -472,8 +476,12 @@ QUAKER_APP_ENV = "from module"
         self.assertGreater(row["processes"], 1)
         self.assertGreater(row["pid"], 0)
         self.assertGreater(row["cpu_usec"], 0)
-        self.assertGreater(row["memory_bytes"], 0)
-        self.assertGreaterEqual(sample()["cpu_usec"], row["cpu_usec"])
+        self.assertGreater(row["memory_bytes"], 16 * 1024 * 1024)
+        self.assertIsNone(row["cpu_percent"])
+        time.sleep(.25)
+        adjacent = sample()
+        self.assertGreater(adjacent["cpu_percent"], 0)
+        self.assertGreater(adjacent["cpu_usec"], row["cpu_usec"])
 
         before = self.call("runtime_dashboard")["interfaces"]["lo"]["rx"]
         with socket.create_connection(("127.0.0.1", ports[0][0]), timeout=3):
@@ -481,6 +489,13 @@ QUAKER_APP_ENV = "from module"
         self.assertGreater(self.call("runtime_dashboard")["interfaces"]["lo"]["rx"], before)
         self.call("stop", config_id=cfg["id"], run_id=run["id"])
         self.assertEqual(self.call("runtime_dashboard")["instances"], [])
+        restarted = self.call("start", config_id=cfg["id"])
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", f"quaker-{restarted['id']}.service"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        fresh = sample()
+        self.assertNotEqual(fresh["run_id"], run["id"])
+        self.assertIsNone(fresh["cpu_percent"])
+        self.call("stop", config_id=cfg["id"], run_id=restarted["id"])
 
     def test_import_and_failed_build(self):
         self.assertEqual(self.call("list"), [])

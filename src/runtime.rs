@@ -1,6 +1,9 @@
 use crate::{service::Observation, store::Config};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::{Instant, SystemTime},
+};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -13,6 +16,7 @@ pub(crate) use native::SocketTables;
 
 #[derive(Deserialize, Serialize)]
 pub struct Snapshot {
+    pub sampled_at: Option<u64>,
     pub instances: Vec<Instance>,
     pub interfaces: Option<BTreeMap<String, NetworkCounters>>,
     pub disks: Option<BTreeMap<String, IoCounters>>,
@@ -30,6 +34,7 @@ pub struct Instance {
     pub listeners: Vec<Listener>,
     pub listeners_complete: bool,
     pub cpu_usec: Option<u64>,
+    pub cpu_percent: Option<f64>,
     pub memory_bytes: Option<u64>,
     pub io: Option<IoCounters>,
     pub process_io: Option<Vec<ProcessIo>>,
@@ -80,6 +85,7 @@ impl Instance {
             listeners: Vec::new(),
             listeners_complete: false,
             cpu_usec: None,
+            cpu_percent: None,
             memory_bytes: None,
             io: None,
             process_io: None,
@@ -89,12 +95,42 @@ impl Instance {
             instance.pid = observation.main_pid;
             instance.network = observation.network;
             #[cfg(not(target_os = "linux"))]
-            if let Some(pid) = instance.pid { tables.sample(&mut instance, pid); }
+            if let Some(pid) = instance.pid {
+                tables.sample(&mut instance, pid);
+            }
             #[cfg(target_os = "linux")]
             if let Some(group) = observation.control_group {
                 instance.sample_control_group(&group, tables);
             }
         }
         Some(instance)
+    }
+}
+
+/// Keep adjacent observations from the same run. Replacing the map after every
+/// snapshot also drops stopped services and gaps in the counters.
+#[derive(Default)]
+pub(crate) struct CpuHistory(HashMap<String, (Instant, u64)>);
+
+impl CpuHistory {
+    pub(crate) fn finish(&mut self, snapshot: &mut Snapshot) {
+        let now = Instant::now();
+        snapshot.sampled_at = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .and_then(|elapsed| elapsed.as_millis().try_into().ok());
+        let previous = std::mem::take(&mut self.0);
+        for row in &mut snapshot.instances {
+            let Some(usage) = row.cpu_usec else { continue };
+            if let Some(&(when, last)) = previous.get(&row.run_id) {
+                let seconds = now.duration_since(when).as_secs_f64();
+                if seconds > 0.0 {
+                    row.cpu_percent = usage
+                        .checked_sub(last)
+                        .map(|delta| delta as f64 / seconds / 10_000.0);
+                }
+            }
+            self.0.insert(row.run_id.clone(), (now, usage));
+        }
     }
 }

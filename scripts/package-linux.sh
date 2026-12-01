@@ -86,7 +86,7 @@ Architecture: $arch
 Maintainer: Haoran <haoran@izhimu.cn>
 Homepage: https://github.com/izhimu/Quaker
 Installed-Size: $installed_size
-Depends: ${dependencies#shlibs:Depends=}, ca-certificates, hicolor-icon-theme, libvulkan1, libwayland-client0
+Depends: ${dependencies#shlibs:Depends=}, apt, pkexec | policykit-1, fontconfig, ca-certificates, hicolor-icon-theme, libvulkan1, libwayland-client0
 Description: Desktop launcher for local development projects
  Quaker starts and stops local services, groups related codebases,
  and shows their runtime logs in a single desktop workspace.

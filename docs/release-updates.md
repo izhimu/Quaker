@@ -14,9 +14,10 @@ Quaker 的正式版本发布在 [izhimu/Quaker GitHub Releases](https://github.c
 
 - 用户点击「检查更新」后，客户端请求官方仓库的 `GET /repos/izhimu/Quaker/releases/latest`。客户端用 SemVer 比较正式标签与自身版本，并按操作系统和 CPU 架构匹配附件。没有正式发行、当前已是最新、缺少可校验附件以及请求失败时均有对应提示。[GitHub Releases API](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)
 - Windows 安装版沿用 MSI 或 Setup.exe 升级，便携版退出后解压新版 ZIP，macOS 退出后用新版 DMG 替换应用。Windows 升级前请停止运行中的项目，按安装程序提示关闭进程。
-- Linux 的 DEB 和 RPM 通过包管理器安装新版；AppImage 退出后替换原文件并赋予执行权限。
+- Linux 四种发行包均可在设置中确认下载安装。客户端下载与架构、安装形态匹配的官方附件，校验已发布的大小及 SHA-256；下载时可取消。DEB 和 RPM 须从软件包拥有的 `/usr/bin/quaker` 启动。客户端核对已安装包及新包的名称、版本和架构，再通过 polkit 请求 apt-get 或 dnf 安装。取消授权或安装器返回错误时，界面显示失败原因；成功安装和版本验证后才可重启。
+- 从原文件启动的 AppImage 在其所在目录暂存并运行新版的 `--version`，成功后原子替换外层 AppImage，在原文件名后加 `.previous` 保留旧版。请保留目录写权限；从解压目录启动可手动更新。
 - Linux `.tar.gz` 用户点击「下载并安装」后，客户端下载匹配的附件，验证 GitHub 提供的文件大小和 SHA-256。安装器只读取压缩包内指定路径的普通 `quaker` 文件，在同一安装目录暂存新文件并验证其 `--version`。替换通过同一文件系统内的原子重命名完成，并用文件锁避免两个 Quaker 实例同时更新同一安装。原可执行文件保留为 `quaker.previous`。[GitHub Release 附件 API](https://docs.github.com/en/rest/releases/assets)
-- 重开 Quaker 后加载新版界面，命令行入口沿用原路径。正在运行的后台和项目继续工作，后台下次启动时载入新版。因此发布时需要保持新客户端与上一版后台 IPC 兼容。便携包里随附的 Skill 及许可文件可随新版完整包一同获取，安装后的 CLI 也可用 `quaker skill` 导出新版 Skill。
+- 安装完成后选择重启。新版进程先确认能够启动，再等待旧桌面正常退出，随后打开窗口。命令行入口沿用原路径。正在运行的后台和项目继续工作，后台下次启动时载入新版。因此发布时需要保持新客户端与上一版后台 IPC 兼容。便携包里随附的 Skill 及许可文件可随新版完整包一同获取，安装后的 CLI 也可用 `quaker skill` 导出新版 Skill。
 
 ## Linux tar.gz 失败恢复
 

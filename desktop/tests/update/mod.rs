@@ -1,5 +1,6 @@
 use super::*;
 use flate2::{Compression, write::GzEncoder};
+use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
 const NEW_VERSION: &str = "0.10.0";
 const PACKAGE: &str = "quaker-0.10.0-linux-x86_64";
@@ -7,7 +8,7 @@ const PACKAGE: &str = "quaker-0.10.0-linux-x86_64";
 fn release(bytes: &[u8]) -> Release {
     Release {
         version: Version::parse(NEW_VERSION).unwrap(),
-        package: PACKAGE.into(),
+        filename: format!("{PACKAGE}.tar.gz"),
         size: bytes.len() as u64,
         sha256: format!("{:x}", Sha256::digest(bytes)),
     }
@@ -29,18 +30,18 @@ fn selects_only_a_newer_stable_release_with_a_verifiable_asset() {
     let current = Version::parse("0.9.0").unwrap();
     let digest = Some(format!("sha256:{}", "a".repeat(64)));
     assert!(matches!(
-        manifest(false, false, digest.clone()).select(&current, "linux", "x86_64", None).unwrap(),
+        manifest(false, false, digest.clone()).select(&current, "linux", "x86_64", Some("1")).unwrap(),
         Check::Available(Release { version, .. }) if version.to_string() == NEW_VERSION
     ));
     assert!(matches!(
         manifest(false, false, digest.clone())
-            .select(&current, "linux", "aarch64", None)
+            .select(&current, "linux", "aarch64", Some("1"))
             .unwrap(),
         Check::Unavailable(_)
     ));
     assert!(matches!(
         manifest(false, false, None)
-            .select(&current, "linux", "x86_64", None)
+            .select(&current, "linux", "x86_64", Some("1"))
             .unwrap(),
         Check::Unavailable(_)
     ));
@@ -61,12 +62,6 @@ fn selects_only_a_newer_stable_release_with_a_verifiable_asset() {
 #[test]
 fn selects_the_installer_for_the_requested_platform_and_architecture() {
     for (os, arch, build, filename) in [
-        (
-            "windows",
-            "x86_64",
-            None,
-            "quaker-0.10.0-windows-x86_64.msi",
-        ),
         ("macos", "aarch64", None, "quaker-0.10.0-macos-aarch64.dmg"),
         ("macos", "x86_64", None, "quaker-0.10.0-macos-x86_64.dmg"),
         ("linux", "aarch64", Some("deb"), "quaker_0.10.0_arm64.deb"),
@@ -113,12 +108,16 @@ fn rejects_changed_truncated_and_oversized_downloads() {
     for content in [b"modified".as_slice(), b"short", b"original and more"] {
         assert!(
             release
-                .verify_download(content, &mut tempfile::tempfile().unwrap())
+                .verify_download(content, &mut tempfile::tempfile().unwrap(), |_, _| Ok(()))
                 .is_err()
         );
     }
     release
-        .verify_download(&b"original"[..], &mut tempfile::tempfile().unwrap())
+        .verify_download(
+            &b"original"[..],
+            &mut tempfile::tempfile().unwrap(),
+            |_, _| Ok(()),
+        )
         .unwrap();
 }
 
@@ -138,18 +137,15 @@ fn keeps_original_on_failure_and_backs_it_up_on_atomic_install() {
     let dir = tempfile::tempdir().unwrap();
     let installed = dir.path().join("quaker");
     fs::write(&installed, b"old binary").unwrap();
-    fs::set_permissions(&installed, Permissions::from_mode(0o755)).unwrap();
-    let running = installed.metadata().unwrap();
+    fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
 
+    let installation = linux::Installation::portable_fixture(&installed).unwrap();
     let install = |version| {
         let archive = archive(version);
         let release = release(&archive);
-        release.install_at(&installed, &running, || {
-            let mut file = tempfile::tempfile()?;
-            release.verify_download(archive.as_slice(), &mut file)?;
-            file.rewind()?;
-            Ok(file)
-        })
+        let payload = dir.path().join("payload");
+        fs::write(&payload, &archive)?;
+        installation.replace(&release, &payload)
     };
     assert!(install("0.9.0").is_err());
     assert_eq!(fs::read(&installed).unwrap(), b"old binary");
@@ -163,8 +159,40 @@ fn keeps_original_on_failure_and_backs_it_up_on_atomic_install() {
         b"old binary"
     );
     assert!(
-        release(&[])
-            .install_at(&installed, &running, || panic!("stale installation"))
-            .is_err()
+        install(NEW_VERSION).is_err(),
+        "stale installation replaced again"
     );
+}
+
+#[test]
+fn checking_excludes_other_operations_and_an_error_can_be_retried() {
+    use std::{sync::mpsc, thread};
+
+    let updater = Updater::default();
+    let worker = updater.clone();
+    let (started, wait_for_start) = mpsc::channel();
+    let (finish, wait_for_finish) = mpsc::channel();
+    let check = thread::spawn(move || {
+        worker.check_with(|| {
+            started.send(())?;
+            wait_for_finish.recv()?;
+            bail!("isolated offline test")
+        })
+    });
+    wait_for_start.recv().unwrap();
+    assert_eq!(updater.snapshot().phase, UpdatePhase::Checking);
+    assert!(updater.check_with(|| unreachable!()).is_err());
+    assert!(updater.install().is_err());
+    assert!(!updater.cancel());
+    finish.send(()).unwrap();
+    assert!(check.join().unwrap().is_err());
+    let failed = updater.snapshot();
+    assert_eq!(failed.phase, UpdatePhase::Failed);
+    assert!(failed.retryable);
+    assert_eq!(failed.message.as_deref(), Some("isolated offline test"));
+    updater.check_with(|| Ok(Check::Current)).unwrap();
+    let current = updater.snapshot();
+    assert_eq!(current.phase, UpdatePhase::Idle);
+    assert!(!current.retryable);
+    assert!(current.downloaded_bytes.is_none() && current.total_bytes.is_none());
 }
