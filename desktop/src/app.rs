@@ -12,7 +12,7 @@ use std::{
 };
 
 use log_console::LogConsole;
-use run_history::RunDeletion;
+use run_history::{RunDeletion, RunDeletionSnapshot};
 use runtime_dashboard::RuntimeDashboard;
 use settings::{AppearanceInputs, SettingsTab, TerminalFontPicker, UpdateState};
 #[cfg(target_os = "linux")]
@@ -34,7 +34,7 @@ use crate::{
     components::{
         WindowControlKind, danger_button, empty_state, empty_state_loading, icon_button, key_hint,
         kind_badge, menu_item, primary_button, run_button, save_button, secondary_button,
-        section_card_header, segmented_bar, segmented_tab, separator_v, spinning_icon_button,
+        segmented_bar, segmented_tab, separator_v, spinning_icon_button,
         status_badge, stop_button, svg_icon, toggle_switch, vertical_nav_bar, window_control_button,
     },
     input::{InputChanged, TextInput},
@@ -80,7 +80,6 @@ const MAX_NOTIFICATIONS: usize = 100;
 const SIDEBAR_DEFAULT_WIDTH: f32 = 288.;
 const SIDEBAR_MIN_WIDTH: f32 = 220.;
 const SIDEBAR_MAX_WIDTH: f32 = 480.;
-const HISTORY_WIDTH: f32 = 196.;
 
 actions!(quaker, [Tab, TabPrev, ToggleSidebar]);
 
@@ -165,6 +164,8 @@ pub struct QuakerApp {
     selected_config_id: Option<String>,
     runs: Vec<Run>,
     selected_run_id: Option<String>,
+    run_history_open: bool,
+    run_history_selected: HashSet<String>,
     run_deletion: Option<RunDeletion>,
     log_stream: LogStream,
     logs: Option<Entity<LogConsole>>,
@@ -218,7 +219,7 @@ pub struct QuakerApp {
     close_prompt: Option<ClosePrompt>,
     close_to_tray_without_prompt: bool,
     last_close_prompt_unavailable: std::cell::Cell<bool>,
-    last_run_deletion: std::cell::RefCell<Option<(String, Option<String>)>>,
+    last_run_deletion: std::cell::RefCell<Option<RunDeletionSnapshot>>,
     last_running_count: std::cell::Cell<usize>,
     last_log_detail: std::cell::RefCell<String>,
     subscriptions: Vec<Subscription>,
@@ -290,6 +291,8 @@ impl QuakerApp {
             selected_config_id: None,
             runs: Vec::new(),
             selected_run_id: None,
+            run_history_open: false,
+            run_history_selected: HashSet::new(),
             run_deletion: None,
             log_stream: LogStream::Build,
             logs: None,
@@ -729,6 +732,7 @@ impl QuakerApp {
             self.selected_config_id = None;
             self.runs.clear();
             self.selected_run_id = None;
+            self.clear_run_history_selection();
             self.logs = None;
             self.auto_follow_run = None;
             self.locate_run_after_load = None;
@@ -850,6 +854,7 @@ impl QuakerApp {
         self.locate_run_after_load = None;
         self.runs.clear();
         self.selected_run_id = None;
+        self.clear_run_history_selection();
         self.logs = None;
         self.runs_generation += 1;
         self.logs_generation += 1;
@@ -868,6 +873,7 @@ impl QuakerApp {
             .map(|config| config.project_id.clone());
         self.runs.clear();
         self.selected_run_id = None;
+        self.clear_run_history_selection();
         self.logs = None;
         self.runs_generation += 1;
         self.logs_generation += 1;
@@ -2022,6 +2028,7 @@ impl QuakerApp {
                     Ok(runs) => {
                         this.connected = true;
                         this.runs = runs;
+                        this.prune_run_history_selection();
                         let mut should_load_logs = false;
                         if let Some((config_id, run_id, stream)) =
                             this.locate_run_after_load.clone()
@@ -4544,7 +4551,8 @@ impl QuakerApp {
                                     cx.listener(|this, _, window, cx| {
                                         this.open_params_modal(window, cx);
                                     }),
-                                )),
+                                ))
+                                .child(self.render_run_history_toggle_button(cx)),
                         )
                         .child(
                             div()
@@ -5534,6 +5542,7 @@ impl QuakerApp {
         let selected_run_active = selected_run
             .as_ref()
             .is_some_and(|run| is_active_status(&run.status));
+        let history_panel = self.render_run_history_panel(cx, compact);
         let logs = self.logs.as_ref().map(|console| console.read(cx));
         let has_output = logs.is_some_and(|logs| !logs.text().is_empty());
         let truncated = logs.is_some_and(|logs| logs.truncated);
@@ -5542,239 +5551,7 @@ impl QuakerApp {
             .flex_1()
             .min_h_0()
             .flex()
-            .gap_2p5()
-            .child(
-        div()
-                    .w(ui_length(if compact { 110. } else { HISTORY_WIDTH }))
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .rounded_lg()
-                    .bg(rgb(SURFACE))
-                    .overflow_hidden()
-                    .child(
-                        section_card_header("icons/history.svg", "运行历史")
-                            .when(compact, |header| header.h_auto().py_2().flex_wrap())
-                            .child(
-        div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .when(!self.runs.is_empty(), |row| {
-                                    row.child(
-        div()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_full()
-                                            .bg(rgb(PANEL))
-                                            .text_xs()
-                                            .text_color(rgb(MUTED))
-                                            .child(format!("{}", self.runs.len())),
-                                    )
-                                    .child(icon_button(
-                                        "delete-selected-run",
-                                        "icons/trash.svg",
-                                        self.connected
-                                            && selected_run.as_ref().is_some_and(Run::can_delete),
-                                        cx.listener(|this, _, window, cx| {
-                                            this.request_run_deletion(window, cx);
-                                        }),
-                                    ))
-                                })
-                                .child(spinning_icon_button(
-                                    "refresh-runs",
-                                    "icons/refresh.svg",
-                                    !self.runs_loading,
-                                    self.runs_loading,
-                                    cx.listener(|this, _, _, cx| this.load_runs(cx)),
-                                )),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .id("run-list")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .p_2()
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .when(self.runs.is_empty() && !self.runs_loading, |container| {
-                                container.child(animated_enter(
-                                    "run-list-empty",
-                                    DURATION_FAST,
-                                    ease_out_cubic,
-                                    |delta| {
-                                        div()
-                                            .p_5()
-                                            .opacity(delta)
-                                            .mt(lerp_px(4., 0., delta))
-                                            .text_center()
-                                            .text_xs()
-                                            .text_color(rgb(MUTED))
-                                            .child("暂无运行记录")
-                                            .into_any_element()
-                                    },
-                                ))
-                            })
-                            .when(self.runs.is_empty() && self.runs_loading, |container| {
-                                container.child(animated_enter(
-                                    "run-list-loading",
-                                    DURATION_FAST,
-                                    ease_out_cubic,
-                                    |delta| {
-                                        div()
-                                            .p_5()
-                                            .opacity(delta)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap_2()
-                                            .child(spinning_icon(
-                                                "runs-loading-spin",
-                                                true,
-                                                "icons/refresh.svg",
-                                                13.,
-                                                ACCENT,
-                                            ))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(MUTED))
-                                                    .child("加载中…"),
-                                            )
-                                            .into_any_element()
-                                    },
-                                ))
-                            })
-                            .children(self.runs.iter().map(|run| {
-                                let selected =
-                                    self.selected_run_id.as_deref() == Some(run.id.as_str());
-                                let id = run.id.clone();
-                                let run_id = run.id.clone();
-                                let run_id_anim = SharedString::from(format!("run-enter-{}", run.id));
-                                let run_status = run.status.clone();
-                                let run_detail = run.detail.clone();
-                                let status_color = status_indicator_color(&run.status);
-                                let run_active = is_active_status(&run.status);
-                                let on_select = Rc::new(cx.listener(move |this, _, _, cx| {
-                                    this.select_run(id.clone(), cx);
-                                }));
-                                animated_enter(run_id_anim, DURATION_FAST, ease_out_cubic, move |enter_delta| {
-                                    let on_select = Rc::clone(&on_select);
-                                    let run_id = run_id.clone();
-                                    let run_status = run_status.clone();
-                                    let run_detail = run_detail.clone();
-                                    div()
-                                        .opacity(0.45 + 0.55 * enter_delta)
-                                        .mt(lerp_px(-4., 0., enter_delta))
-                                        .child(animated_bool(
-                                            SharedString::from(format!("run-anim-{}", run_id)),
-                                            selected,
-                                            DURATION_FAST,
-                                            ease_out_cubic,
-                                            move |sel_t| {
-                                                let on_select = Rc::clone(&on_select);
-                                                let run_id = run_id.clone();
-                                                let run_status = run_status.clone();
-                                                let run_detail = run_detail.clone();
-                                                let bg = lerp_color(
-                                                    rgb(BACKGROUND),
-                                                    rgb(SELECTION),
-                                                    sel_t,
-                                                );
-                                                let border = lerp_color(
-                                                    rgb(BORDER_SUBTLE),
-                                                    with_opacity(ACCENT, 0.45),
-                                                    sel_t,
-                                                );
-                                                let id_color = lerp_color(rgb(MUTED), rgb(TEXT), sel_t);
-                                                with_focus_visible(move |show_focus| {
-                                                    div()
-                                                        .id(SharedString::from(format!("run-{run_id}")))
-                                                        .tab_index(0)
-                                                        .when(show_focus, |el| {
-                                                            el.focus(|style| style.border_color(rgb(ACCENT)))
-                                                        })
-                                                        .px_2p5()
-                                                        .py_2()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap_1()
-                                                        .rounded_md()
-                                                        .border_1()
-                                                        .border_color(border)
-                                                        .bg(bg)
-                                                        .cursor_pointer()
-                                                        .hover(move |style| {
-                                                            if selected {
-                                                                style
-                                                                    .bg(rgb(SELECTION))
-                                                                    .border_color(with_opacity(ACCENT, 0.6))
-                                                            } else {
-                                                                style
-                                                                    .bg(rgb(HOVER))
-                                                                    .border_color(rgb(BORDER))
-                                                            }
-                                                        })
-                                                        .active(|style| style.opacity(0.88))
-                                                        .on_click(move |event, window, cx| {
-                                                            on_select(event, window, cx)
-                                                        })
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .items_center()
-                                                                .gap_1p5()
-                                                                .child(pulse_dot(
-                                                                    SharedString::from(format!(
-                                                                        "run-dot-{run_id}"
-                                                                    )),
-                                                                    status_color,
-                                                                    run_active,
-                                                                    6.,
-                                                                ))
-                                                                .child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .font_weight(
-                                                                            gpui::FontWeight::MEDIUM,
-                                                                        )
-                                                                        .text_color(rgb(TEXT))
-                                                                        .whitespace_nowrap()
-                                                                        .child(status_label(&run_status)),
-                                                                ),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .font_family("monospace")
-                                                                .text_xs()
-                                                                .text_color(id_color)
-                                                                .truncate()
-                                                                .child(run_id.clone()),
-                                                        )
-                                                        .when(!run_detail.is_empty(), |col| {
-                                                            col.child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .text_color(rgb(SUBTLE_TEXT))
-                                                                    .truncate()
-                                                                    .child(run_detail.clone()),
-                                                            )
-                                                        })
-                                                        .into_any_element()
-                                                })
-                                                .into_any_element()
-                                            },
-                                        ))
-                                        .into_any_element()
-                                })
-                            })),
-                    ),
-            )
+            .child(history_panel)
             .child(
         div()
                     .flex_1()
