@@ -46,8 +46,12 @@ impl Default for Updater {
             Ok(value) => (Some(Arc::new(value)), None),
             Err(error) => (None, Some(format!("{error:#}"))),
         };
-        #[cfg(not(target_os = "linux"))]
-        let hint = manual_install_hint().map(str::to_owned);
+        #[cfg(windows)]
+        let hint = Some(
+            "请在 GitHub Releases 下载与当前安装方式对应的 MSI、Setup.exe 或便携 ZIP。".to_owned(),
+        );
+        #[cfg(target_os = "macos")]
+        let hint = Some("请下载对应架构的 DMG，退出 Quaker 后替换应用。".to_owned());
         Self {
             state: Arc::new(Mutex::new(State {
                 snapshot: UpdateSnapshot {
@@ -134,11 +138,6 @@ impl Updater {
             }
         };
         Ok(())
-    }
-
-    pub(super) fn install_release(&self, release: Release) -> Result<()> {
-        self.state.lock().unwrap().available(release);
-        self.install()
     }
 
     pub fn install(&self) -> Result<()> {

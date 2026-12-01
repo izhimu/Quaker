@@ -84,7 +84,9 @@ Quaker 基于 **Rust** 与 **GPUI** 构建，通过 **桌面端 + 单文件 CLI 
 
 - **后台与托盘**：关闭主窗口后后台服务与已启动项目继续运行。Windows 和 macOS 可最小化到任务栏或 Dock；Linux 在支持 `StatusNotifierItem` 的桌面环境下可收起到系统托盘，勾选「本次不再提醒」将记住当前会话偏好。
 - **桌面入门**：点击「打开项目」选择受信任的目录，或通过左侧「＋」菜单扫描父目录自动建组、多选管理项目成员。
-- **检查更新**：在「设置 → 软件更新」点击「检查更新」。Linux `.tar.gz` 用户可直接「下载并安装」（自动校验 SHA-256 并保留 `quaker.previous` 备份）；DEB / RPM 通过包管理器升级，AppImage / Windows / macOS 下载对应新版安装包更新。详见[发行与升级流程](docs/release-updates.md)。
+- **检查更新**：在「设置 → 软件更新」点击「检查更新」。Linux 的 tar.gz、AppImage、DEB 和 RPM 发行包从 0.1.2 起均支持应用内升级。发现新版后，点击「下载并安装」确认，Quaker 会下载匹配的附件、校验大小和 SHA-256 并安装。DEB 和 RPM 会请求系统授权。成功后点击「立即重启」打开新版。
+  - 从 0.1.1 首次升级时，tar.gz 可沿用「下载并安装」。AppImage、DEB 和 RPM 用户先从 GitHub Releases 下载对应架构的 0.1.2 包，退出后替换 AppImage 并赋予执行权限，或用系统包管理器安装 DEB / RPM，再打开新版。
+  - Windows、macOS 和源码构建可通过「查看 GitHub 发行版」手动升级。详见[发行与升级流程](docs/release-updates.md)。
 
 ## AI 接入
 

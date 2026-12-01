@@ -185,28 +185,6 @@ pub use controller::{UpdatePhase, UpdateSnapshot, Updater};
 #[cfg(target_os = "linux")]
 pub use linux::wait_for_old_desktop;
 
-pub fn manual_install_hint() -> Option<&'static str> {
-    #[cfg(windows)]
-    return Some("请在 GitHub Releases 下载与当前安装方式对应的 MSI、Setup.exe 或便携 ZIP。");
-    #[cfg(target_os = "macos")]
-    return Some("请下载对应架构的 DMG，退出 Quaker 后替换应用。");
-    #[cfg(target_os = "linux")]
-    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    #[cfg(target_os = "linux")]
-    if *SUPPORTED.get_or_init(|| linux::Installation::detect().is_ok()) {
-        None
-    } else {
-        Some("无法确认当前安装或所需安装工具，请通过 GitHub Releases 手动升级。")
-    }
-}
-
-// Keep the existing settings entry point until the controller is bound by the UI.
-impl Release {
-    pub fn install(&self) -> Result<()> {
-        Updater::default().install_release(self.clone())
-    }
-}
-
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/update/mod.rs"]
 mod tests;
