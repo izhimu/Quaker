@@ -1,6 +1,5 @@
 use std::{
-    env, fs, io,
-    os::unix::fs::PermissionsExt,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -102,11 +101,11 @@ impl Default for UiState {
 }
 
 pub fn state_file_path() -> Option<PathBuf> {
-    let base = env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|dir| PathBuf::from(dir).join(".local/state")))
-        .filter(|path| path.is_absolute())?;
-    Some(base.join("quaker").join("desktop-state.json"))
+    Some(
+        quaker_backend::platform::state_dir()
+            .ok()?
+            .join("desktop-state.json"),
+    )
 }
 
 pub fn load() -> UiState {
@@ -135,9 +134,12 @@ fn save_to(path: &Path, mut state: UiState) -> io::Result<()> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
+    #[cfg(unix)]
     let created = !parent.exists();
     fs::create_dir_all(parent)?;
+    #[cfg(unix)]
     if created {
+        use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
 
@@ -163,7 +165,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        env::temp_dir()
+        std::env::temp_dir()
             .join(format!("quaker-desktop-test-{}-{nanos}", process::id()))
             .join(name)
     }

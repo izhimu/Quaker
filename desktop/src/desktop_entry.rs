@@ -16,7 +16,7 @@ const APP_ICON_SVG: &[u8] = include_bytes!("../assets/quaker-icon-stack.svg");
 const DESKTOP_ENTRY: &str = include_str!("../assets/dev.quaker.desktop.desktop");
 
 pub fn install() -> Result<()> {
-    let executable = env::current_exe().context("无法确定 Quaker 的可执行文件路径")?;
+    let executable = quaker_backend::platform::executable_path().context("无法确定 Quaker 的可执行文件路径")?;
     let executable = executable
         .to_str()
         .context("Quaker 的可执行文件路径必须是 UTF-8")?;

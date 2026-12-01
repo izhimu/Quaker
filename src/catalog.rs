@@ -27,8 +27,7 @@ impl Target {
 
 pub fn directory(path: &Path) -> Result<PathBuf> {
     ensure!(path.is_absolute(), "请选择绝对目录路径");
-    let path = path
-        .canonicalize()
+    let path = crate::platform::canonicalize(path)
         .with_context(|| path.display().to_string())?;
     ensure!(path.is_dir(), "所选路径不是目录");
     Ok(path)

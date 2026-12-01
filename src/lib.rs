@@ -5,22 +5,22 @@ pub mod launcher;
 mod maven;
 pub mod mcp;
 mod node;
+pub mod platform;
 pub mod runtime;
 mod service;
 mod store;
 
 use anyhow::{Context, Result, ensure};
+use platform::{UnixListener, UnixStream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::{
     collections::HashSet,
-    env, fmt,
+    fmt,
     fs::{self, File},
     io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write},
-    os::unix::{
-        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
-        net::{UnixListener, UnixStream},
-    },
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -259,6 +259,11 @@ impl Backend {
                 Ok(_guard) => self.refresh_observed(&id)?,
                 Err(_) => {
                     let config = self.db.config(&id)?;
+                    // Native managers may reap a finished process while observing it.
+                    // Leave that transition to the request holding the reservation.
+                    #[cfg(not(target_os = "linux"))]
+                    let observation = None;
+                    #[cfg(target_os = "linux")]
                     let observation = config
                         .current_run
                         .as_ref()
@@ -283,13 +288,16 @@ impl Backend {
             }
             return Err(Fault("BUSY", format!("实例 {} 当前为 {}", run.id, run.status)).into());
         }
-        // Serialize builds and the handoff to systemd for shared workspace outputs.
+        // Serialize builds and the handoff to the process manager for shared workspace outputs.
         let workspace_key = format!("workspace:{}", cfg.root);
         let _workspace_guard = self.reserve(&workspace_key)?;
         let run = self.db.create_run(id)?;
         let dir = self.runs.join(&run.id);
         let prepared = (|| -> Result<_> {
+            #[cfg(unix)]
             fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            #[cfg(windows)]
+            fs::create_dir(&dir)?;
             for stream in ["build", "stdout", "stderr"] {
                 File::create(dir.join(stream))?;
             }
@@ -612,34 +620,33 @@ fn serve(backend: &Backend, mut stream: UnixStream) -> Result<()> {
 }
 
 fn private_dir(path: &Path) -> Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)?;
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.recursive(true).create(path)?;
     let meta = fs::symlink_metadata(path)?;
-    ensure!(
-        meta.is_dir() && meta.uid() == fs::metadata("/proc/self")?.uid(),
-        "不安全的目录 {}",
-        path.display()
-    );
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    ensure!(meta.is_dir(), "不是目录 {}", path.display());
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions.
+        ensure!(
+            meta.uid() == unsafe { libc::geteuid() },
+            "不安全的目录 {}",
+            path.display()
+        );
+        if meta.mode() & 0o7777 != 0o700 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+    }
     Ok(())
 }
 
 /// Run the per-user IPC server in the current process.
 pub fn run() -> Result<()> {
-    let runtime = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").context("缺少 XDG_RUNTIME_DIR")?)
-        .join("quaker");
-    let state = env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|d| PathBuf::from(d).join(".local/state")))
-        .context("缺少状态目录")?
-        .join("quaker");
-    ensure!(
-        runtime.is_absolute() && state.is_absolute(),
-        "XDG 路径必须为绝对路径"
-    );
-    private_dir(&runtime)?;
+    let socket = platform::socket_path()?;
+    let runtime = socket.parent().context("缺少 IPC 目录")?;
+    let state = platform::state_dir()?;
+    private_dir(runtime)?;
     private_dir(&state)?;
     let lock = File::options()
         .create(true)
@@ -666,13 +673,19 @@ pub fn run() -> Result<()> {
     if let Err(error) = backend.recover_log_deletions() {
         eprintln!("恢复运行日志删除失败：{error:#}");
     }
-    let socket = runtime.join("control.sock");
-    if socket.try_exists()? {
-        fs::remove_file(&socket)?;
+    match fs::remove_file(&socket) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     let listener = UnixListener::bind(&socket)?;
+    #[cfg(unix)]
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
-    eprintln!("Quaker IPC v1: {}", socket.display());
+    eprintln!(
+        "Quaker IPC v1: {} (pid {})",
+        socket.display(),
+        std::process::id()
+    );
     for stream in listener.incoming() {
         let stream = stream?;
         let backend = backend.clone();

@@ -1,9 +1,12 @@
-use std::{rc::Rc, time::Duration};
+use std::rc::Rc;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use futures_lite::future::race;
 use gpui::{
-    App, ClickEvent, Context, FocusHandle, IntoElement, SharedString, Task, Window, WindowBounds,
-    div, prelude::*, rgb, rgba,
+    App, ClickEvent, Context, FocusHandle, IntoElement, SharedString, Task, Window, div,
+    prelude::*, rgb, rgba,
 };
 
 use super::{QuakerApp, Tab, TabPrev, navigate_modal};
@@ -14,8 +17,10 @@ use crate::{
         lerp_px, with_focus_visible,
     },
     theme::{ACCENT, BORDER, DANGER, HOVER, MUTED, PANEL, TEXT, WHITE, ui_length},
-    tray,
 };
+
+#[cfg(target_os = "linux")]
+use {crate::tray, gpui::WindowBounds};
 
 pub(super) struct ClosePrompt {
     focus: FocusHandle,
@@ -26,11 +31,13 @@ pub(super) struct ClosePrompt {
     remember_choice: bool,
 }
 
+#[cfg(target_os = "linux")]
 pub struct MinimizedWindow {
     pub session: tray::Session,
     pub resume: WindowResume,
 }
 
+#[cfg(target_os = "linux")]
 pub struct WindowResume {
     pub bounds: WindowBounds,
     selected_config: Option<String>,
@@ -38,6 +45,7 @@ pub struct WindowResume {
     close_to_tray_without_prompt: bool,
 }
 
+#[cfg(target_os = "linux")]
 struct ArgumentDraftSnapshot {
     key: String,
     args: Vec<String>,
@@ -45,6 +53,7 @@ struct ArgumentDraftSnapshot {
 }
 
 impl QuakerApp {
+    #[cfg(target_os = "linux")]
     pub(super) fn restore_window(&mut self, resume: WindowResume, cx: &mut Context<Self>) {
         self.open_config_after_refresh = resume.selected_config;
         self.close_to_tray_without_prompt = resume.close_to_tray_without_prompt;
@@ -103,6 +112,7 @@ impl QuakerApp {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn close_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = self.close_prompt.as_mut() else {
             return;
@@ -143,6 +153,16 @@ impl QuakerApp {
         cx.notify();
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn close_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_to_tray_without_prompt = self
+            .close_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.remember_choice);
+        self.cancel_close_prompt(window, cx);
+        window.minimize_window();
+    }
+
     pub(super) fn render_close_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self
             .close_prompt
@@ -170,9 +190,11 @@ impl QuakerApp {
             .is_some_and(|prompt| prompt.remember_choice);
         let prefer_tray = self.prefer_tray && !tray_unavailable;
         let on_tray = Rc::new(cx.listener(|this, _, window, cx| this.close_to_tray(window, cx)));
-        let on_quit = Rc::new(cx.listener(|this, _, window, _| {
+        let on_quit = Rc::new(cx.listener(|this, _, window, _cx| {
             this.close_prompt = None;
             window.remove_window();
+            #[cfg(not(target_os = "linux"))]
+            _cx.quit();
         }));
         let on_cancel = Rc::new(cx.listener(|this, _, window, cx| {
             this.cancel_close_prompt(window, cx);
@@ -254,7 +276,7 @@ impl QuakerApp {
                                     .child("关闭 Quaker"),
                             )
                             .child(div().text_xs().text_color(rgb(MUTED)).child(
-                                "收起后可从系统托盘恢复窗口。后台和已启动的项目会继续运行。",
+                                if cfg!(target_os = "linux") { "收起后可从系统托盘恢复窗口。后台和已启动的项目会继续运行。" } else { "可最小化窗口，或退出桌面。后台和已启动的项目会继续运行。" },
                             ))
                             .child(animated_collapse(
                                 "close-prompt-tray-err",
@@ -293,8 +315,10 @@ impl QuakerApp {
                                         "confirm-tray",
                                         if connecting {
                                             "正在连接托盘…"
-                                        } else {
+                                        } else if cfg!(target_os = "linux") {
                                             "收起到托盘"
+                                        } else {
+                                            "最小化窗口"
                                         }
                                         .into(),
                                         prefer_tray,
@@ -308,6 +332,7 @@ impl QuakerApp {
         )
     }
 
+    #[cfg(target_os = "linux")]
     fn send_to_tray(&self, session: tray::Session, window: &Window, cx: &App) {
         let drafts = self
             .drafts

@@ -672,8 +672,8 @@ impl QuakerApp {
             .child(self.render_display_preferences(cx))
             .child(settings_card("窗口行为").child(settings_toggle_row(
                 "toggle-prefer-tray",
-                "关闭弹窗中优先显示「收起到托盘」",
-                "开启时突出显示「收起到托盘」，关闭时突出显示「退出 Quaker」。",
+                if cfg!(target_os = "linux") { "关闭弹窗中优先显示「收起到托盘」" } else { "关闭弹窗中优先显示「最小化窗口」" },
+                "关闭此选项后，突出显示「退出 Quaker」。",
                 self.prefer_tray,
                 true,
                 cx.listener(|this, _, _, cx| {
@@ -1348,7 +1348,7 @@ impl QuakerApp {
     }
 
     pub(super) fn render_settings_ai(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let executable = std::env::current_exe();
+        let executable = quaker_backend::platform::executable_path();
         let copy_path = executable
             .as_ref()
             .ok()
@@ -1643,7 +1643,7 @@ impl QuakerApp {
         let socket_copy = socket.as_ref().map(|path| path.display().to_string());
         let socket_display = socket_copy
             .clone()
-            .unwrap_or_else(|| "未定位到 XDG_RUNTIME_DIR".into());
+            .unwrap_or_else(|| "未定位到用户 IPC 目录".into());
 
         let daemon_log_path = socket
             .and_then(|path| path.parent())

@@ -29,33 +29,82 @@ fn selects_only_a_newer_stable_release_with_a_verifiable_asset() {
     let current = Version::parse("0.9.0").unwrap();
     let digest = Some(format!("sha256:{}", "a".repeat(64)));
     assert!(matches!(
-        manifest(false, false, digest.clone()).select(&current, "x86_64").unwrap(),
+        manifest(false, false, digest.clone()).select(&current, "linux", "x86_64", None).unwrap(),
         Check::Available(Release { version, .. }) if version.to_string() == NEW_VERSION
     ));
     assert!(matches!(
         manifest(false, false, digest.clone())
-            .select(&current, "aarch64")
+            .select(&current, "linux", "aarch64", None)
             .unwrap(),
         Check::Unavailable(_)
     ));
     assert!(matches!(
         manifest(false, false, None)
-            .select(&current, "x86_64")
+            .select(&current, "linux", "x86_64", None)
             .unwrap(),
         Check::Unavailable(_)
     ));
     assert!(matches!(
         manifest(false, true, digest.clone())
-            .select(&current, "x86_64")
+            .select(&current, "linux", "x86_64", None)
             .unwrap(),
         Check::NoRelease
     ));
     assert!(matches!(
         manifest(false, false, digest)
-            .select(&Version::new(0, 11, 0), "x86_64")
+            .select(&Version::new(0, 11, 0), "linux", "x86_64", None)
             .unwrap(),
         Check::Current
     ));
+}
+
+#[test]
+fn selects_the_installer_for_the_requested_platform_and_architecture() {
+    for (os, arch, build, filename) in [
+        (
+            "windows",
+            "x86_64",
+            None,
+            "quaker-0.10.0-windows-x86_64.msi",
+        ),
+        ("macos", "aarch64", None, "quaker-0.10.0-macos-aarch64.dmg"),
+        ("macos", "x86_64", None, "quaker-0.10.0-macos-x86_64.dmg"),
+        ("linux", "aarch64", Some("deb"), "quaker_0.10.0_arm64.deb"),
+        ("linux", "x86_64", Some("deb"), "quaker_0.10.0_amd64.deb"),
+        (
+            "linux",
+            "x86_64",
+            Some("rpm"),
+            "quaker-0.10.0-linux-x86_64.rpm",
+        ),
+        (
+            "linux",
+            "aarch64",
+            Some("appimage"),
+            "quaker-0.10.0-linux-aarch64.AppImage",
+        ),
+    ] {
+        let manifest = || GitHubRelease {
+            tag_name: format!("v{NEW_VERSION}"),
+            draft: false,
+            prerelease: false,
+            assets: vec![GitHubAsset {
+                name: filename.into(),
+                state: "uploaded".into(),
+                size: 123,
+                digest: Some(format!("sha256:{}", "a".repeat(64))),
+            }],
+        };
+        let current = Version::new(0, 1, 0);
+        assert!(matches!(
+            manifest().select(&current, os, arch, build).unwrap(),
+            Check::Available(_)
+        ));
+        assert!(matches!(
+            manifest().select(&current, "linux", arch, None).unwrap(),
+            Check::Unavailable(_)
+        ));
+    }
 }
 
 #[test]

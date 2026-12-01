@@ -5,13 +5,12 @@ cd -- "$(dirname -- "$0")/.."
 [[ $(uname -s) == Linux ]] || { echo 'Build this package on Linux.' >&2; exit 1; }
 manifest=desktop/Cargo.toml
 release_build=1
-if [[ ${1:-} == --deb ]]; then
-    release_build=deb
-    shift
-fi
+case ${1:-} in
+    --deb|--rpm|--appimage) release_build=${1#--}; shift ;;
+esac
 if [[ $# -gt 0 ]]; then
     if [[ $# -ne 1 || ! $1 =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-        echo "Usage: $0 [--deb] [vMAJOR.MINOR.PATCH]" >&2
+        echo "Usage: $0 [--deb|--rpm|--appimage] [vMAJOR.MINOR.PATCH]" >&2
         exit 1
     fi
     expected=${1#v}
@@ -32,14 +31,15 @@ if [[ $# -eq 1 && $version != "Quaker $expected" ]]; then
     exit 1
 fi
 version=${version#Quaker }
-dest="$PWD/target/dist"
+dest=${QUAKER_DIST_DIR:-"$PWD/target/dist"}
 mkdir -p "$dest"
+dest=$(realpath -- "$dest")
 stage=$(mktemp -d "$dest/.quaker-package.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 
-if [[ $release_build == deb ]]; then
-    arch=$(dpkg --print-architecture)
-    name="quaker_${version}_${arch}.deb"
+arch=$(uname -m)
+bundle="quaker-$version-linux-$arch"
+if [[ $release_build != 1 ]]; then
     root="$stage/debian/quaker"
     install -Dm755 "$binary" "$root/usr/bin/quaker"
     strip --strip-unneeded "$root/usr/bin/quaker"
@@ -50,7 +50,22 @@ if [[ $release_build == deb ]]; then
     install -Dm644 "$assets/quaker-icon-stack.png" "$root/usr/share/icons/hicolor/512x512/apps/$app_id.png"
     install -Dm644 desktop/licenses/gpui-input-APACHE-2.0.txt "$root/usr/share/doc/quaker/gpui-input-APACHE-2.0.txt"
     install -Dm644 skills/quaker/SKILL.md "$root/usr/share/quaker/skills/quaker/SKILL.md"
+fi
 
+if [[ $release_build == rpm ]]; then
+    name="$bundle.rpm"
+    mkdir -p "$stage/rpmbuild/SOURCES"
+    tar -czf "$stage/rpmbuild/SOURCES/quaker.tar.gz" -C "$root" usr
+    rpmbuild -bb --target "$arch" --define "_topdir $stage/rpmbuild" \
+        --define "quaker_version $version" scripts/linux/quaker.spec
+    mv -- "$stage/rpmbuild/RPMS/$arch/quaker-$version-1.$arch.rpm" "$dest/$name"
+elif [[ $release_build == appimage ]]; then
+    name="$bundle.AppImage"
+    ./scripts/linux/build-appimage.sh "$root" "$arch" "$stage/$name"
+    mv -- "$stage/$name" "$dest/$name"
+elif [[ $release_build == deb ]]; then
+    arch=$(dpkg --print-architecture)
+    name="quaker_${version}_${arch}.deb"
     installed_size=$(du -sk "$root" | cut -f1)
     install -d -m755 "$root/DEBIAN"
     cat > "$stage/debian/control" <<'EOF'
@@ -78,15 +93,13 @@ Description: Desktop launcher for local development projects
 EOF
     dpkg-deb --root-owner-group -Zxz --build "$root" "$stage/$name"
     mv -- "$stage/$name" "$dest/$name"
-    printf '%s\n' "$dest/$name"
-    exit 0
+else
+    name="$bundle.tar.gz"
+    install -Dm755 "$binary" "$stage/$bundle/quaker"
+    strip --strip-unneeded "$stage/$bundle/quaker"
+    install -Dm644 desktop/licenses/gpui-input-APACHE-2.0.txt "$stage/$bundle/licenses/gpui-input-APACHE-2.0.txt"
+    install -Dm644 skills/quaker/SKILL.md "$stage/$bundle/skills/quaker/SKILL.md"
+    tar -czf "$stage/$name" -C "$stage" "$bundle"
+    mv -- "$stage/$name" "$dest/$name"
 fi
-
-name="quaker-$version-linux-$(uname -m)"
-install -Dm755 "$binary" "$stage/$name/quaker"
-strip --strip-unneeded "$stage/$name/quaker"
-install -Dm644 desktop/licenses/gpui-input-APACHE-2.0.txt "$stage/$name/licenses/gpui-input-APACHE-2.0.txt"
-install -Dm644 skills/quaker/SKILL.md "$stage/$name/skills/quaker/SKILL.md"
-tar -czf "$stage/package.tar.gz" -C "$stage" "$name"
-mv -- "$stage/package.tar.gz" "$dest/$name.tar.gz"
-printf '%s\n' "$dest/$name.tar.gz"
+printf '%s\n' "$dest/$name"

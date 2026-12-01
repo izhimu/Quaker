@@ -8,7 +8,6 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
-    sync::mpsc::Sender,
     time::Duration,
 };
 
@@ -16,7 +15,10 @@ use log_console::LogConsole;
 use run_history::RunDeletion;
 use runtime_dashboard::RuntimeDashboard;
 use settings::{AppearanceInputs, SettingsTab, TerminalFontPicker, UpdateState};
+#[cfg(target_os = "linux")]
+use std::sync::mpsc::Sender;
 use window_tray::ClosePrompt;
+#[cfg(target_os = "linux")]
 pub use window_tray::{MinimizedWindow, WindowResume};
 
 use gpui::{
@@ -53,20 +55,18 @@ use crate::{
 };
 
 fn compact_project_path(path: &str) -> String {
-    let shortened = if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-        && let Some(rest) = path.strip_prefix(&home)
-        && (rest.is_empty() || rest.starts_with('/'))
-    {
-        format!("~{rest}")
-    } else {
-        path.to_string()
-    };
+    let path = std::path::Path::new(path);
+    let shortened = quaker_backend::platform::home_dir()
+        .ok()
+        .and_then(|home| path.strip_prefix(home).ok())
+        .map(|relative| std::path::Path::new("~").join(relative))
+        .unwrap_or_else(|| path.to_owned());
+    let shortened = shortened.display().to_string();
     if shortened.chars().count() <= 24 {
         return shortened;
     }
     let parts: Vec<&str> = shortened
-        .split('/')
+        .split(std::path::is_separator)
         .filter(|part| !part.is_empty())
         .collect();
     if parts.len() >= 2 {
@@ -151,6 +151,7 @@ enum TreeItem {
 }
 
 pub struct QuakerApp {
+    #[cfg(target_os = "linux")]
     minimized_window: Sender<MinimizedWindow>,
     client: Option<IpcClient>,
     configs: Vec<Config>,
@@ -249,8 +250,8 @@ impl QuakerApp {
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
-        minimized_window: Sender<MinimizedWindow>,
-        resume: Option<WindowResume>,
+        #[cfg(target_os = "linux")] minimized_window: Sender<MinimizedWindow>,
+        #[cfg(target_os = "linux")] resume: Option<WindowResume>,
     ) -> Self {
         let (client, initial_error) = match IpcClient::from_runtime_dir() {
             Ok(client) => (Some(client), None),
@@ -275,6 +276,7 @@ impl QuakerApp {
         let terminal_font_picker = TerminalFontPicker::new(window, cx);
         set_reduced(cx, ui_state.reduce_motion);
         let mut app = Self {
+            #[cfg(target_os = "linux")]
             minimized_window,
             client,
             configs: Vec::new(),
@@ -371,6 +373,7 @@ impl QuakerApp {
         if let Some(error) = initial_error {
             app.set_error(error);
         }
+        #[cfg(target_os = "linux")]
         if let Some(resume) = resume {
             app.restore_window(resume, cx);
         }
@@ -2334,7 +2337,7 @@ impl QuakerApp {
                     .child(self.render_notification_button(cx))
                     .child(self.render_settings_button(cx))
                     .child(separator_v())
-                    .child(self.render_window_controls(cx))
+                    .when(cfg!(target_os = "linux"), |row| row.child(self.render_window_controls(cx)))
             })
     }
 

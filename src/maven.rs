@@ -55,7 +55,7 @@ fn reactor(module: &Path) -> Result<PathBuf> {
             let doc = Document::parse(&xml).with_context(|| pom.display().to_string())?;
             if declared_modules(ancestor, doc.root_element())?
                 .iter()
-                .any(|m| m.canonicalize().ok().as_deref() == Some(root))
+                .any(|m| crate::platform::canonicalize(m).ok().as_deref() == Some(root))
             {
                 root = ancestor;
             }
@@ -84,7 +84,7 @@ fn boot_classes(module: &Path) -> Result<BTreeSet<String>> {
     let mut classes = BTreeSet::new();
     for (folder, extension) in [("java", "java"), ("kotlin", "kt")] {
         let source = module.join("src/main").join(folder);
-        if !source.is_dir() || source.canonicalize()? != source {
+        if !source.is_dir() || crate::platform::canonicalize(&source)? != source {
             continue;
         }
         let mut stack = vec![source];
@@ -144,8 +144,7 @@ pub fn discover(dir: &Path, descend_modules: bool) -> Result<Vec<Target>> {
         let project = doc.root_element();
         if descend_modules {
             for path in declared_modules(&module, project)? {
-                let member = path
-                    .canonicalize()
+                let member = crate::platform::canonicalize(&path)
                     .with_context(|| format!("Maven 模块 {}", path.display()))?;
                 ensure!(
                     member.starts_with(dir),
@@ -216,12 +215,7 @@ struct MavenSettings {
 }
 
 fn settings(module: &Path) -> Result<Settings> {
-    let config = env::var_os("XDG_CONFIG_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
-        .context("缺少配置目录")?
-        .join("quaker/maven.toml");
+    let config = crate::platform::config_dir()?.join("maven.toml");
     let text = match fs::read_to_string(&config) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Settings::default()),
         result => result.with_context(|| config.display().to_string())?,
@@ -330,14 +324,15 @@ pub fn build(cfg: &Config, logs: &Path) -> Result<Launch> {
     let java_home = opts
         .java_home
         .or_else(|| env::var_os("JAVA_HOME").map(PathBuf::from));
+    let java_name = if cfg!(windows) { "java.exe" } else { "java" };
     let java = if let Some(home) = java_home {
         ensure!(
-            home.is_absolute() && home.join("bin/java").is_file(),
+            home.is_absolute() && home.join("bin").join(java_name).is_file(),
             "无效的 Java Home：{}",
             home.display()
         );
         opts.env.insert("JAVA_HOME".into(), utf8(&home)?.into());
-        home.join("bin/java")
+        home.join("bin").join(java_name)
     } else {
         PathBuf::from("java")
     };
@@ -347,11 +342,11 @@ pub fn build(cfg: &Config, logs: &Path) -> Result<Launch> {
             "无效的 Maven 环境变量"
         );
     }
-    let wrapper = root.join("mvnw");
+    let wrapper = root.join(if cfg!(windows) { "mvnw.cmd" } else { "mvnw" });
     let mut mvn = Command::new(if wrapper.is_file() {
         wrapper
     } else {
-        "mvn".into()
+        if cfg!(windows) { "mvn.cmd" } else { "mvn" }.into()
     });
     let output = fs::File::create(logs.join("build"))?;
     mvn.current_dir(root)

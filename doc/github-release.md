@@ -1,6 +1,6 @@
 # 在 GitHub 发布 Quaker
 
-Quaker 通过推送 `vMAJOR.MINOR.PATCH` 标签触发 GitHub Actions。两种 Linux 架构的构建和验证都通过后，工作流会生成发行说明、上传附件并公开发布 Release。发布前确认 GitHub 仓库已启用 Actions，且你的账号有权限推送标签。[发布工作流](../.github/workflows/release.yml)
+Quaker 通过推送 `vMAJOR.MINOR.PATCH` 标签触发 GitHub Actions。五个平台与架构组合的构建和验证都通过后，工作流会生成发行说明、上传附件并公开发布 Release。发布前确认 GitHub 仓库已启用 Actions，且你的账号有权限推送标签。[发布工作流](../.github/workflows/release.yml)
 
 ## 1. 准备发行提交
 
@@ -17,7 +17,7 @@ Quaker 通过推送 `vMAJOR.MINOR.PATCH` 标签触发 GitHub Actions。两种 Li
 
 - 审查并提交发行内容。版本变更涉及 `Cargo.toml`、`Cargo.lock`、`desktop/Cargo.toml` 和 `desktop/Cargo.lock`。首次发布还要确认目标提交包含 `.github/workflows/release.yml`、`scripts/package-linux.sh` 和 `skills/quaker/SKILL.md`，以及本次要交付的全部源码和资源。把发行提交合入 GitHub 的 `main` 后再打标签。
 
-本地包会生成在 `target/dist/`。GitHub Actions 会从标签指向的提交重新构建两个架构的发行包。
+本地包会生成在 `target/dist/`。GitHub Actions 会从标签指向的提交重新构建全部发行包。要先验证安装流程，可在默认分支包含本工作流后，从 Actions → Release Quaker packages → Run workflow 选定待验证分支。手动运行的安装包保存在该次运行的 Artifacts 中，只有推送版本标签才会公开发布。
 
 ## 2. 推送发行标签
 
@@ -50,20 +50,25 @@ git push origin "refs/tags/$tag"
 
 ## 3. 确认 GitHub 已发布
 
-1. 在 Actions 打开 `Release Linux packages`，确认本次标签对应的 `x86_64`、`aarch64` 构建和 `publish` 任务全部成功。[GitHub Actions](https://github.com/izhimu/Quaker/actions/workflows/release.yml)
-2. 打开该标签对应的 Release，确认它是公开正式版本，并同时包含以下两个附件。[GitHub Releases](https://github.com/izhimu/Quaker/releases)
+1. 在 Actions 打开 `Release Quaker packages`，确认本次标签对应的 Linux、macOS、Windows 构建和 `publish` 任务全部成功。[GitHub Actions](https://github.com/izhimu/Quaker/actions/workflows/release.yml)
+2. 打开该标签对应的 Release，确认它是公开正式版本，并包含以下 13 个附件（以 0.1.0 为例）。[GitHub Releases](https://github.com/izhimu/Quaker/releases)
 
-   - `quaker-0.1.0-linux-x86_64.tar.gz`
-   - `quaker-0.1.0-linux-aarch64.tar.gz`
+   | 平台 | Release 附件 |
+   | --- | --- |
+   | Windows x64 | `quaker-0.1.0-windows-x86_64.msi`、`quaker-0.1.0-windows-x86_64-Setup.exe`、`quaker-0.1.0-windows-x86_64-portable.zip` |
+   | macOS Intel | `quaker-0.1.0-macos-x86_64.dmg` |
+   | macOS Apple Silicon | `quaker-0.1.0-macos-aarch64.dmg` |
+   | Linux x86_64 | `quaker_0.1.0_amd64.deb`、`quaker-0.1.0-linux-x86_64.rpm`、`quaker-0.1.0-linux-x86_64.AppImage`、`quaker-0.1.0-linux-x86_64.tar.gz` |
+   | Linux ARM64 | `quaker_0.1.0_arm64.deb`、`quaker-0.1.0-linux-aarch64.rpm`、`quaker-0.1.0-linux-aarch64.AppImage`、`quaker-0.1.0-linux-aarch64.tar.gz` |
 
-3. 检查 GitHub 最新正式发行版接口是否指向本次标签，并确认两个附件都有 `sha256:` 摘要。客户端用这个接口发现更新并校验下载。[GitHub Releases API](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)
+3. 检查 GitHub 最新正式发行版接口是否指向本次标签，并确认所有附件都有 `sha256:` 摘要。客户端用这个接口发现更新并校验下载。[GitHub Releases API](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)
 
    ```bash
    curl -fsS -H 'Accept: application/vnd.github+json' \
      https://api.github.com/repos/izhimu/Quaker/releases/latest
    ```
 
-4. 首次发布时，下载对应架构的附件，解包后运行 `./quaker --version`，应输出 `Quaker 0.1.0`。后续发版可在上一版便携包的「设置 → 软件更新」中检查并安装，再重新打开确认版本。
+4. 首次发布时，在 Linux 下载对应架构的 `.tar.gz`，解包后运行 `./quaker --version`，应输出 `Quaker 0.1.0`。Windows 在安装后的开始菜单启动，macOS 在复制到「应用程序」后启动，并分别检查窗口、目录选择器和最小化恢复。后续发版可在上一版 Linux 便携包的「设置 → 软件更新」中检查并安装，再重新打开确认版本。
 
 ## 常见问题
 

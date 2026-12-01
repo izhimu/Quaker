@@ -1,19 +1,22 @@
+use std::{env, io::Read, time::Duration};
+#[cfg(target_os = "linux")]
 use std::{
-    env,
     fs::{self, File, Permissions},
-    io::{self, Read, Seek, Write},
+    io::{self, Seek, Write},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
     process::Command,
-    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(target_os = "linux")]
 use flate2::read::GzDecoder;
 use reqwest::{StatusCode, blocking::Client, redirect::Policy};
 use semver::Version;
 use serde::Deserialize;
+#[cfg(target_os = "linux")]
 use sha2::{Digest, Sha256};
+#[cfg(target_os = "linux")]
 use tempfile::NamedTempFile;
 
 pub const RELEASES_PAGE: &str = "https://github.com/izhimu/Quaker/releases";
@@ -21,6 +24,7 @@ const LATEST_RELEASE: &str = "https://api.github.com/repos/izhimu/Quaker/release
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_METADATA: u64 = 1024 * 1024;
 const MAX_DOWNLOAD: u64 = 128 * 1024 * 1024;
+#[cfg(target_os = "linux")]
 const MAX_EXECUTABLE: u64 = 256 * 1024 * 1024;
 
 pub enum Check {
@@ -33,8 +37,11 @@ pub enum Check {
 #[derive(Clone)]
 pub struct Release {
     pub version: Version,
+    #[cfg(target_os = "linux")]
     package: String,
+    #[cfg(target_os = "linux")]
     size: u64,
+    #[cfg(target_os = "linux")]
     sha256: String,
 }
 
@@ -55,7 +62,7 @@ struct GitHubAsset {
 }
 
 impl GitHubRelease {
-    fn select(self, current: &Version, arch: &str) -> Result<Check> {
+    fn select(self, current: &Version, os: &str, arch: &str, build: Option<&str>) -> Result<Check> {
         if self.draft || self.prerelease {
             return Ok(Check::NoRelease);
         }
@@ -69,8 +76,23 @@ impl GitHubRelease {
             return Ok(Check::Current);
         }
 
-        let package = format!("quaker-{version}-linux-{arch}");
-        let filename = format!("{package}.tar.gz");
+        let package = format!("quaker-{version}-{os}-{arch}");
+        let filename = match (os, build) {
+            ("linux", Some("deb")) => {
+                let deb_arch = match arch {
+                    "x86_64" => "amd64",
+                    "aarch64" => "arm64",
+                    _ => return Ok(Check::Unavailable(version)),
+                };
+                format!("quaker_{version}_{deb_arch}.deb")
+            }
+            ("linux", Some("rpm")) => format!("{package}.rpm"),
+            ("linux", Some("appimage")) => format!("{package}.AppImage"),
+            ("linux", _) => format!("{package}.tar.gz"),
+            ("windows", _) => format!("{package}.msi"),
+            ("macos", _) => format!("{package}.dmg"),
+            _ => return Ok(Check::Unavailable(version)),
+        };
         let Some(asset) = self.assets.into_iter().find(|asset| asset.name == filename) else {
             return Ok(Check::Unavailable(version));
         };
@@ -82,7 +104,8 @@ impl GitHubRelease {
             return Ok(Check::Unavailable(version));
         };
         if asset.state != "uploaded"
-            || !(1..=MAX_DOWNLOAD).contains(&asset.size)
+            || asset.size == 0
+            || (filename.ends_with(".tar.gz") && asset.size > MAX_DOWNLOAD)
             || digest.len() != 64
             || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
@@ -90,8 +113,11 @@ impl GitHubRelease {
         }
         Ok(Check::Available(Release {
             version,
+            #[cfg(target_os = "linux")]
             package,
+            #[cfg(target_os = "linux")]
             size: asset.size,
+            #[cfg(target_os = "linux")]
             sha256: digest.to_ascii_lowercase(),
         }))
     }
@@ -148,17 +174,37 @@ pub fn check() -> Result<Check> {
     ensure!(body.len() as u64 <= MAX_METADATA, "GitHub 发行信息过大");
     let release: GitHubRelease =
         serde_json::from_slice(&body).context("GitHub 发行信息无法解析")?;
-    release.select(&Version::parse(VERSION)?, env::consts::ARCH)
+    release.select(
+        &Version::parse(VERSION)?,
+        env::consts::OS,
+        env::consts::ARCH,
+        option_env!("QUAKER_RELEASE_BUILD"),
+    )
 }
 
 pub fn manual_install_hint() -> Option<&'static str> {
+    #[cfg(windows)]
+    return Some("请在 GitHub Releases 下载新版 MSI、Setup.exe 或便携 ZIP，沿用当前安装方式升级。");
+    #[cfg(target_os = "macos")]
+    return Some("请在 GitHub Releases 下载对应架构的 DMG，退出 Quaker 后替换应用。");
+    #[cfg(target_os = "linux")]
     match option_env!("QUAKER_RELEASE_BUILD") {
         Some("1") => None,
+        Some("rpm") => Some("请下载新版 .rpm 并通过软件包管理器升级。"),
+        Some("appimage") => Some("请下载新版 AppImage，退出 Quaker 后替换原文件并赋予执行权限。"),
         Some("deb") => Some("此版本由软件包管理器管理。请下载新版 .deb 并通过软件包管理器升级。"),
         _ => Some("当前是源码构建。可在 GitHub 下载便携包。"),
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+impl Release {
+    pub fn install(&self) -> Result<()> {
+        bail!("请通过 GitHub Releases 安装新版本")
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl Release {
     fn download(&self) -> Result<File> {
         let url = format!(
@@ -289,6 +335,6 @@ impl Release {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/update/mod.rs"]
 mod tests;

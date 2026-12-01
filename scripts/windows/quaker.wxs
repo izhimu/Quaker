@@ -1,0 +1,31 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Quaker" Manufacturer="Quaker" Version="$(var.Version)"
+           UpgradeCode="60ED3BBD-CC59-4AFD-83B3-41F46D7EE944" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Quaker is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Quaker">
+        <Component Id="Application" Guid="8ABB86FB-5D42-4EA4-A9F0-11BE13F5180B">
+          <File Source="$(var.Binary)" KeyPath="yes">
+            <Shortcut Id="LaunchQuaker" Directory="ProgramMenuFolder" Name="Quaker"
+                      Advertise="yes" WorkingDirectory="INSTALLFOLDER" />
+          </File>
+        </Component>
+        <Directory Id="Skills" Name="skills">
+          <Directory Id="QuakerSkill" Name="quaker">
+            <Component Id="Skill"><File Source="skills/quaker/SKILL.md" /></Component>
+          </Directory>
+        </Directory>
+        <Directory Id="Licenses" Name="licenses">
+          <Component Id="License"><File Source="desktop/licenses/gpui-input-APACHE-2.0.txt" /></Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="Main" Title="Quaker">
+      <ComponentRef Id="Application" />
+      <ComponentRef Id="Skill" />
+      <ComponentRef Id="License" />
+    </Feature>
+  </Package>
+</Wix>

@@ -1,0 +1,12 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal">
+  <Bundle Name="Quaker" Manufacturer="Quaker" Version="$(var.Version)"
+          UpgradeCode="C12D0E63-152E-46F8-A9F8-EF7B651B1102">
+    <BootstrapperApplication>
+      <bal:WixStandardBootstrapperApplication Theme="hyperlinkLicense" LicenseUrl="" SuppressOptionsUI="yes" />
+    </BootstrapperApplication>
+    <Chain>
+      <MsiPackage SourceFile="$(var.Msi)" Compressed="yes" />
+    </Chain>
+  </Bundle>
+</Wix>

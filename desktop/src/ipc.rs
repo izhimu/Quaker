@@ -1,5 +1,5 @@
 use std::{
-    env, fmt, fs,
+    fmt, fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
 };
@@ -244,13 +244,9 @@ struct ResponseError {
 
 impl IpcClient {
     pub fn from_runtime_dir() -> Result<Self, IpcError> {
-        let runtime_dir = env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| {
-            IpcError::transport("未设置 XDG_RUNTIME_DIR，无法定位 quakerd 控制 socket")
-        })?;
         Ok(Self {
-            socket_path: PathBuf::from(runtime_dir)
-                .join("quaker")
-                .join("control.sock"),
+            socket_path: quaker_backend::platform::socket_path()
+                .map_err(|error| IpcError::transport(error.to_string()))?,
         })
     }
 

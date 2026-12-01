@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use globset::GlobBuilder;
 use serde::Deserialize;
-use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 #[derive(Deserialize)]
 struct Package {
@@ -89,10 +89,21 @@ pub fn command(cfg: &crate::store::Config) -> Result<Launch> {
     let path = std::env::var("PATH").context("缺少包管理器 PATH")?;
     let executable = std::env::split_paths(&path)
         .filter(|p| p.is_absolute())
-        .map(|p| p.join(manager))
-        .find(|p| {
-            p.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .flat_map(|dir| {
+            #[cfg(windows)]
+            let candidates = [dir.join(format!("{manager}.exe")), dir.join(format!("{manager}.cmd"))];
+            #[cfg(unix)]
+            let candidates = [dir.join(manager)];
+            candidates
+        })
+        .find(|path| {
+            let Ok(meta) = path.metadata() else { return false };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 == 0 { return false; }
+            }
+            meta.is_file()
         })
         .with_context(|| format!("PATH 中未找到 {manager}"))?;
     let mut plan = Launch::module(cfg, executable, args)?;

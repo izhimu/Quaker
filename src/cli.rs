@@ -5,11 +5,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    env,
     ffi::OsString,
     fs,
     io::{self, BufRead, BufReader, ErrorKind, Read, Write},
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -91,10 +89,7 @@ pub struct SkillInstallReport {
 }
 
 fn home_dir() -> Result<PathBuf> {
-    env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .context("无法定位主目录")
+    crate::platform::home_dir()
 }
 
 pub fn skill_install_path() -> Result<PathBuf> {
@@ -169,6 +164,9 @@ fn install_skill_in(home: &Path) -> Result<SkillInstallReport> {
             let write_result = (|| -> Result<()> {
                 fs::write(&temp_path, SKILL.as_bytes())
                     .with_context(|| format!("无法写入 {}", temp_path.display()))?;
+                #[cfg(unix)]
+                use std::os::unix::fs::PermissionsExt;
+                #[cfg(unix)]
                 fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o644))?;
                 fs::rename(&temp_path, &path)
                     .with_context(|| format!("无法更新 {}", path.display()))?;
@@ -549,9 +547,7 @@ fn timeout_for(method: &str) -> Duration {
 }
 
 pub(crate) fn lookup(method: &str, params: &Value) -> Result<Value> {
-    let socket = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").context("缺少 XDG_RUNTIME_DIR")?)
-        .join("quaker/control.sock");
-    ensure!(socket.is_absolute(), "XDG_RUNTIME_DIR 必须为绝对路径");
+    let socket = crate::platform::socket_path()?;
     let mut stream = crate::launcher::connect_or_start(&socket)?;
     stream.set_read_timeout(Some(timeout_for(method)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -588,7 +584,7 @@ mod tests {
     use super::*;
 
     fn temp_home(label: &str) -> PathBuf {
-        let dir = env::temp_dir().join(format!("quaker-cli-test-{label}-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("quaker-cli-test-{label}-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
     }

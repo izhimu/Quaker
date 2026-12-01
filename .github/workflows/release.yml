@@ -1,6 +1,7 @@
-name: Release Linux packages
+name: Release Quaker packages
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
@@ -13,7 +14,24 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  version:
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          id=$(cargo pkgid --locked)
+          tag="v${id##*@}"
+          [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then test "$GITHUB_REF_NAME" = "$tag"; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: version
     strategy:
       matrix:
         include:
@@ -24,7 +42,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     env:
       RUSTUP_TOOLCHAIN: stable
-      RELEASE_TAG: ${{ github.ref_name }}
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
       RELEASE_ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -34,33 +52,147 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config libfontconfig1-dev \
-            libwayland-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+            libwayland-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            dpkg-dev rpm rpm2cpio cpio squashfs-tools patchelf
           rustup update stable --no-self-update
-      - name: Build and verify the release archive
+      - name: Build and verify the Linux packages
         run: |
           test "$(uname -m)" = "$RELEASE_ARCH"
           ./scripts/package-linux.sh "$RELEASE_TAG"
-          bundle="quaker-${RELEASE_TAG#v}-linux-$RELEASE_ARCH"
-          tar -xzf "target/dist/$bundle.tar.gz" -C "$RUNNER_TEMP"
-          test "$("$RUNNER_TEMP/$bundle/quaker" --version)" = "Quaker ${RELEASE_TAG#v}"
+          for format in --deb --rpm --appimage; do
+            ./scripts/package-linux.sh "$format" "$RELEASE_TAG"
+          done
+          ./scripts/linux/verify-packages.sh "$RELEASE_TAG"
+      - name: Install DEB on Ubuntu and RPM on Fedora
+        run: |
+          sudo apt-get install -y "./target/dist/quaker_${RELEASE_TAG#v}_$(dpkg --print-architecture).deb"
+          test "$(quaker --version)" = "Quaker ${RELEASE_TAG#v}"
+          docker run --rm -v "$PWD/target/dist:/packages:ro" registry.fedoraproject.org/fedora:45 \
+            sh -ec 'dnf -y install /packages/*.rpm && test "$(quaker --version)" = "Quaker $1"' sh "${RELEASE_TAG#v}"
       - name: Verify updater behavior
         run: cargo test --release --locked --manifest-path desktop/Cargo.toml --bin quaker update::tests
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: quaker-linux-${{ matrix.arch }}
-          path: target/dist/quaker-*.tar.gz
+          path: |
+            target/dist/*.tar.gz
+            target/dist/*.deb
+            target/dist/*.rpm
+            target/dist/*.AppImage
+          compression-level: 0
+          if-no-files-found: error
+
+  macos:
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - runner: macos-15
+            arch: aarch64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    env:
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
+      RELEASE_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build disk image
+        run: |
+          export BINDGEN_EXTRA_CLANG_ARGS="-isysroot $(xcrun --sdk macosx --show-sdk-path)"
+          ./scripts/package-macos.sh "$RELEASE_TAG"
+      - name: Test mounted application
+        run: |
+          dmg="target/dist/quaker-${RELEASE_TAG#v}-macos-$RELEASE_ARCH.dmg"
+          volume="$RUNNER_TEMP/quaker-volume"
+          hdiutil attach -readonly -nobrowse -mountpoint "$volume" "$dmg"
+          trap 'hdiutil detach "$volume"' EXIT
+          app="$volume/Quaker.app"
+          codesign --verify --strict "$app"
+          test "$("$app/Contents/MacOS/quaker" --version)" = "Quaker ${RELEASE_TAG#v}"
+          python3 tests/native_package.py "$app/Contents/MacOS/quaker"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: quaker-macos-${{ matrix.arch }}
+          path: target/dist/quaker-*.dmg
+          compression-level: 0
+          if-no-files-found: error
+
+  windows:
+    needs: version
+    runs-on: windows-2025
+    env:
+      DOTNET_ROLL_FORWARD: Major
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build Windows installers and portable ZIP
+        run: |
+          dotnet tool install --tool-path "$env:RUNNER_TEMP/wix" wix --version 4.0.6
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PATH = "$env:RUNNER_TEMP/wix;$env:PATH"
+          wix extension add --global WixToolset.Bal.wixext/4.0.6
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          $env:GPUI_FXC_PATH = $fxc.FullName
+          ./scripts/package-windows.ps1 -Tag $env:RELEASE_TAG
+      - name: Install, exercise and uninstall MSI
+        run: |
+          $msi = (Get-Item "target/dist/quaker-*.msi").FullName
+          $argsInstall = "/i `"$msi`" /qn /norestart"
+          $result = Start-Process msiexec.exe -ArgumentList $argsInstall -Wait -PassThru
+          if ($result.ExitCode -ne 0) { throw "MSI install failed ($($result.ExitCode))" }
+          try {
+            $binary = "$env:ProgramFiles/Quaker/quaker.exe"
+            if ((& $binary --version) -ne "Quaker $($env:RELEASE_TAG.Substring(1))") { throw "Installed version mismatch" }
+            python tests/native_package.py $binary
+            if ($LASTEXITCODE -ne 0) { throw "Installed application test failed" }
+          } finally {
+            $result = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn /norestart" -Wait -PassThru
+            if ($result.ExitCode -ne 0) { throw "MSI uninstall failed ($($result.ExitCode))" }
+          }
+      - name: Verify Setup.exe and portable ZIP
+        run: |
+          $prefix = "target/dist/quaker-$($env:RELEASE_TAG.Substring(1))-windows-x86_64"
+          $setup = (Get-Item "$prefix-Setup.exe").FullName
+          $binary = "$env:ProgramFiles/Quaker/quaker.exe"
+          if (Test-Path $binary) { throw "MSI uninstall left the executable behind" }
+          $result = Start-Process $setup -ArgumentList "/install /quiet /norestart" -Wait -PassThru
+          if ($result.ExitCode -ne 0) { throw "Setup install failed ($($result.ExitCode))" }
+          try {
+            if ((& $binary --version) -ne "Quaker $($env:RELEASE_TAG.Substring(1))") { throw "Setup version mismatch" }
+          } finally {
+            $result = Start-Process $setup -ArgumentList "/uninstall /quiet /norestart" -Wait -PassThru
+            if ($result.ExitCode -ne 0 -or (Test-Path $binary)) { throw "Setup uninstall failed ($($result.ExitCode))" }
+          }
+          $portable = "$env:RUNNER_TEMP/Quaker Portable"
+          Expand-Archive -LiteralPath "$prefix-portable.zip" -DestinationPath $portable
+          if ((& "$portable/quaker.exe" --version) -ne "Quaker $($env:RELEASE_TAG.Substring(1))") { throw "ZIP version mismatch" }
+          if (!(Test-Path "$portable/skills/quaker/SKILL.md") -or !(Test-Path "$portable/licenses/gpui-input-APACHE-2.0.txt")) { throw "ZIP resources missing" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: quaker-windows-x86_64
+          path: |
+            target/dist/*.msi
+            target/dist/*-Setup.exe
+            target/dist/*-portable.zip
           compression-level: 0
           if-no-files-found: error
 
   publish:
-    needs: build
+    if: github.event_name == 'push'
+    needs: [build, macos, windows]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: quaker-linux-*
+          pattern: quaker-*
           path: dist
           merge-multiple: true
       - name: Publish to GitHub Releases
@@ -69,7 +201,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          package="dist/quaker-${RELEASE_TAG#v}-linux"
-          gh release create "$RELEASE_TAG" \
-            "${package}-x86_64.tar.gz" "${package}-aarch64.tar.gz" \
-            --verify-tag --generate-notes --title "Quaker ${RELEASE_TAG#v}"
+          version=${RELEASE_TAG#v}
+          base="dist/quaker-$version"
+          packages=("$base-windows-x86_64.msi" "$base-windows-x86_64-Setup.exe" "$base-windows-x86_64-portable.zip")
+          for arch in x86_64 aarch64; do
+            packages+=("$base-macos-$arch.dmg" "$base-linux-$arch.tar.gz" "$base-linux-$arch.rpm" "$base-linux-$arch.AppImage")
+          done
+          packages+=("dist/quaker_${version}_amd64.deb" "dist/quaker_${version}_arm64.deb")
+          for file in "${packages[@]}"; do test -s "$file"; done
+          gh release create "$RELEASE_TAG" "${packages[@]}" \
+            --verify-tag --generate-notes --title "Quaker $version"

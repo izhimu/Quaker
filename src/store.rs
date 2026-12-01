@@ -463,7 +463,7 @@ impl Store {
 
     pub fn resolve(&self, path: &Path) -> Result<serde_json::Value> {
         anyhow::ensure!(path.is_absolute(), invalid("需要绝对路径"));
-        let path = path.canonicalize().map_err(invalid)?;
+        let path = crate::platform::canonicalize(path).map_err(invalid)?;
         let db = self.0.lock().unwrap();
         for ancestor in path.ancestors() {
             let path = utf8(ancestor)?;

@@ -1,19 +1,23 @@
 mod app;
 mod components;
+#[cfg(target_os = "linux")]
 mod desktop_entry;
 mod input;
 mod ipc;
 mod motion;
 mod state;
 mod theme;
+#[cfg(target_os = "linux")]
 mod tray;
 mod update;
 
-use std::{borrow::Cow, sync::mpsc::{self, Sender}};
+use std::borrow::Cow;
+#[cfg(target_os = "linux")]
+use std::sync::mpsc::{self, Sender};
 
 use gpui::{
     App, AppContext, Application, AssetSource, Bounds, KeyBinding, SharedString, TitlebarOptions,
-    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions, px, size,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, px, size,
 };
 use input::{
     Backspace, Copy, Cut, Delete, End, Home, Left, Paste, Right, SelectAll, SelectLeft,
@@ -107,6 +111,7 @@ fn main() {
             println!("Quaker {}", env!("CARGO_PKG_VERSION"));
             return;
         }
+        #[cfg(target_os = "linux")]
         [arg] if arg == "--install-desktop" => {
             if let Err(error) = desktop_entry::install() {
                 eprintln!("Quaker: {error:#}");
@@ -115,10 +120,10 @@ fn main() {
             return;
         }
         [arg] if arg == "--help" => {
-            println!(
-                "Usage: quaker [--help | --version | --install-desktop | <command>]\nLaunch the Quaker desktop application.\n\nCommands:\n  --install-desktop             Install the Linux application menu entry and desktop shortcut\n{}",
-                quaker_backend::cli::HELP
-            );
+            println!("Usage: quaker [--help | --version | <command>]\nLaunch the Quaker desktop application.\n\nCommands:");
+            #[cfg(target_os = "linux")]
+            println!("  --install-desktop             Install the Linux application menu entry and desktop shortcut");
+            println!("{}", quaker_backend::cli::HELP);
             return;
         }
         _ => {
@@ -126,6 +131,19 @@ fn main() {
             std::process::exit(2);
         }
     }
+    #[cfg(windows)]
+    // SAFETY: the GUI has finished argument dispatch and no longer needs a console.
+    unsafe {
+        windows_sys::Win32::System::Console::FreeConsole();
+    }
+    #[cfg(not(target_os = "linux"))]
+    run_window();
+    #[cfg(target_os = "linux")]
+    linux_window_loop();
+}
+
+#[cfg(target_os = "linux")]
+fn linux_window_loop() {
     let (minimize, minimized) = mpsc::channel::<app::MinimizedWindow>();
     let mut resume = None;
     loop {
@@ -141,32 +159,39 @@ fn main() {
     }
 }
 
-fn run_window(minimize: Sender<app::MinimizedWindow>, resume: Option<app::WindowResume>) {
+fn run_window(
+    #[cfg(target_os = "linux")] minimize: Sender<app::MinimizedWindow>,
+    #[cfg(target_os = "linux")] resume: Option<app::WindowResume>,
+) {
     Application::new().with_assets(Assets).run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("tab", app::Tab, None),
             KeyBinding::new("shift-tab", app::TabPrev, None),
-            KeyBinding::new("ctrl-b", app::ToggleSidebar, None),
+            KeyBinding::new("secondary-b", app::ToggleSidebar, None),
             KeyBinding::new("backspace", Backspace, Some("TextInput")),
             KeyBinding::new("delete", Delete, Some("TextInput")),
             KeyBinding::new("left", Left, Some("TextInput")),
             KeyBinding::new("right", Right, Some("TextInput")),
             KeyBinding::new("shift-left", SelectLeft, Some("TextInput")),
             KeyBinding::new("shift-right", SelectRight, Some("TextInput")),
-            KeyBinding::new("ctrl-a", SelectAll, Some("TextInput")),
-            KeyBinding::new("ctrl-v", Paste, Some("TextInput")),
-            KeyBinding::new("ctrl-c", Copy, Some("TextInput")),
-            KeyBinding::new("ctrl-x", Cut, Some("TextInput")),
-            KeyBinding::new("ctrl-a", SelectAll, Some("LogConsole")),
-            KeyBinding::new("ctrl-c", Copy, Some("LogConsole")),
+            KeyBinding::new("secondary-a", SelectAll, Some("TextInput")),
+            KeyBinding::new("secondary-v", Paste, Some("TextInput")),
+            KeyBinding::new("secondary-c", Copy, Some("TextInput")),
+            KeyBinding::new("secondary-x", Cut, Some("TextInput")),
+            KeyBinding::new("secondary-a", SelectAll, Some("LogConsole")),
+            KeyBinding::new("secondary-c", Copy, Some("LogConsole")),
             KeyBinding::new("home", Home, Some("TextInput")),
             KeyBinding::new("end", End, Some("TextInput")),
             KeyBinding::new("ctrl-space", ShowCharacterPalette, Some("TextInput")),
         ]);
 
-        let bounds = resume.as_ref().map(|state| state.bounds).unwrap_or_else(|| {
+        let centered = || {
             WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(820.)), cx))
-        });
+        };
+        #[cfg(target_os = "linux")]
+        let bounds = resume.as_ref().map(|state| state.bounds).unwrap_or_else(centered);
+        #[cfg(not(target_os = "linux"))]
+        let bounds = centered();
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(bounds),
@@ -175,12 +200,19 @@ fn run_window(minimize: Sender<app::MinimizedWindow>, resume: Option<app::Window
                     title: Some("Quaker".into()),
                     ..Default::default()
                 }),
-                window_decorations: Some(WindowDecorations::Client),
+                #[cfg(target_os = "linux")]
+                window_decorations: Some(gpui::WindowDecorations::Client),
                 window_background: WindowBackgroundAppearance::Transparent,
                 app_id: Some(APP_ID.into()),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| app::QuakerApp::new(window, cx, minimize, resume)),
+            |window, cx| cx.new(|cx| {
+                #[cfg(target_os = "linux")]
+                let view = app::QuakerApp::new(window, cx, minimize, resume);
+                #[cfg(not(target_os = "linux"))]
+                let view = app::QuakerApp::new(window, cx);
+                view
+            }),
         )
         .unwrap();
         cx.activate(true);

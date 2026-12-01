@@ -1,6 +1,6 @@
 # 本地后台接口 v1
 
-后台管理项目组、源码项目和启动入口。桌面端连接 `$XDG_RUNTIME_DIR/quaker/control.sock`，连接缺失时由同一 `quaker` 可执行文件以 `--daemon` 模式启动后台。并发打开窗口时按用户运行目录串行激活；重连会复用或重新启动后台。开发者仍可单独运行 `quakerd`。客户端在后台线程进行 I/O，每次打开一个 Unix stream，写入一行 UTF-8 JSON 并读取一行响应。
+后台管理项目组、源码项目和启动入口。Linux 桌面端连接 `$XDG_RUNTIME_DIR/quaker/control.sock`，macOS 使用当前用户临时目录下的 `quaker/control.sock`，Windows 使用 `%LOCALAPPDATA%\quaker\control.sock`（需要支持 AF_UNIX 的 Windows），连接缺失时由同一 `quaker` 可执行文件以 `--daemon` 模式启动后台。并发打开窗口时按用户运行目录串行激活；重连会复用或重新启动后台。开发者仍可单独运行 `quakerd`。客户端在后台线程进行 I/O，每次打开一个 Unix stream，写入一行 UTF-8 JSON 并读取一行响应。
 
 请求外层为 `{"version":1,"method":"list","params":{}}`。成功为 `{"ok":true,"data":...}`，失败为 `{"ok":false,"error":{"code":"...","message":"..."}}`。桌面和查询 CLI 共享这份本机接口。启动、停止返回时动作已完成；耗时构建期间其他连接仍能查询状态。
 
@@ -44,9 +44,11 @@
 
 ## 运行与日志
 
+Linux 使用 systemd 用户服务。macOS 使用当前用户的 launchd 作业，后台重启后仍可查询和停止；Windows 使用随后台持有的 Job Object，后台异常退出时系统一并终止其中的进程。Windows 与 macOS 看板按主进程及子进程采样 CPU、内存、I/O 和监听端口；整机物理磁盘和单实例网络字节数返回空值。
+
 Config 包含 id、project_id、kind、args_source、jvm_args_source、name、root、package、bin（均为字符串），args 和 jvm_args（字符串数组）及 current_run（Run 或 null）。Run 包含 id、config_id、status（building / starting / running / stopping / exited / failed / unknown）、detail（字符串）。current_run 仅在配置被占用时存在，历史可通过 runs 查询。构建失败时在历史中保留 run 及 build 输出。空列表显示真实空态。错误码包括 INVALID、NOT_FOUND、BUSY、STALE_RUN、BUILD_FAILED、SYSTEM、INTERNAL。
 
-运行看板的每条 instance 含 config_id、run_id、name、kind、status、pid 和 processes。后两项分别表示主进程 PID 和控制组内的进程数。listeners 返回实例进程持有的 TCP 监听、UDP 未连接绑定端点，字段为 protocol、address、port。listeners_complete 表示本轮扫描是否完整。
+运行看板的每条 instance 含 config_id、run_id、name、kind、status、pid 和 processes。后两项分别表示主进程 PID 和采样到的进程数。listeners 返回实例进程持有的 TCP 监听、UDP 绑定端点，字段为 protocol、address、port。listeners_complete 表示本轮扫描是否完整。
 
 cpu_usec、io.read、io.write、network.rx、network.tx 为累计计数，CPU 使用微秒，其余使用字节。memory_bytes 表示控制组当前占用字节数。无法获取的指标为 null。控制组未提供磁盘 I/O 时，process_io 可返回进程级计数，每项含 pid、start_ticks 和 counters（{read, write}）。disks 按本机整盘设备名返回 {read, write}。实例网络数据依赖 systemd 的 IP 记账，interfaces 则按本机接口名返回 {rx, tx}，含回环接口。桌面用相邻样本的计数差计算速率，进程级 I/O 速率要求两次采样的进程身份一致。
 

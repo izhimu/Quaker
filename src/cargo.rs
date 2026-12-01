@@ -28,7 +28,7 @@ struct Binary {
     kind: Vec<String>,
 }
 pub fn discover(path: &Path) -> Result<Vec<Target>> {
-    let path = path.canonicalize()?;
+    let path = crate::platform::canonicalize(path)?;
     ensure!(path.join("Cargo.toml").is_file(), "所选目录缺少 Cargo.toml");
     let output = Command::new("cargo")
         .current_dir(path)
@@ -41,14 +41,15 @@ pub fn discover(path: &Path) -> Result<Vec<Target>> {
         String::from_utf8_lossy(&output.stderr)
     );
     let metadata: Metadata = serde_json::from_slice(&output.stdout)?;
+    let workspace = crate::platform::canonicalize(&metadata.workspace_root)?;
     let mut targets = Vec::new();
     for package in metadata.packages {
         if !metadata.workspace_members.contains(&package.id) {
             continue;
         }
-        let manifest = Path::new(&package.manifest_path).canonicalize()?;
+        let manifest = crate::platform::canonicalize(&package.manifest_path)?;
         ensure!(
-            manifest.starts_with(&metadata.workspace_root),
+            manifest.starts_with(&workspace),
             "工作区成员超出根目录：{}",
             manifest.display()
         );
@@ -59,7 +60,7 @@ pub fn discover(path: &Path) -> Result<Vec<Target>> {
         {
             targets.push(Target {
                 kind: "cargo",
-                root: metadata.workspace_root.clone(),
+                root: crate::catalog::utf8(&workspace)?.to_owned(),
                 package: package.name.clone(),
                 bin: target.name,
                 manifest: crate::catalog::utf8(&manifest)?.into(),
@@ -98,7 +99,10 @@ pub fn build(config: &Config, log: &Path) -> Result<PathBuf> {
             };
             if v["reason"] == "compiler-artifact"
                 && v["target"]["name"] == config.bin
-                && v["manifest_path"] == config.manifest
+                && v["manifest_path"].as_str().is_some_and(|reported| {
+                    Path::new(reported) == Path::new(&config.manifest) ||
+                        crate::platform::canonicalize(reported).ok().as_deref() == Some(Path::new(&config.manifest))
+                })
                 && v["target"]["kind"]
                     .as_array()
                     .is_some_and(|k| k.iter().any(|t| t == "bin"))
