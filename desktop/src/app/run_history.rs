@@ -459,8 +459,7 @@ impl QuakerApp {
                                 );
                                 if cleared_logs {
                                     this.logs_generation += 1;
-                                    this.logs = None;
-                                    this.logs_loading = false;
+                                    this.clear_logs();
                                 }
                                 this.load_runs(cx);
                             } else {

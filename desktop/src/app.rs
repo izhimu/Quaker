@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use log_console::LogConsole;
+use log_console::{LogConsole, LogFollowChanged};
 use run_history::{RunDeletion, RunDeletionSnapshot};
 use runtime_dashboard::RuntimeDashboard;
 use settings::{AppearanceInputs, SettingsTab, TerminalFontPicker, UpdateState};
@@ -169,6 +169,7 @@ pub struct QuakerApp {
     run_deletion: Option<RunDeletion>,
     log_stream: LogStream,
     logs: Option<Entity<LogConsole>>,
+    logs_subscription: Option<Subscription>,
     connected: bool,
     error: Option<IpcError>,
     notifications: Vec<Notification>,
@@ -180,6 +181,7 @@ pub struct QuakerApp {
     list_generation: u64,
     runs_loading: bool,
     logs_loading: bool,
+    logs_quiet_loading: bool,
     runs_generation: u64,
     logs_generation: u64,
     polling_active: bool,
@@ -296,6 +298,7 @@ impl QuakerApp {
             run_deletion: None,
             log_stream: LogStream::Build,
             logs: None,
+            logs_subscription: None,
             connected: false,
             error: None,
             notifications: Vec::new(),
@@ -307,6 +310,7 @@ impl QuakerApp {
             list_generation: 0,
             runs_loading: false,
             logs_loading: false,
+            logs_quiet_loading: false,
             runs_generation: 0,
             logs_generation: 0,
             polling_active: false,
@@ -568,23 +572,27 @@ impl QuakerApp {
         }
         self.polling_active = true;
         cx.spawn(async move |this, cx| {
+            let mut tick: u8 = 0;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(1500))
+                    .timer(Duration::from_millis(250))
                     .await;
+                tick = tick.wrapping_add(1);
+                let refresh_status = tick % 6 == 0;
                 let keep_going = this
                     .update(cx, |this, cx| {
                         if !this.auto_poll_logs || !this.connected || !this.has_active_work() {
                             this.polling_active = false;
                             return false;
                         }
-                        if !this.list_loading {
+                        if refresh_status && !this.list_loading {
                             this.refresh_quiet(cx);
                         }
                         if this
                             .selected_run()
                             .is_some_and(|run| is_active_status(&run.status))
                             && !this.logs_loading
+                            && !this.logs_quiet_loading
                         {
                             this.load_logs_quiet(cx);
                         }
@@ -733,7 +741,7 @@ impl QuakerApp {
             self.runs.clear();
             self.selected_run_id = None;
             self.clear_run_history_selection();
-            self.logs = None;
+            self.clear_logs();
             self.auto_follow_run = None;
             self.locate_run_after_load = None;
             self.runs_generation += 1;
@@ -750,7 +758,7 @@ impl QuakerApp {
             };
             self.selected_run_id = Some(run_id.clone());
             self.log_stream = stream;
-            self.logs = None;
+            self.clear_logs();
             self.locate_run_after_load = Some((config_id, run_id, stream));
             self.load_runs(cx);
         }
@@ -855,7 +863,7 @@ impl QuakerApp {
         self.runs.clear();
         self.selected_run_id = None;
         self.clear_run_history_selection();
-        self.logs = None;
+        self.clear_logs();
         self.runs_generation += 1;
         self.logs_generation += 1;
         cx.notify();
@@ -874,7 +882,7 @@ impl QuakerApp {
         self.runs.clear();
         self.selected_run_id = None;
         self.clear_run_history_selection();
-        self.logs = None;
+        self.clear_logs();
         self.runs_generation += 1;
         self.logs_generation += 1;
         if let Some((kind, status)) = self.selected_config().map(|config| {
@@ -1898,7 +1906,7 @@ impl QuakerApp {
                                 Some((run.config_id.clone(), Some(run.id.clone())));
                             this.selected_run_id = Some(run.id.clone());
                             this.log_stream = stream;
-                            this.logs = None;
+                            this.clear_logs();
                             this.locate_run_after_load =
                                 Some((run.config_id.clone(), run.id.clone(), stream));
                         }
@@ -2043,7 +2051,7 @@ impl QuakerApp {
                                 this.locate_run_after_load = None;
                                 this.selected_run_id = Some(located);
                                 this.log_stream = stream;
-                                this.logs = None;
+                                this.clear_logs();
                                 should_load_logs = true;
                             }
                         }
@@ -2059,7 +2067,7 @@ impl QuakerApp {
                             this.selected_run_id = current_id
                                 .filter(|id| this.runs.iter().any(|run| &run.id == id))
                                 .or_else(|| this.runs.first().map(|run| run.id.clone()));
-                            this.logs = None;
+                            this.clear_logs();
                             should_load_logs = true;
                         }
                         if should_load_logs {
@@ -2082,7 +2090,7 @@ impl QuakerApp {
             return;
         }
         self.selected_run_id = Some(id);
-        self.logs = None;
+        self.clear_logs();
         self.load_logs(cx);
         cx.notify();
     }
@@ -2094,17 +2102,45 @@ impl QuakerApp {
             return;
         }
         self.log_stream = stream;
-        self.logs = None;
+        self.clear_logs();
         self.load_logs(cx);
         cx.notify();
     }
 
+    fn clear_logs(&mut self) {
+        self.logs = None;
+        self.logs_subscription = None;
+        self.logs_loading = false;
+        self.logs_quiet_loading = false;
+    }
+
+    fn is_following_logs(&self, cx: &App) -> bool {
+        self.follow_log_output
+            && !self
+                .logs
+                .as_ref()
+                .is_some_and(|console| console.read(cx).is_paused())
+    }
+
     fn toggle_log_follow(&mut self, cx: &mut Context<Self>) {
-        self.follow_log_output = !self.follow_log_output;
-        if self.follow_log_output && let Some(console) = &self.logs {
-            console.read(cx).scroll_handle().scroll_to_bottom();
+        if self.is_following_logs(cx) {
+            self.follow_log_output = false;
+            if let Some(console) = &self.logs {
+                console.update(cx, |console, cx| console.set_follow_enabled(false, cx));
+            }
+            self.save_preferences(cx);
+        } else {
+            let pref_changed = !self.follow_log_output;
+            self.follow_log_output = true;
+            if let Some(console) = &self.logs {
+                console.update(cx, |console, cx| console.resume_follow(cx));
+            }
+            if pref_changed {
+                self.save_preferences(cx);
+            } else {
+                cx.notify();
+            }
         }
-        self.save_preferences(cx);
     }
 
     fn load_logs(&mut self, cx: &mut Context<Self>) {
@@ -2117,8 +2153,7 @@ impl QuakerApp {
 
     fn load_logs_internal(&mut self, quiet: bool, cx: &mut Context<Self>) {
         let Some(run_id) = self.selected_run_id.clone() else {
-            self.logs = None;
-            self.logs_loading = false;
+            self.clear_logs();
             return;
         };
         let Some(client) = self.client.clone() else {
@@ -2127,8 +2162,11 @@ impl QuakerApp {
         self.logs_generation += 1;
         let generation = self.logs_generation;
         let stream = self.log_stream;
-        if !quiet {
+        if quiet {
+            self.logs_quiet_loading = true;
+        } else {
             self.logs_loading = true;
+            self.logs_quiet_loading = false;
         }
         let task = cx
             .background_executor()
@@ -2140,24 +2178,47 @@ impl QuakerApp {
                     return;
                 }
                 this.logs_loading = false;
+                this.logs_quiet_loading = false;
+                let was_connected = this.connected;
+                let mut changed = !quiet;
                 match result {
                     Ok(logs) => {
                         this.connected = true;
                         let follow = this.follow_log_output;
                         if let Some(console) = &this.logs {
-                            console.update(cx, |console, cx| console.set_output(logs, follow, cx));
+                            let console_changed =
+                                console.update(cx, |console, cx| console.set_output(logs, follow, cx));
+                            changed |= console_changed;
                         } else {
-                            this.logs = Some(cx.new(|cx| LogConsole::new(logs, follow, cx)));
+                            let console = cx.new(|cx| LogConsole::new(logs, follow, cx));
+                            this.logs_subscription = Some(cx.subscribe(
+                                &console,
+                                |this, console, _: &LogFollowChanged, cx| {
+                                    if console.read(cx).take_resume_preference_request()
+                                        && !this.follow_log_output
+                                    {
+                                        this.follow_log_output = true;
+                                        this.save_preferences(cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                },
+                            ));
+                            this.logs = Some(console);
+                            changed = true;
                         }
                     }
                     Err(error) => {
                         if !quiet {
-                            this.logs = None;
+                            this.clear_logs();
                             this.set_error(error);
+                            changed = true;
                         }
                     }
                 }
-                cx.notify();
+                if changed || this.connected != was_connected {
+                    cx.notify();
+                }
             })
             .ok();
         })
@@ -5545,7 +5606,6 @@ impl QuakerApp {
         let history_panel = self.render_run_history_panel(cx, compact);
         let logs = self.logs.as_ref().map(|console| console.read(cx));
         let has_output = logs.is_some_and(|logs| !logs.text().is_empty());
-        let truncated = logs.is_some_and(|logs| logs.truncated);
 
         div()
             .flex_1()
@@ -5685,7 +5745,7 @@ impl QuakerApp {
                                             .child("跟随")
                                             .child(toggle_switch(
                                                 "logs-follow-output",
-                                                self.follow_log_output,
+                                                self.is_following_logs(cx),
                                                 cx.listener(|this, _, _, cx| {
                                                     this.toggle_log_follow(cx);
                                                 }),
@@ -5753,24 +5813,6 @@ impl QuakerApp {
                                 ),
                         )
                     })
-                    .child(animated_collapse(
-                        "logs-truncated-collapse",
-                        truncated,
-                        DURATION_FAST,
-                        div()
-                            .px_3()
-                            .py_1p5()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .text_color(rgb(WARNING))
-                            .bg(with_opacity(WARNING, 0.12))
-                            .border_b_1()
-                            .border_color(with_opacity(WARNING, 0.25))
-                            .child(svg_icon("icons/alert.svg", 12., WARNING))
-                            .child("仅显示末尾 64 KiB"),
-                    ))
                     .child({
                         let pane_id = SharedString::from(format!(
                             "log-pane-{}-{}",
@@ -5780,17 +5822,27 @@ impl QuakerApp {
                         let logs_loading = self.logs_loading;
                         let has_run = self.selected_run_id.is_some();
                         let logs_data = self.logs.clone();
-                        let log_scroll = logs.map(|console| console.scroll_handle().clone());
                         animated_enter(pane_id, DURATION_FAST, ease_out_cubic, move |delta| {
+                            if let Some(logs) = logs_data.clone().filter(|_| has_output) {
+                                return div()
+                                    .opacity(0.45 + 0.55 * delta)
+                                    .flex_1()
+                                    .min_h_0()
+                                    .flex()
+                                    .flex_col()
+                                    .bg(rgb(CONSOLE_BG))
+                                    .text_color(rgb(TEXT))
+                                    .text_size(terminal_size)
+                                    .font_family(terminal_family.clone())
+                                    .child(logs)
+                                    .into_any_element();
+                            }
                             div()
                                 .id("log-content")
                                 .opacity(0.45 + 0.55 * delta)
                                 .flex_1()
                                 .min_h_0()
-                                .overflow_scroll()
-                                .when_some(log_scroll.as_ref(), |container, handle| {
-                                    container.track_scroll(handle)
-                                })
+                                .overflow_y_scroll()
                                 .p_3p5()
                                 .bg(rgb(CONSOLE_BG))
                                 .text_color(rgb(TEXT))
@@ -5865,17 +5917,6 @@ impl QuakerApp {
                                         },
                                     ))
                                 })
-                                .when_some(
-                                    logs_data.clone().filter(|_| has_output),
-                                    |container, logs| {
-                                        container.child(
-                                            div()
-                                                .text_size(terminal_size)
-                                                .font_family(terminal_family.clone())
-                                                .child(logs),
-                                        )
-                                    },
-                                )
                                 .into_any_element()
                         })
                     }),
