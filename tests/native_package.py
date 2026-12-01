@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 
 def until(probe, description, timeout=20):
@@ -32,8 +33,10 @@ def verify(binary, root):
         env.setdefault(key, str(Path.home() / folder))
 
     def cli(*args):
-        output = subprocess.check_output([binary, *args], env=env, timeout=300)
-        return json.loads(output)
+        result = subprocess.run([binary, *args], env=env, capture_output=True, timeout=300)
+        if result.returncode:
+            raise RuntimeError(f"quaker {args[0]} exited {result.returncode}: {result.stderr.decode(errors='replace')}")
+        return json.loads(result.stdout)
 
     project = root / "service with spaces"
     (project / "src").mkdir(parents=True)
@@ -69,6 +72,7 @@ def verify(binary, root):
     )
 
     def verify_project(project):
+        print(f"Testing project {project.name}", flush=True)
         config, = cli("import", str(project))
         run = cli("start", config["id"])
         try:
@@ -131,4 +135,10 @@ if __name__ == "__main__":
         raise SystemExit("This test needs a native macOS or Windows runner.")
     # Short private path fits the macOS sockaddr_un limit, including in CI.
     with tempfile.TemporaryDirectory(dir="/tmp" if sys.platform == "darwin" else None) as tmp:
-        verify(Path(sys.argv[1]).resolve(strict=True), Path(tmp).resolve())
+        try:
+            verify(Path(sys.argv[1]).resolve(strict=True), Path(tmp).resolve())
+        except Exception:
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                detail = traceback.format_exc().replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                print(f"::error title=Installed CLI verification failed::{detail}", flush=True)
+            raise

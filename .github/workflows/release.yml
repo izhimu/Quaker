@@ -3,6 +3,7 @@ name: Release Quaker packages
 on:
   workflow_dispatch:
   push:
+    branches: ['release/*']
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
 
@@ -27,12 +28,13 @@ jobs:
           id=$(cargo pkgid --locked)
           tag="v${id##*@}"
           [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then test "$GITHUB_REF_NAME" = "$tag"; fi
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "$tag"; fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   build:
     needs: version
     strategy:
+      fail-fast: false
       matrix:
         include:
           - runner: ubuntu-22.04
@@ -85,6 +87,7 @@ jobs:
   macos:
     needs: version
     strategy:
+      fail-fast: false
       matrix:
         include:
           - runner: macos-15
@@ -105,6 +108,8 @@ jobs:
           ./scripts/package-macos.sh "$RELEASE_TAG"
       - name: Test mounted application
         run: |
+          set -E
+          trap 'echo "::error::DMG validation failed at line $LINENO ($BASH_COMMAND)"' ERR
           dmg="target/dist/quaker-${RELEASE_TAG#v}-macos-$RELEASE_ARCH.dmg"
           volume="$RUNNER_TEMP/quaker-volume"
           hdiutil attach -readonly -nobrowse -mountpoint "$volume" "$dmg"
@@ -143,16 +148,21 @@ jobs:
       - name: Install, exercise and uninstall MSI
         run: |
           $msi = (Get-Item "target/dist/quaker-*.msi").FullName
+          Write-Host "Installing MSI"
           $argsInstall = "/i `"$msi`" /qn /norestart"
-          $result = Start-Process msiexec.exe -ArgumentList $argsInstall -Wait -PassThru
+          $result = Start-Process msiexec.exe -ArgumentList $argsInstall -PassThru
+          if (!$result.WaitForExit(180000)) { throw "MSI install timed out" }
           if ($result.ExitCode -ne 0) { throw "MSI install failed ($($result.ExitCode))" }
           try {
             $binary = "$env:ProgramFiles/Quaker/quaker.exe"
             if ((& $binary --version) -ne "Quaker $($env:RELEASE_TAG.Substring(1))") { throw "Installed version mismatch" }
-            python tests/native_package.py $binary
+            Write-Host "Testing installed CLI"
+            python -u tests/native_package.py $binary
             if ($LASTEXITCODE -ne 0) { throw "Installed application test failed" }
           } finally {
-            $result = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn /norestart" -Wait -PassThru
+            Write-Host "Uninstalling MSI"
+            $result = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn /norestart" -PassThru
+            if (!$result.WaitForExit(180000)) { throw "MSI uninstall timed out" }
             if ($result.ExitCode -ne 0) { throw "MSI uninstall failed ($($result.ExitCode))" }
           }
       - name: Verify Setup.exe and portable ZIP
@@ -184,7 +194,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [build, macos, windows]
     runs-on: ubuntu-22.04
     permissions:
