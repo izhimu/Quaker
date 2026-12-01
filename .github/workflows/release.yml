@@ -12,7 +12,7 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 jobs:
   version:
@@ -145,26 +145,29 @@ jobs:
           $fxc = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
           $env:GPUI_FXC_PATH = $fxc.FullName
           ./scripts/package-windows.ps1 -Tag $env:RELEASE_TAG
-      - name: Install, exercise and uninstall MSI
+      - name: Install MSI
+        id: install-msi
+        timeout-minutes: 5
         run: |
           $msi = (Get-Item "target/dist/quaker-*.msi").FullName
-          Write-Host "Installing MSI"
-          $argsInstall = "/i `"$msi`" /qn /norestart"
-          $result = Start-Process msiexec.exe -ArgumentList $argsInstall -PassThru
+          $result = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -PassThru
           if (!$result.WaitForExit(180000)) { throw "MSI install timed out" }
           if ($result.ExitCode -ne 0) { throw "MSI install failed ($($result.ExitCode))" }
-          try {
-            $binary = "$env:ProgramFiles/Quaker/quaker.exe"
-            if ((& $binary --version) -ne "Quaker $($env:RELEASE_TAG.Substring(1))") { throw "Installed version mismatch" }
-            Write-Host "Testing installed CLI"
-            python -u tests/native_package.py $binary
-            if ($LASTEXITCODE -ne 0) { throw "Installed application test failed" }
-          } finally {
-            Write-Host "Uninstalling MSI"
-            $result = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn /norestart" -PassThru
-            if (!$result.WaitForExit(180000)) { throw "MSI uninstall timed out" }
-            if ($result.ExitCode -ne 0) { throw "MSI uninstall failed ($($result.ExitCode))" }
-          }
+      - name: Verify installed CLI and project services
+        timeout-minutes: 10
+        run: |
+          $binary = "$env:ProgramFiles/Quaker/quaker.exe"
+          if ((& $binary --version) -ne "Quaker $($env:RELEASE_TAG.Substring(1))") { throw "Installed version mismatch" }
+          python -u tests/native_package.py $binary
+          if ($LASTEXITCODE -ne 0) { throw "Installed application test failed" }
+      - name: Uninstall MSI
+        if: always() && steps.install-msi.outcome == 'success'
+        timeout-minutes: 5
+        run: |
+          $msi = (Get-Item "target/dist/quaker-*.msi").FullName
+          $result = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn /norestart" -PassThru
+          if (!$result.WaitForExit(180000)) { throw "MSI uninstall timed out" }
+          if ($result.ExitCode -ne 0) { throw "MSI uninstall failed ($($result.ExitCode))" }
       - name: Verify Setup.exe and portable ZIP
         run: |
           $prefix = "target/dist/quaker-$($env:RELEASE_TAG.Substring(1))-windows-x86_64"

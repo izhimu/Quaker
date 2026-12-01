@@ -4208,6 +4208,7 @@ dependencies = [
  "toml 0.8.23",
  "uds_windows",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
