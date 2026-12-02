@@ -1,13 +1,81 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title description">
-  <title id="title">Quaker — Project Stack</title>
-  <desc id="description">Three centered ice-blue layers on a navy tile.</desc>
+  <title id="title">Quaker</title>
+  <desc id="description">Three isometric layered workspace plates with a code glyph on a deep navy tile.</desc>
   <defs>
-    <linearGradient id="surface" x1="22" y1="10" x2="234" y2="246" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#283e5b"/>
-      <stop offset="1" stop-color="#111d33"/>
+    <clipPath id="surface-clip">
+      <path d="M 72 8 L 184 8 C 226 8 248 30 248 72 L 248 184 C 248 226 226 248 184 248 L 72 248 C 30 248 8 226 8 184 L 8 72 C 8 30 30 8 72 8 Z"/>
+    </clipPath>
+    <linearGradient id="surface" x1="20" y1="8" x2="236" y2="248" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#222b3e"/>
+      <stop offset="55%" stop-color="#151b28"/>
+      <stop offset="100%" stop-color="#0c0f17"/>
     </linearGradient>
+    <radialGradient id="surface-glow" cx="128" cy="84" r="132" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3574f0" stop-opacity="0.38"/>
+      <stop offset="60%" stop-color="#1d4ed8" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0c0f17" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="surface-rim" x1="128" y1="8" x2="128" y2="248" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.30"/>
+      <stop offset="45%" stop-color="#93c5fd" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#60a5fa" stop-opacity="0.05"/>
+    </linearGradient>
+    <linearGradient id="layer3-top" x1="60" y1="140" x2="196" y2="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4373d1"/>
+      <stop offset="100%" stop-color="#254896"/>
+    </linearGradient>
+    <linearGradient id="layer3-side" x1="56" y1="168" x2="200" y2="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#254488"/>
+      <stop offset="100%" stop-color="#162856"/>
+    </linearGradient>
+    <linearGradient id="layer2-top" x1="60" y1="106" x2="196" y2="162" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#75afff"/>
+      <stop offset="100%" stop-color="#3574f0"/>
+    </linearGradient>
+    <linearGradient id="layer2-side" x1="56" y1="134" x2="200" y2="176" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2e65d6"/>
+      <stop offset="100%" stop-color="#1d4396"/>
+    </linearGradient>
+    <linearGradient id="layer1-top" x1="70" y1="48" x2="186" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="55%" stop-color="#e0edff"/>
+      <stop offset="100%" stop-color="#add1ff"/>
+    </linearGradient>
+    <linearGradient id="layer1-side" x1="56" y1="98" x2="200" y2="140" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#96c7ff"/>
+      <stop offset="100%" stop-color="#5e9ef8"/>
+    </linearGradient>
+    <filter id="plate-shadow" x="-30%" y="-30%" width="160%" height="170%">
+      <feDropShadow dx="0" dy="8" stdDeviation="6" flood-color="#040711" flood-opacity="0.58"/>
+    </filter>
   </defs>
-  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#surface)"/>
-  <path d="M128 55l69 39-69 39-69-39z M59 126l69 39 69-39 M59 158l69 39 69-39"
-        fill="none" stroke="#a7d8ff" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <g clip-path="url(#surface-clip)">
+    <rect x="0" y="0" width="256" height="256" fill="url(#surface)"/>
+    <rect x="0" y="0" width="256" height="256" fill="url(#surface-glow)"/>
+    <path d="M 72 8 L 184 8 C 226 8 248 30 248 72 L 248 184 C 248 226 226 248 184 248 L 72 248 C 30 248 8 226 8 184 L 8 72 C 8 30 30 8 72 8 Z" fill="none" stroke="url(#surface-rim)" stroke-width="3.5"/>
+  </g>
+
+  <g filter="url(#plate-shadow)">
+    <path d="M 52 162 L 128 203 L 204 162 L 204 174 C 204 177 202 180 199 182 L 134 217 C 130 219 126 219 122 217 L 57 182 C 54 180 52 177 52 174 Z" fill="url(#layer3-side)"/>
+    <path d="M 128 117 L 200 156 C 205 159 205 165 200 168 L 133 204 C 130 206 126 206 123 204 L 56 168 C 51 165 51 159 56 156 Z" fill="url(#layer3-top)"/>
+    <path d="M 56 162 L 123 198 C 126 200 130 200 133 198 L 200 162" fill="none" stroke="#93c5fd" stroke-opacity="0.25" stroke-width="1.5"/>
+  </g>
+
+  <g filter="url(#plate-shadow)">
+    <path d="M 52 125 L 128 166 L 204 125 L 204 137 C 204 140 202 143 199 145 L 134 180 C 130 182 126 182 122 180 L 57 145 C 54 143 52 140 52 137 Z" fill="url(#layer2-side)"/>
+    <path d="M 128 80 L 200 119 C 205 122 205 128 200 131 L 133 167 C 130 169 126 169 123 167 L 56 131 C 51 128 51 122 56 119 Z" fill="url(#layer2-top)"/>
+    <path d="M 56 125 L 123 161 C 126 163 130 163 133 161 L 200 125" fill="none" stroke="#dbeafe" stroke-opacity="0.45" stroke-width="1.5"/>
+  </g>
+
+  <g filter="url(#plate-shadow)">
+    <path d="M 52 88 L 128 129 L 204 88 L 204 100 C 204 103 202 106 199 108 L 134 143 C 130 145 126 145 122 143 L 57 108 C 54 106 52 103 52 100 Z" fill="url(#layer1-side)"/>
+    <path d="M 128 43 L 200 82 C 205 85 205 91 200 94 L 133 130 C 130 132 126 132 123 130 L 56 94 C 51 91 51 85 56 82 Z" fill="url(#layer1-top)"/>
+    <path d="M 56 88 L 123 124 C 126 126 130 126 133 124 L 200 88" fill="none" stroke="#ffffff" stroke-opacity="0.75" stroke-width="1.5"/>
+    <g transform="translate(128, 87) scale(1, 0.56) rotate(-45)" fill="none" stroke="#2563eb" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M -14 -14 L -28 0 L -14 14"/>
+      <path d="M 14 -14 L 28 0 L 14 14"/>
+      <path d="M 5 -18 L -5 18" stroke="#10b981"/>
+    </g>
+  </g>
 </svg>
