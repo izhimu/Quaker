@@ -22,10 +22,10 @@ use window_tray::ClosePrompt;
 pub use window_tray::{MinimizedWindow, WindowResume};
 
 use gpui::{
-    App, ClickEvent, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Hsla, ImageSource,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathPromptOptions, Pixels, Point,
-    Resource, SharedString, Subscription, Window, WindowControlArea, actions, anchored, div, hsla,
-    img, point, prelude::*, px, rgb, rgba,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, CursorStyle, Decorations, Entity,
+    FocusHandle, Hsla, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    PathPromptOptions, Pixels, Point, ResizeEdge, Resource, SharedString, Subscription, Window,
+    WindowControlArea, actions, anchored, div, hsla, img, point, prelude::*, px, rgb, rgba,
 };
 use quaker_backend::ArgumentKind;
 
@@ -4535,7 +4535,7 @@ impl QuakerApp {
             )
     }
 
-    fn render_detail(&self, cx: &mut Context<Self>, compact: bool) -> impl IntoElement {
+    fn render_detail(&self, cx: &mut Context<Self>, compact: bool) -> gpui::Div {
         let Some(config) = self.selected_config().cloned() else {
             return self.render_empty_workspace(cx);
         };
@@ -5992,7 +5992,7 @@ impl Render for QuakerApp {
             cx.notify();
         }));
 
-        div()
+        let content = div()
             .size_full()
             .capture_any_mouse_down(cx.listener(|_, _, _, cx| {
                 if is_keyboard_focus_visible(cx) {
@@ -6111,7 +6111,11 @@ impl Render for QuakerApp {
                                 .into_any_element()
                         },
                     ))
-                    .child(self.render_detail(cx, compact_detail))
+                    .child(
+                        self.render_detail(cx, compact_detail)
+                            .rounded_br(inner_radius)
+                            .when(sidebar_collapsed, |detail| detail.rounded_bl(inner_radius)),
+                    )
                     .when(!sidebar_collapsed, |container| {
                         let on_splitter_down = Rc::clone(&on_splitter_down);
                         container.child(
@@ -6179,8 +6183,126 @@ impl Render for QuakerApp {
             .child(self.render_settings_modal(cx))
             .child(self.render_runtime_dashboard(cx))
             .child(self.render_run_deletion(cx))
-            .child(self.render_close_prompt(cx))
+            .child(self.render_close_prompt(cx));
+
+        div()
+            .size_full()
+            .relative()
+            .child(content)
+            .children(render_window_resize_handles(window))
     }
+}
+
+const WINDOW_RESIZE_EDGE_THICKNESS: Pixels = px(5.);
+const WINDOW_RESIZE_CORNER_SIZE: Pixels = px(10.);
+
+/// Return active resize edges in paint order (edges before corners so corners win hit-testing).
+fn active_window_resize_edges(
+    decorations: Decorations,
+    maximized: bool,
+    fullscreen: bool,
+) -> Vec<ResizeEdge> {
+    if maximized || fullscreen {
+        return Vec::new();
+    }
+    let Decorations::Client { tiling } = decorations else {
+        return Vec::new();
+    };
+
+    let mut edges = Vec::with_capacity(8);
+    if !tiling.top {
+        edges.push(ResizeEdge::Top);
+    }
+    if !tiling.bottom {
+        edges.push(ResizeEdge::Bottom);
+    }
+    if !tiling.left {
+        edges.push(ResizeEdge::Left);
+    }
+    if !tiling.right {
+        edges.push(ResizeEdge::Right);
+    }
+    if !tiling.top && !tiling.left {
+        edges.push(ResizeEdge::TopLeft);
+    }
+    if !tiling.top && !tiling.right {
+        edges.push(ResizeEdge::TopRight);
+    }
+    if !tiling.bottom && !tiling.left {
+        edges.push(ResizeEdge::BottomLeft);
+    }
+    if !tiling.bottom && !tiling.right {
+        edges.push(ResizeEdge::BottomRight);
+    }
+    edges
+}
+
+fn resize_edge_cursor(edge: ResizeEdge) -> CursorStyle {
+    match edge {
+        ResizeEdge::Top | ResizeEdge::Bottom => CursorStyle::ResizeUpDown,
+        ResizeEdge::Left | ResizeEdge::Right => CursorStyle::ResizeLeftRight,
+        ResizeEdge::TopLeft | ResizeEdge::BottomRight => CursorStyle::ResizeUpLeftDownRight,
+        ResizeEdge::TopRight | ResizeEdge::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
+    }
+}
+
+fn window_resize_handle(edge: ResizeEdge) -> AnyElement {
+    let base = div()
+        .absolute()
+        .occlude()
+        .cursor(resize_edge_cursor(edge))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            window.start_window_resize(edge);
+            cx.stop_propagation();
+        });
+
+    let positioned = match edge {
+        ResizeEdge::Top => base.top_0().left_0().right_0().h(WINDOW_RESIZE_EDGE_THICKNESS),
+        ResizeEdge::Bottom => base
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .h(WINDOW_RESIZE_EDGE_THICKNESS),
+        ResizeEdge::Left => base.top_0().bottom_0().left_0().w(WINDOW_RESIZE_EDGE_THICKNESS),
+        ResizeEdge::Right => base
+            .top_0()
+            .bottom_0()
+            .right_0()
+            .w(WINDOW_RESIZE_EDGE_THICKNESS),
+        ResizeEdge::TopLeft => base
+            .top_0()
+            .left_0()
+            .w(WINDOW_RESIZE_CORNER_SIZE)
+            .h(WINDOW_RESIZE_CORNER_SIZE),
+        ResizeEdge::TopRight => base
+            .top_0()
+            .right_0()
+            .w(WINDOW_RESIZE_CORNER_SIZE)
+            .h(WINDOW_RESIZE_CORNER_SIZE),
+        ResizeEdge::BottomLeft => base
+            .bottom_0()
+            .left_0()
+            .w(WINDOW_RESIZE_CORNER_SIZE)
+            .h(WINDOW_RESIZE_CORNER_SIZE),
+        ResizeEdge::BottomRight => base
+            .bottom_0()
+            .right_0()
+            .w(WINDOW_RESIZE_CORNER_SIZE)
+            .h(WINDOW_RESIZE_CORNER_SIZE),
+    };
+
+    positioned.into_any_element()
+}
+
+fn render_window_resize_handles(window: &Window) -> Vec<AnyElement> {
+    active_window_resize_edges(
+        window.window_decorations(),
+        window.is_maximized(),
+        window.is_fullscreen(),
+    )
+    .into_iter()
+    .map(window_resize_handle)
+    .collect()
 }
 
 fn sidebar_max_width(window: &Window, zoom: f32) -> f32 {
@@ -6365,6 +6487,81 @@ mod tests {
         assert_eq!(
             highest_unread_notification_kind(&items, 99),
             Some(NotificationKind::Error)
+        );
+    }
+
+    #[test]
+    fn active_window_resize_edges_respects_decorations_and_window_state() {
+        use gpui::Tiling;
+
+        assert!(active_window_resize_edges(Decorations::Server, false, false).is_empty());
+
+        let client = Decorations::Client {
+            tiling: Tiling::default(),
+        };
+        assert!(active_window_resize_edges(client, true, false).is_empty());
+        assert!(active_window_resize_edges(client, false, true).is_empty());
+
+        assert_eq!(
+            active_window_resize_edges(client, false, false),
+            vec![
+                ResizeEdge::Top,
+                ResizeEdge::Bottom,
+                ResizeEdge::Left,
+                ResizeEdge::Right,
+                ResizeEdge::TopLeft,
+                ResizeEdge::TopRight,
+                ResizeEdge::BottomLeft,
+                ResizeEdge::BottomRight,
+            ]
+        );
+
+        let left_half_tiled = Decorations::Client {
+            tiling: Tiling {
+                top: true,
+                bottom: true,
+                left: true,
+                right: false,
+            },
+        };
+        assert_eq!(
+            active_window_resize_edges(left_half_tiled, false, false),
+            vec![ResizeEdge::Right]
+        );
+
+        assert!(
+            active_window_resize_edges(
+                Decorations::Client {
+                    tiling: Tiling::tiled(),
+                },
+                false,
+                false,
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn resize_edge_cursor_maps_all_eight_directions() {
+        assert_eq!(resize_edge_cursor(ResizeEdge::Top), CursorStyle::ResizeUpDown);
+        assert_eq!(resize_edge_cursor(ResizeEdge::Bottom), CursorStyle::ResizeUpDown);
+        assert_eq!(resize_edge_cursor(ResizeEdge::Left), CursorStyle::ResizeLeftRight);
+        assert_eq!(resize_edge_cursor(ResizeEdge::Right), CursorStyle::ResizeLeftRight);
+        assert_eq!(
+            resize_edge_cursor(ResizeEdge::TopLeft),
+            CursorStyle::ResizeUpLeftDownRight
+        );
+        assert_eq!(
+            resize_edge_cursor(ResizeEdge::BottomRight),
+            CursorStyle::ResizeUpLeftDownRight
+        );
+        assert_eq!(
+            resize_edge_cursor(ResizeEdge::TopRight),
+            CursorStyle::ResizeUpRightDownLeft
+        );
+        assert_eq!(
+            resize_edge_cursor(ResizeEdge::BottomLeft),
+            CursorStyle::ResizeUpRightDownLeft
         );
     }
 }
