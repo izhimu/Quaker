@@ -12,6 +12,7 @@
 
 - 「设置 → 运行环境」集中显示 JDK、Maven、mvnd、Node.js、pnpm、Yarn 和 Rust 工具链的检测结果及项目缺失项。可为支持托管的工具选择安装、查看进度或卸载。CLI 提供相应的 `quaker env` 命令。
 - Maven 项目可以在自动选择构建工具（优先 Wrapper）与 mvnd 之间切换。JDK、Spring profile、环境变量、Kotlin 增量编译和编译守护进程均支持全局默认与模块覆盖，下次启动时生效。
+- 修复 Windows 上已安装的 Node.js 或 Maven 因版本检查未完成而被误报为缺失、导致项目无法启动的问题。
 - 扫描 Cargo 项目时复用目标解析结果，减少重复调用 `cargo metadata`。取消工具链安装时保留已登记的可用版本。
 
 ### 桌面与后台

@@ -121,34 +121,48 @@ fn probe_standard(
     }
 }
 
+enum VersionCheck {
+    Required,
+    SelectInstallation,
+}
+
 fn resolve_standard(
     ctx: &ProbeContext<'_>,
     env_id: &'static str,
     bin_names: &[&str],
+    check: VersionCheck,
     version_args: &[&str],
     extra_env: &[(&str, &Path)],
 ) -> Result<ResolvedEnv> {
     let candidates = ordered_candidates(ctx, env_id, bin_names, Vec::new());
-    let first_path = candidates.first().map(|c| c.executable.clone());
-    for cand in candidates {
-        if let Some((ok, output)) = run_probe_command(&cand.executable, version_args, extra_env)
-            && ok
-        {
-            let path_prepend = cand.executable.parent().map(Path::to_path_buf);
-            return Ok(ResolvedEnv {
-                env_id,
-                executable: cand.executable,
-                source: cand.source,
-                version: extract_version(&output),
-                env_vars: BTreeMap::new(),
-                path_prepend,
-            });
+    let preferred = candidates
+        .first()
+        .with_context(|| format!("未在 PATH、用户目录或 Quaker 托管目录找到 {env_id}"))?;
+    // A version probe helps choose between installations. A cold or unsupported
+    // version command must not prevent the real build from running.
+    let verify = || {
+        candidates.iter().find_map(|candidate| {
+            let (ok, output) = run_probe_command(&candidate.executable, version_args, extra_env)?;
+            ok.then(|| (candidate, extract_version(&output)))
+        })
+    };
+    let (selected, version) = match check {
+        VersionCheck::Required => verify().with_context(|| {
+            format!("已找到 {}，但 {env_id} 版本检查未成功", preferred.executable.display())
+        })?,
+        VersionCheck::SelectInstallation if candidates.len() > 1 => {
+            verify().unwrap_or((preferred, None))
         }
-    }
-    if let Some(path) = first_path {
-        anyhow::bail!("已找到 {}，但 {env_id} 版本检查未成功", path.display());
-    }
-    anyhow::bail!("未在 PATH、用户目录或 Quaker 托管目录找到 {env_id}");
+        VersionCheck::SelectInstallation => (preferred, None),
+    };
+    Ok(ResolvedEnv {
+        env_id,
+        executable: selected.executable.clone(),
+        source: selected.source,
+        version,
+        env_vars: BTreeMap::new(),
+        path_prepend: selected.executable.parent().map(Path::to_path_buf),
+    })
 }
 
 // =========================================================================
@@ -290,6 +304,7 @@ pub(super) fn maven_with_home(ctx: &ProbeContext<'_>, home: &Path) -> Result<Res
         ctx,
         "maven",
         &["mvn"],
+        VersionCheck::SelectInstallation,
         &["-version"],
         &[("JAVA_HOME", home)],
     )
@@ -368,7 +383,14 @@ impl EnvironmentProvider for MavenProvider {
             .as_deref()
             .map(|h| vec![("JAVA_HOME", h)])
             .unwrap_or_default();
-        resolve_standard(ctx, "maven", &["mvn"], &["-version"], &extra_env)
+        resolve_standard(
+            ctx,
+            "maven",
+            &["mvn"],
+            VersionCheck::SelectInstallation,
+            &["-version"],
+            &extra_env,
+        )
     }
 
     fn install_strategy(&self) -> Option<InstallStrategy> {
@@ -472,7 +494,14 @@ impl EnvironmentProvider for NodeProvider {
     }
 
     fn resolve(&self, ctx: &ProbeContext<'_>) -> Result<ResolvedEnv> {
-        resolve_standard(ctx, "node", &["node"], &["--version"], &[])
+        resolve_standard(
+            ctx,
+            "node",
+            &["node"],
+            VersionCheck::SelectInstallation,
+            &["--version"],
+            &[],
+        )
     }
 
     fn install_strategy(&self) -> Option<InstallStrategy> {
@@ -541,6 +570,7 @@ impl EnvironmentProvider for PnpmProvider {
             ctx,
             "pnpm",
             &["pnpm"],
+            VersionCheck::Required,
             &["--version"],
             &[("PATH", Path::new(&path))],
         )
@@ -601,6 +631,7 @@ impl EnvironmentProvider for YarnProvider {
             ctx,
             "yarn",
             &["yarn"],
+            VersionCheck::Required,
             &["--version"],
             &[("PATH", Path::new(&path))],
         )
@@ -654,7 +685,14 @@ impl EnvironmentProvider for RustProvider {
     }
 
     fn resolve(&self, ctx: &ProbeContext<'_>) -> Result<ResolvedEnv> {
-        let resolved = resolve_standard(ctx, "rust", &["cargo"], &["--version"], &[])?;
+        let resolved = resolve_standard(
+            ctx,
+            "rust",
+            &["cargo"],
+            VersionCheck::Required,
+            &["--version"],
+            &[],
+        )?;
         let cargo_dir = resolved.executable.parent().context("无效的 cargo 路径")?;
         ensure!(
             find_in_dir(cargo_dir, &["rustc"]).is_some()

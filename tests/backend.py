@@ -424,7 +424,7 @@ QUAKER_APP_ENV = "from module"
         mvn.write_text(
             '#!/bin/sh\n'
             f'[ "$JAVA_HOME" = {shlex.quote(str(jdk))} ] || exit 2\n'
-            'if [ "$1" = "-version" ]; then echo "Apache Maven 3.9.9"; exit 0; fi\n'
+            'if [ "$1" = "-version" ]; then exit 1; fi\n'
             'echo "build with configured JDK"; exit 1\n'
         )
         mvn.chmod(0o755)
