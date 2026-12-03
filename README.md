@@ -1,5 +1,9 @@
 # Quaker
 
+[![最新正式版](https://img.shields.io/github/v/release/izhimu/Quaker?label=Release)](https://github.com/izhimu/Quaker/releases/latest)
+[![发行附件总下载量](https://img.shields.io/github/downloads/izhimu/Quaker/total?label=Downloads)](https://github.com/izhimu/Quaker/releases)
+[![支持 Linux、macOS 和 Windows](https://img.shields.io/badge/Platforms-Linux%20%7C%20macOS%20%7C%20Windows-455a64)](#安装与运行)
+
 集中启动和停止分散在不同仓库的 **Java / Kotlin 应用（含 Spring Boot）**、**Rust 程序** 与 **Vue / React 等前端开发服务**，在同一桌面窗口实时查看日志与运行状态。
 
 Quaker 基于 **Rust** 与 **GPUI** 构建，通过 **桌面端 + 单文件 CLI + Skill**，让开发者与 AI 助手都能按源码路径定位同组前后端项目、启停服务并排查日志。
