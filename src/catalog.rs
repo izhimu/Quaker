@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{cargo, maven, node};
+use crate::{adapter::AdapterRegistry, env::EnvResolver};
 
 pub struct Target {
     pub kind: &'static str,
@@ -93,37 +93,36 @@ pub(crate) fn children(dir: &Path, pending: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-pub fn discover(root: &Path, recursive: bool) -> Result<Discovery> {
+pub fn discover(
+    root: &Path,
+    recursive: bool,
+    adapters: &AdapterRegistry,
+    env: &EnvResolver,
+) -> Result<Discovery> {
     let mut pending = vec![root.to_owned()];
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<(PathBuf, &'static str)> = HashSet::new();
     let mut found = Discovery {
         targets: Vec::new(),
         warnings: Vec::new(),
     };
     while let Some(dir) = pending.pop() {
-        if !seen.contains(&dir) {
-            found.read(&dir.join("Cargo.toml"), recursive, || {
-                if !local_manifest(&dir, "Cargo.toml")? {
-                    return Ok(Vec::new());
-                }
-                let members = cargo::discover(&dir)?
+        for adapter in adapters.all() {
+            let meta = adapter.metadata();
+            if seen.contains(&(dir.clone(), meta.kind)) {
+                continue;
+            }
+            found.read(&dir.join(meta.manifest_name), recursive, || {
+                let members: Vec<Target> = adapter
+                    .discover(&dir, recursive, env)?
                     .into_iter()
                     .filter(|t| t.directory().starts_with(root))
-                    .collect::<Vec<_>>();
-                seen.extend(members.iter().map(|t| t.directory().to_owned()));
+                    .collect();
+                for target in &members {
+                    seen.insert((target.directory().to_owned(), meta.kind));
+                }
                 Ok(members)
             })?;
         }
-        found.read(&dir.join("pom.xml"), recursive, || {
-            if local_manifest(&dir, "pom.xml")? {
-                maven::discover(&dir, !recursive)
-            } else {
-                Ok(Vec::new())
-            }
-        })?;
-        found.read(&dir.join("package.json"), recursive, || {
-            node::discover(&dir, !recursive)
-        })?;
         if recursive && let Err(e) = children(&dir, &mut pending) {
             found.warnings.push(Warning {
                 path: dir,

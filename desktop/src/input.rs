@@ -8,11 +8,14 @@ use gpui::{
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     GlobalElementId, Hsla, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
+    UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, rgb, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::{motion, theme::ui_length};
+use crate::{
+    motion,
+    theme::{ActiveTheme, palette, ui_length, with_opacity},
+};
 
 actions!(
     text_input,
@@ -53,6 +56,8 @@ pub struct TextInput {
 
 impl TextInput {
     pub fn new(cx: &mut Context<Self>, content: &str, placeholder: &str) -> Self {
+        cx.observe_global::<ActiveTheme>(|_, cx| cx.notify())
+            .detach();
         Self {
             focus_handle: cx.focus_handle().tab_index(0).tab_stop(true),
             content: content.to_string().into(),
@@ -509,8 +514,9 @@ impl Element for TextElement {
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
         let style = window.text_style();
+        let colors = palette();
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), rgb(0x6f737a).into())
+            (input.placeholder.clone(), rgb(colors.subtle_text).into())
         } else {
             (content, style.color)
         };
@@ -574,7 +580,7 @@ impl Element for TextElement {
                         point(bounds.left() + cursor_pos - scroll_offset, bounds.top()),
                         size(px(1.5), bounds.bottom() - bounds.top()),
                     ),
-                    rgb(0xdfe1e5),
+                    rgb(colors.text),
                 )),
             )
         } else {
@@ -590,7 +596,7 @@ impl Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x2e436eaa),
+                    with_opacity(colors.selection, 0.67),
                 )),
                 None,
             )
@@ -648,7 +654,7 @@ impl Element for TextElement {
                         let cycle = ((elapsed - 0.45) / 1.05) % 1.0;
                         0.22 + 0.78 * (1.0 - motion::breathe(cycle))
                     };
-                    cursor.background = Hsla::from(rgb(0xdfe1e5)).opacity(opacity).into();
+                    cursor.background = Hsla::from(rgb(palette().text)).opacity(opacity).into();
                     window.request_animation_frame();
                 }
                 window.paint_quad(cursor);
@@ -666,6 +672,7 @@ impl EventEmitter<InputChanged> for TextInput {}
 
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = palette();
         let is_focused = self.focus_handle(cx).is_focused(window);
         let base = div()
             .flex()
@@ -694,7 +701,7 @@ impl Render for TextInput {
             .min_w_0()
             .overflow_hidden()
             .text_xs()
-            .text_color(rgb(0xdfe1e5))
+            .text_color(rgb(colors.text))
             .when(self.monospace, |this| this.font_family("monospace"));
 
         if self.compact_borderless {
@@ -705,14 +712,18 @@ impl Render for TextInput {
         } else {
             let entity = cx.entity();
             let anim_id = ("input-focus", cx.entity_id());
+            let border_idle = colors.border;
+            let border_focus = colors.accent;
+            let bg_idle = colors.input_bg;
+            let bg_focus = colors.input_focus_bg;
             base.child(motion::animated_bool(
                 anim_id,
                 is_focused,
                 motion::DURATION_MICRO,
                 motion::ease_out_cubic,
                 move |t| {
-                    let border = motion::lerp_color(rgb(0x393b40), rgb(0x3574f0), t);
-                    let bg = motion::lerp_color(rgb(0x1e1f22), rgb(0x212327), t);
+                    let border = motion::lerp_color(rgb(border_idle), rgb(border_focus), t);
+                    let bg = motion::lerp_color(rgb(bg_idle), rgb(bg_focus), t);
                     div()
                         .w_full()
                         .min_w_0()

@@ -5,6 +5,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::theme::ThemeId;
+
 fn default_true() -> bool {
     true
 }
@@ -16,6 +18,7 @@ fn default_sidebar_width() -> u32 {
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AppearancePreferences {
+    pub theme: ThemeId,
     pub zoom_percent: u16,
     pub ui_font_size: u16,
     pub terminal_font_size: u16,
@@ -47,6 +50,7 @@ impl AppearancePreferences {
 impl Default for AppearancePreferences {
     fn default() -> Self {
         Self {
+            theme: ThemeId::default(),
             zoom_percent: 100,
             ui_font_size: Self::DEFAULT_UI_FONT_SIZE,
             terminal_font_size: 12,
@@ -77,6 +81,10 @@ pub struct UiState {
     pub reduce_motion: bool,
     #[serde(default = "default_true", rename = "close_to_tray")]
     pub prefer_tray: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: u32,
     #[serde(default)]
@@ -96,6 +104,8 @@ impl Default for UiState {
             smooth_scroll: true,
             reduce_motion: false,
             prefer_tray: true,
+            auto_check_updates: true,
+            skipped_update_version: None,
             sidebar_width: default_sidebar_width(),
             sidebar_collapsed: false,
             appearance: AppearancePreferences::default(),
@@ -123,6 +133,11 @@ pub fn load_from(path: &Path) -> UiState {
         return UiState::default();
     };
     let mut state: UiState = serde_json::from_slice(&bytes).unwrap_or_default();
+    state.skipped_update_version = state
+        .skipped_update_version
+        .take()
+        .map(|version| version.trim().to_owned())
+        .filter(|version| !version.is_empty());
     state.appearance.normalize();
     state
 }
@@ -177,6 +192,7 @@ mod tests {
     fn roundtrips_sorted_collapse_and_preferences() {
         let path = temp_path("desktop-state.json");
         let appearance = AppearancePreferences {
+            theme: ThemeId::VscodeDark,
             zoom_percent: 125,
             ui_font_size: 16,
             terminal_font_size: 18,
@@ -194,6 +210,8 @@ mod tests {
                 smooth_scroll: false,
                 reduce_motion: true,
                 prefer_tray: false,
+                auto_check_updates: false,
+                skipped_update_version: Some("0.9.0".into()),
                 sidebar_width: 340,
                 sidebar_collapsed: true,
                 appearance: appearance.clone(),
@@ -210,6 +228,8 @@ mod tests {
         assert!(!loaded.smooth_scroll);
         assert!(loaded.reduce_motion);
         assert!(!loaded.prefer_tray);
+        assert!(!loaded.auto_check_updates);
+        assert_eq!(loaded.skipped_update_version.as_deref(), Some("0.9.0"));
         assert_eq!(loaded.sidebar_width, 340);
         assert!(loaded.sidebar_collapsed);
         assert_eq!(loaded.appearance, appearance);
@@ -225,12 +245,16 @@ mod tests {
         assert!(!loaded.auto_poll_logs);
         assert!(loaded.follow_log_output);
         assert!(loaded.smooth_scroll);
+        assert!(loaded.auto_check_updates);
+        assert_eq!(loaded.skipped_update_version, None);
         assert_eq!(loaded.sidebar_width, 340);
         assert_eq!(loaded.appearance, AppearancePreferences::default());
 
-        fs::write(&path, r#"{"close_to_tray":false,"appearance":{"zoom_percent":999,"ui_font_size":1,"terminal_font_family":"  "}}"#).unwrap();
+        fs::write(&path, r#"{"close_to_tray":false,"skipped_update_version":"  ","appearance":{"theme":"unknown-theme-id","zoom_percent":999,"ui_font_size":1,"terminal_font_family":"  "}}"#).unwrap();
         let loaded = load_from(&path);
         assert!(!loaded.prefer_tray);
+        assert_eq!(loaded.skipped_update_version, None);
+        assert_eq!(loaded.appearance.theme, ThemeId::DefaultDark);
         assert_eq!(loaded.appearance.zoom_percent, 150);
         assert_eq!(loaded.appearance.ui_font_size, 12);
         assert_eq!(loaded.appearance.terminal_font_size, 12);

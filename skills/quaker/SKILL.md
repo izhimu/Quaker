@@ -80,7 +80,24 @@ quaker type-configure <maven|cargo|node> [--jvm] (--inherit | --empty | -- [arg.
 - 参数优先级从高到低为：启动入口（`configure`）> 项目（`project-configure`）> 类型（`type-configure`）> 默认值。
 - `--inherit` 恢复继承上层参数；`--empty` 显式设为空列表 `[]`；`-- [arg...]` 按原样传递参数列表（可安全包含以 `-` 或 `--` 开头的选项）；`--jvm` 仅支持 `maven` 项目。
 
-## 6. 操作边界
+## 6. 运行环境检查与按需安装
 
-- 只读查询（`check`、`resolve-path`、`list`、`dashboard`、`status`、`runs`、`logs` 等）可直接执行。
-- 涉及启停或重启服务、删除运行记录、导入目录或修改配置参数时，应符合用户本次任务的明确授权，并严格依据命令真实输出汇报结果。
+```sh
+quaker env check [--refresh]
+quaker env toggle <env_id> <on|off>
+quaker env preflight <on|off>
+quaker env policy <system_first|managed_first>
+quaker env mirror <official|cn>
+quaker env install <env_id> [--version <ver>] [--with-deps] [--async]
+quaker env status [<job_id>]
+quaker env cancel <job_id>
+quaker env uninstall <env_id>
+```
+
+- `env check` 返回宿主系统能力（`host_checks`）、各工具链状态（`environments`）与已登记项目缺失提醒（`project_issues`）。
+- 当 `import` 或 `start` 返回 `TOOLCHAIN_MISSING` 时，按报错 ID 查看 `quaker env check` 返回的工具链。对 `installable=true` 的条目可在获得用户授权后执行 `quaker env install <env_id> --with-deps`。桌面用户可在「设置 → 运行环境」安装 mvnd，并在「Maven 与 Kotlin 构建」按全局或模块设置构建工具、增量编译和 Kotlin 编译守护进程。`quaker env toggle <env_id> off` 仅关闭检测。
+
+## 7. 操作边界
+
+- 只读查询（`check`、`resolve-path`、`list`、`dashboard`、`status`、`runs`、`logs`、`env check`、`env status` 等）可直接执行。
+- 涉及启停或重启服务、删除运行记录、导入目录、修改配置参数或安装/卸载运行环境时，应符合用户本次任务的明确授权，并严格依据命令真实输出汇报结果。

@@ -1,3 +1,6 @@
+mod rows;
+mod viewport;
+use rows::{Projection, SourceLines};
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
@@ -6,13 +9,14 @@ use std::{
     sync::LazyLock,
     time::Instant,
 };
+use viewport::{LogScrollDriver, PaintedRows, bottom_padding, render_rows, scroll_end};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, EventEmitter,
     FocusHandle, GlobalElementId, HighlightStyle, InspectorElementId, IntoElement, IsZero,
-    KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, Pixels, Point, ScrollHandle,
-    ScrollWheelEvent, SharedString, Size, StyledText, TextLayout, UnderlineStyle, WeakEntity,
-    Window, combine_highlights, div, prelude::*, px, rgb,
+    KeyDownEvent, LayoutId, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
+    Pixels, Point, ScrollWheelEvent, SharedString, StyledText, TextLayout, UnderlineStyle,
+    WeakEntity, Window, combine_highlights, div, prelude::*, px, rgb,
 };
 use regex::Regex;
 use reqwest::Url;
@@ -25,10 +29,7 @@ use crate::{
         DURATION_FAST, DURATION_MICRO, animated_presence, is_keyboard_focus_visible, is_reduced,
         lerp_px, with_focus_visible,
     },
-    theme::{
-        ACCENT, ACCENT_HOVER, BORDER, CONSOLE_BG, DANGER, HOVER, MUTED, PANEL, SELECTION,
-        SUCCESS_BRIGHT, TEXT, WARNING, ui_length, with_opacity,
-    },
+    theme::{ActiveTheme, ThemePalette, palette, ui_length, with_opacity},
 };
 
 const BOTTOM_SENTINEL_THRESHOLD: f32 = 4.0;
@@ -47,14 +48,103 @@ static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+static EXCEPTION_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^(?:Exception in thread "[^"]+" )?(?:[\w$]+\.)*[\w$]*(?:Exception|Error|Throwable)(?:[:\r\n]|$)"#).unwrap()
+});
 static WEB_URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i-u:\bhttps?://)[^\s\p{Cc}<>"'`，。；！？、“”‘’（）【】]+"#).unwrap()
 });
 
-type Highlight = (Range<usize>, HighlightStyle);
+// Declaration order defines the minimum-severity comparison.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum LogLevelFilter {
+    All,
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+    Fatal,
+}
+
+impl LogLevelFilter {
+    pub(super) const OPTIONS: [Self; 7] = [
+        Self::All,
+        Self::Fatal,
+        Self::Error,
+        Self::Warn,
+        Self::Info,
+        Self::Debug,
+        Self::Trace,
+    ];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Fatal => "FATAL",
+            Self::Error => "ERROR",
+            Self::Warn => "WARN",
+            Self::Info => "INFO",
+            Self::Debug => "DEBUG",
+            Self::Trace => "TRACE",
+        }
+    }
+
+    fn from_token(token: &str) -> Option<Self> {
+        if token.eq_ignore_ascii_case("warning") {
+            return Some(Self::Warn);
+        }
+        Self::OPTIONS
+            .into_iter()
+            .find(|level| token.eq_ignore_ascii_case(level.label()))
+    }
+
+    #[cfg(test)]
+    fn visible_text(self, source: &SharedString) -> SharedString {
+        let mut lines = SourceLines::default();
+        lines.replace(source.clone());
+        lines.project(self).text().to_owned().into()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HighlightKind {
+    Timestamp,
+    LevelError,
+    LevelWarn,
+    LevelInfo,
+    LevelMuted,
+    Link,
+}
+
+impl HighlightKind {
+    fn style(self, colors: &ThemePalette) -> HighlightStyle {
+        match self {
+            Self::Timestamp | Self::LevelMuted => rgb(colors.muted).into(),
+            Self::LevelError => rgb(colors.danger).into(),
+            Self::LevelWarn => rgb(colors.warning).into(),
+            Self::LevelInfo => rgb(colors.success_bright).into(),
+            Self::Link => {
+                let link_color: gpui::Hsla = rgb(colors.accent_hover).into();
+                HighlightStyle {
+                    color: Some(link_color),
+                    underline: Some(UnderlineStyle {
+                        color: Some(link_color),
+                        thickness: px(1.),
+                        wavy: false,
+                    }),
+                    ..Default::default()
+                }
+            }
+        }
+    }
+}
+
+type Highlight = (Range<usize>, HighlightKind);
 
 pub(super) struct LogFollowChanged;
 
+#[derive(Debug, PartialEq)]
 struct Link {
     range: Range<usize>,
     url: Url,
@@ -145,7 +235,8 @@ impl ScrollFollowMachine {
         let prev = (self.follow_paused, self.show_jump_to_latest);
         self.last_scroll_was_up = false;
         self.scrollable = max_offset_y > SCROLLABLE_EPSILON;
-        let at_bottom = !self.scrollable || (predicted_y + max_offset_y) <= BOTTOM_SENTINEL_THRESHOLD;
+        let at_bottom =
+            !self.scrollable || (predicted_y + max_offset_y) <= BOTTOM_SENTINEL_THRESHOLD;
         self.at_bottom = at_bottom;
         if at_bottom && self.follow_enabled && self.follow_paused {
             self.follow_paused = false;
@@ -269,15 +360,15 @@ struct ScrollDriverRuntime {
 pub(super) struct LogConsole {
     focus: FocusHandle,
     jump_to_latest_focus: FocusHandle,
-    scroll_handle: ScrollHandle,
+    list: ListState,
+    measured_font: Option<(gpui::Font, Pixels, Pixels, Pixels)>,
     scroll_runtime: Rc<RefCell<ScrollDriverRuntime>>,
-    text: SharedString,
-    highlights: Vec<Highlight>,
-    links: Vec<Link>,
+    source: SourceLines,
+    view: Rc<Projection>,
+    frame: Rc<RefCell<PaintedRows>>,
     selection: Range<usize>,
     drag: Option<SelectionDrag>,
     hovering_link: bool,
-    last_layout: Option<(TextLayout, Rc<Cell<bool>>)>,
     resume_preference_requested: Rc<Cell<bool>>,
 }
 
@@ -286,36 +377,40 @@ impl EventEmitter<LogFollowChanged> for LogConsole {}
 impl LogConsole {
     pub(super) fn new(
         output: LogOutput,
+        filter: LogLevelFilter,
         follow_enabled: bool,
         smooth_scroll: bool,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.observe_global::<ActiveTheme>(|_, cx| cx.notify())
+            .detach();
         let mut console = Self {
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
             jump_to_latest_focus: cx.focus_handle().tab_index(0).tab_stop(true),
-            scroll_handle: ScrollHandle::new(),
+            measured_font: None,
+            list: ListState::new(0, ListAlignment::Top, px(180.)),
             scroll_runtime: Rc::new(RefCell::new(ScrollDriverRuntime {
                 machine: ScrollFollowMachine::new(follow_enabled, smooth_scroll),
                 last_tick: None,
                 last_line_height: px(18.),
                 was_showing_jump: false,
             })),
-            text: SharedString::default(),
-            highlights: Vec::new(),
-            links: Vec::new(),
+            source: SourceLines::default(),
+            view: Rc::default(),
+            frame: Rc::default(),
             selection: 0..0,
             drag: None,
             hovering_link: false,
-            last_layout: None,
             resume_preference_requested: Rc::new(Cell::new(false)),
         };
-        console.set_output(output, follow_enabled, cx);
+        console.set_output(output, filter, follow_enabled, cx);
         console
     }
 
     pub(super) fn set_output(
         &mut self,
         output: LogOutput,
+        filter: LogLevelFilter,
         follow_enabled: bool,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -331,89 +426,115 @@ impl LogConsole {
             }
         };
 
-        let text = strip_ansi_sgr(&output.text);
-        if text.as_ref() == self.text.as_ref() {
-            if follow_changed {
-                cx.notify();
-            }
-            return follow_changed;
+        let source = strip_ansi_sgr(&output.text);
+        let mut changed = follow_changed;
+        if source.as_ref() != self.source.text.as_ref() {
+            changed |= self.source.text.is_empty() != source.is_empty();
+            self.source.replace(match source {
+                Cow::Borrowed(_) => output.text.into(),
+                Cow::Owned(text) => text.into(),
+            });
+            changed |= self.update_visible_text(filter, false);
         }
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
 
-        let old_text = self.text.as_ref();
-        if old_text.is_empty() {
+    pub(super) fn set_filter(&mut self, filter: LogLevelFilter, cx: &mut Context<Self>) {
+        if self.update_visible_text(filter, true) {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn has_source(&self) -> bool {
+        !self.source.text.is_empty()
+    }
+
+    fn update_visible_text(&mut self, filter: LogLevelFilter, filter_changed: bool) -> bool {
+        let next = self.source.project(filter);
+        let old = &self.view;
+        let overlap = if filter_changed {
+            None
+        } else {
+            self.source.overlap
+        };
+        let (from, to, retained) = old.retained_rows(&next, overlap);
+        if retained == old.rows.len() && retained == next.rows.len() {
+            // Visible bytes stayed identical, but the source offsets may have shifted.
+            self.view = Rc::new(next);
+            return false;
+        }
+        let top = self.list.logical_scroll_top();
+        let anchor = if (from..from + retained).contains(&top.item_ix) {
+            top.item_ix - from + to
+        } else if top.item_ix < from && !filter_changed {
+            0
+        } else {
+            top.item_ix.min(next.rows.len().saturating_sub(1))
+        };
+
+        if filter_changed || old.rows.is_empty() {
             self.selection = 0..0;
             self.drag = None;
-            (self.highlights, self.links) = parse(text.as_ref());
-            let mut runtime = self.scroll_runtime.borrow_mut();
-            if runtime.machine.is_following() {
-                runtime.machine.need_initial_snap = true;
-            }
-        } else if text.as_ref().starts_with(old_text) {
-            let reparse_from = old_text.rfind('\n').map_or(0, |idx| idx + 1);
-            truncate_parsed(&mut self.highlights, &mut self.links, reparse_from);
-            parse_range(
-                &text.as_ref()[reparse_from..],
-                reparse_from,
-                &mut self.highlights,
-                &mut self.links,
-            );
-        } else if let Some((old_start, new_start)) = find_tail_overlap(old_text, text.as_ref()) {
-            self.preserve_scroll_anchor_for_slide(old_start, new_start);
-            self.selection =
-                shift_range(self.selection.clone(), old_start, new_start, text.len());
-            if let Some(drag) = &mut self.drag {
-                if drag.anchor >= old_start {
-                    drag.anchor = (drag.anchor - old_start + new_start).min(text.len());
+        } else if !self.selection.is_empty() || self.drag.is_some() {
+            // Materialize filtered text only when a live selection needs byte-offset remapping.
+            let before = old.text();
+            let after = next.text();
+            if !after.starts_with(before) {
+                if let Some((from, to)) = find_tail_overlap(before, after) {
+                    self.selection = shift_range(self.selection.clone(), from, to, after.len());
+                    if let Some(drag) = &mut self.drag {
+                        if drag.anchor < from {
+                            self.drag = None;
+                        } else {
+                            drag.anchor = (drag.anchor - from + to).min(after.len());
+                        }
+                    }
                 } else {
+                    self.selection = 0..0;
                     self.drag = None;
                 }
             }
-            (self.highlights, self.links) = parse(text.as_ref());
+        }
+        // First and last rows include vertical padding, so invalidate their
+        // measurements when they move to or from a boundary.
+        let leading = usize::from(retained > 0 && (from == 0) != (to == 0));
+        let trailing = usize::from(
+            retained > leading
+                && (from + retained == old.rows.len()) != (to + retained == next.rows.len()),
+        );
+        let keep = retained - leading - trailing;
+        if keep == 0 {
+            self.list.reset(next.rows.len());
         } else {
-            self.selection = 0..0;
-            self.drag = None;
-            (self.highlights, self.links) = parse(text.as_ref());
-            let mut runtime = self.scroll_runtime.borrow_mut();
-            if runtime.machine.is_following() {
-                runtime.machine.need_initial_snap = true;
+            let old_end = from + leading + keep;
+            let new_end = to + leading + keep;
+            if old_end != old.rows.len() || new_end != next.rows.len() {
+                self.list
+                    .splice(old_end..old.rows.len(), next.rows.len() - new_end);
+            }
+            if from + leading != 0 || to + leading != 0 {
+                self.list.splice(0..from + leading, to + leading);
             }
         }
-
-        self.last_layout = None;
+        self.list.scroll_to(ListOffset {
+            item_ix: anchor,
+            offset_in_item: top.offset_in_item,
+        });
+        if (filter_changed || old.rows.is_empty() || self.source.overlap.is_none())
+            && self.scroll_runtime.borrow().machine.is_following()
+        {
+            scroll_end(&self.list);
+            self.scroll_runtime.borrow_mut().machine.need_initial_snap = true;
+        }
         self.hovering_link = false;
-        self.text = match text {
-            Cow::Borrowed(_) => output.text.into(),
-            Cow::Owned(owned) => owned.into(),
-        };
-        cx.notify();
+        // Input can arrive before the next paint. Old hit-test offsets refer to
+        // the previous projection and may not even be UTF-8 boundaries in this one.
+        *self.frame.borrow_mut() = PaintedRows::default();
+        self.view = Rc::new(next);
         true
-    }
-
-    fn preserve_scroll_anchor_for_slide(&self, old_start: usize, new_start: usize) {
-        if old_start == 0 {
-            return;
-        }
-        let Some((layout, prepainted)) = &self.last_layout else {
-            return;
-        };
-        if !prepainted.get() {
-            return;
-        }
-        let (Some(top), Some(shared)) = (
-            layout.position_for_index(0),
-            layout.position_for_index(old_start),
-        ) else {
-            return;
-        };
-        let mut delta = shared.y - top.y;
-        if new_start > 0 {
-            delta = (delta - layout.line_height()).max(px(0.));
-        }
-        if delta > px(0.) {
-            let mut offset = self.scroll_handle.offset();
-            offset.y = (offset.y + delta).min(px(0.));
-            self.scroll_handle.set_offset(offset);
-        }
     }
 
     pub(super) fn set_follow_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -479,8 +600,22 @@ impl LogConsole {
         self.scroll_runtime.borrow().machine.follow_paused
     }
 
+    pub(super) fn has_output(&self) -> bool {
+        self.view.len != 0
+    }
+
+    fn scroll_offsets(&self, window: &Window) -> (f32, f32) {
+        let line_height = self.scroll_runtime.borrow().last_line_height;
+        self.frame.borrow().offsets(
+            &self.list,
+            self.view.rows.len(),
+            line_height,
+            bottom_padding(self.view.terminal_newline(), line_height, window.rem_size()),
+        )
+    }
+
     pub(super) fn text(&self) -> &str {
-        self.text.as_ref()
+        self.view.text()
     }
 
     pub(super) fn focus_selection(&self, window: &mut Window) {
@@ -494,7 +629,12 @@ impl LogConsole {
         cx.notify();
     }
 
-    fn handle_scroll_wheel(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_scroll_wheel(
+        &mut self,
+        event: &ScrollWheelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let delta = event.delta.pixel_delta(window.line_height());
         let mut delta_x = delta.x;
         let mut delta_y = delta.y;
@@ -510,8 +650,7 @@ impl LogConsole {
             return;
         }
 
-        let max_y = f32::from(self.scroll_handle.max_offset().height);
-        let current_y = f32::from(self.scroll_handle.offset().y);
+        let (current_y, max_y) = self.scroll_offsets(window);
         let changed = {
             let mut runtime = self.scroll_runtime.borrow_mut();
             if delta_y > px(0.) {
@@ -536,20 +675,23 @@ impl LogConsole {
         }
     }
 
-    fn handle_scroll_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_scroll_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if event.keystroke.modifiers.platform
             || event.keystroke.modifiers.control
             || event.keystroke.modifiers.alt
         {
             return;
         }
-        let max_y = f32::from(self.scroll_handle.max_offset().height);
-        let viewport_h = f32::from(self.scroll_handle.bounds().size.height);
+        let (current_y, max_y) = self.scroll_offsets(window);
+        let viewport_h = f32::from(self.list.viewport_bounds().size.height);
         let line_h = f32::from(self.scroll_runtime.borrow().last_line_height).max(16.0);
         let line_step = line_h * 2.0;
         let page_step = (viewport_h - line_h * 2.0).max(line_step);
-        let mut offset = self.scroll_handle.offset();
-        let current_y = f32::from(offset.y);
 
         enum KeyAction {
             Up(f32),
@@ -572,21 +714,21 @@ impl LogConsole {
             let mut runtime = self.scroll_runtime.borrow_mut();
             match action {
                 KeyAction::Up(step) => {
-                    offset.y = px((current_y + step).min(0.0));
-                    self.scroll_handle.set_offset(offset);
+                    self.list.scroll_by(px(-step));
                     runtime.last_tick = None;
                     runtime.machine.on_manual_scroll_up(max_y)
                 }
                 KeyAction::Home => {
-                    offset.y = px(0.0);
-                    self.scroll_handle.set_offset(offset);
+                    self.list.scroll_to(ListOffset {
+                        item_ix: 0,
+                        offset_in_item: px(0.),
+                    });
                     runtime.last_tick = None;
                     runtime.machine.on_manual_scroll_up(max_y)
                 }
                 KeyAction::Down(step) => {
                     let next_y = (current_y - step).max(-max_y);
-                    offset.y = px(next_y);
-                    self.scroll_handle.set_offset(offset);
+                    self.list.scroll_by(px(step));
                     runtime.last_tick = None;
                     runtime.machine.on_manual_scroll_down(next_y, max_y)
                 }
@@ -609,11 +751,8 @@ impl LogConsole {
         cx.stop_propagation();
     }
 
-    fn link_at(&self, index: usize) -> Option<&Link> {
-        let next = self.links.partition_point(|link| link.range.end <= index);
-        self.links
-            .get(next)
-            .filter(|link| link.range.contains(&index))
+    fn hit(&self, point: Point<Pixels>) -> Result<usize, usize> {
+        self.frame.borrow().hit(point)
     }
 
     fn drag_to(&mut self, position: Point<Pixels>, index: usize) -> bool {
@@ -636,146 +775,143 @@ impl LogConsole {
 
 impl Render for LogConsole {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let selection = HighlightStyle {
-            background_color: Some(rgb(SELECTION).into()),
-            ..Default::default()
-        };
-        let text = StyledText::new(self.text.clone());
-        let text = if self.selection.is_empty() {
-            text.with_highlights(self.highlights.iter().cloned())
-        } else {
-            text.with_highlights(combine_highlights(
-                self.highlights.iter().cloned(),
-                [(self.selection.clone(), selection)],
-            ))
-        };
-        let down_layout = text.layout().clone();
-        let move_layout = down_layout.clone();
-        let up_layout = down_layout.clone();
-        let prepainted = Rc::new(Cell::new(false));
-        self.last_layout = Some((down_layout.clone(), Rc::clone(&prepainted)));
-        let content_layout_id = Rc::new(Cell::new(None));
-
+        let c = palette();
+        let style = window.text_style();
+        let rem = window.rem_size();
+        let metrics = (
+            style.font(),
+            style.font_size.to_pixels(rem),
+            window.line_height(),
+            rem,
+        );
+        if self.measured_font.as_ref() != Some(&metrics) {
+            if self.measured_font.is_some() {
+                let top = self.list.logical_scroll_top();
+                self.list.reset(self.view.rows.len());
+                if self.scroll_runtime.borrow().machine.is_following() {
+                    scroll_end(&self.list);
+                } else {
+                    self.list.scroll_to(top);
+                }
+            }
+            self.measured_font = Some(metrics);
+        }
+        let frame = Rc::new(RefCell::new(PaintedRows::default()));
+        self.frame = frame.clone();
+        let rows = render_rows(
+            self.list.clone(),
+            self.view.clone(),
+            self.selection.clone(),
+            frame.clone(),
+        );
         let show_jump_to_latest = self.scroll_runtime.borrow().machine.show_jump_to_latest;
-        let console_focus_visible =
-            self.focus.is_focused(window) && is_keyboard_focus_visible(cx);
+        let console_focus_visible = self.focus.is_focused(window) && is_keyboard_focus_visible(cx);
         let jump_focus = self.jump_to_latest_focus.clone();
         let on_jump = Rc::new(cx.listener(|this, _, window, cx| {
             this.jump_to_latest(window, cx);
         }));
 
-        let text_box = MeasureHookElement {
-            layout_id_slot: Rc::clone(&content_layout_id),
-            prepainted,
-            scroll_runtime: Rc::clone(&self.scroll_runtime),
-            child: div()
-                .id("log-text")
-                .key_context("LogConsole")
-                .track_focus(&self.focus)
-                .w_full()
-                .p_3p5()
-                .pb(ui_length(JUMP_PILL_CLEARANCE_PX))
-                .cursor(if self.hovering_link && self.drag.is_none() {
-                    CursorStyle::PointingHand
-                } else {
-                    CursorStyle::IBeam
-                })
-                .on_action(cx.listener(|this, _: &Copy, _, cx| {
-                    if !this.selection.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(
-                            this.text[this.selection.clone()].to_owned(),
-                        ));
-                    }
-                }))
-                .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
-                    this.selection = 0..this.text.len();
-                    cx.notify();
-                }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                        let index = text_offset(&down_layout, event.position, this.text());
-                        window.focus(&this.focus);
-                        this.selection = index..index;
-                        this.drag = Some(SelectionDrag {
-                            anchor: index,
-                            start: event.position,
-                            moved: false,
-                        });
-                        cx.notify();
-                    }),
-                )
-                .on_mouse_move(
-                    cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
-                        let hovering_link = move_layout
-                            .index_for_position(event.position)
-                            .is_ok_and(|index| this.link_at(index).is_some());
-                        let hover_changed = this.hovering_link != hovering_link;
-                        this.hovering_link = hovering_link;
-                        let selection_changed = event.dragging()
-                            && this.drag_to(
-                                event.position,
-                                text_offset(&move_layout, event.position, this.text()),
-                            );
-                        if hover_changed || selection_changed {
-                            cx.notify();
-                        }
-                    }),
-                )
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
-                        this.drag_to(
-                            event.position,
-                            text_offset(&up_layout, event.position, this.text()),
-                        );
-                        if let Some(drag) = this.drag.take() {
-                            if !drag.moved
-                                && let Ok(index) = up_layout.index_for_position(event.position)
-                                && let Some(link) = this.link_at(index)
-                                && link.range.contains(&drag.anchor)
-                            {
-                                cx.open_url(link.url.as_str());
-                            }
-                            cx.notify();
-                        }
-                    }),
-                )
-                .on_mouse_up_out(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        if this.drag.take().is_some() {
-                            cx.notify();
-                        }
-                    }),
-                )
-                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                    if !hovered && std::mem::take(&mut this.hovering_link) {
-                        cx.notify();
-                    }
-                }))
-                .child(text)
-                .into_any_element(),
-        };
-
         let scroll_div = div()
             .id("log-content")
+            .key_context("LogConsole")
+            .track_focus(&self.focus)
             .flex_1()
             .min_h_0()
-            .overflow_scroll()
-            .track_scroll(&self.scroll_handle)
-            .bg(rgb(CONSOLE_BG))
-            .text_color(rgb(TEXT))
+            .size_full()
+            .overflow_hidden()
+            .bg(rgb(c.console_bg))
+            .text_color(rgb(c.text))
             .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
-                this.handle_scroll_wheel(event, window, cx);
+                this.handle_scroll_wheel(event, window, cx)
             }))
-            .child(text_box)
+            .cursor(if self.hovering_link && self.drag.is_none() {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::IBeam
+            })
+            .on_action(cx.listener(|this, _: &Copy, _, cx| {
+                if !this.selection.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        this.text()[this.selection.clone()].to_owned(),
+                    ));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
+                this.selection = 0..this.view.len;
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    let index = this.hit(event.position).unwrap_or_else(|edge| edge);
+                    window.focus(&this.focus);
+                    this.selection = index..index;
+                    this.drag = Some(SelectionDrag {
+                        anchor: index,
+                        start: event.position,
+                        moved: false,
+                    });
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(
+                cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                    let hovering_link = this
+                        .hit(event.position)
+                        .is_ok_and(|index| this.view.link_at(index).is_some());
+                    let hover_changed = this.hovering_link != hovering_link;
+                    this.hovering_link = hovering_link;
+                    let selection_changed = event.dragging()
+                        && this.drag_to(
+                            event.position,
+                            this.hit(event.position).unwrap_or_else(|edge| edge),
+                        );
+                    if hover_changed || selection_changed {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                    this.drag_to(
+                        event.position,
+                        this.hit(event.position).unwrap_or_else(|edge| edge),
+                    );
+                    if let Some(drag) = this.drag.take() {
+                        if !drag.moved
+                            && let Ok(index) = this.hit(event.position)
+                            && let Some((start, link)) = this.view.link_at(index)
+                            && (start + link.range.start..start + link.range.end)
+                                .contains(&drag.anchor)
+                        {
+                            cx.open_url(link.url.as_str());
+                        }
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !hovered && std::mem::take(&mut this.hovering_link) {
+                    cx.notify();
+                }
+            }))
+            .child(rows)
             .into_any_element();
 
         let scroll_driver = LogScrollDriver {
-            scroll_handle: self.scroll_handle.clone(),
-            scroll_runtime: Rc::clone(&self.scroll_runtime),
-            content_layout_id,
+            list: self.list.clone(),
+            frame,
+            terminal_newline: self.view.terminal_newline(),
+            scroll_runtime: self.scroll_runtime.clone(),
             console_focus: self.focus.clone(),
             jump_to_latest_focus: self.jump_to_latest_focus.clone(),
             weak_console: cx.entity().downgrade(),
@@ -799,7 +935,7 @@ impl Render for LogConsole {
                         .inset_0()
                         .rounded_b_lg()
                         .border_1()
-                        .border_color(rgb(ACCENT)),
+                        .border_color(rgb(c.accent)),
                 )
             })
             .child(
@@ -827,10 +963,10 @@ impl Render for LogConsole {
                                             .when(open, |btn| {
                                                 btn.track_focus(&jump_focus)
                                                     .cursor_pointer()
-                                                    .hover(|style| {
+                                                    .hover(move |style| {
                                                         style
-                                                            .bg(rgb(HOVER))
-                                                            .border_color(rgb(ACCENT))
+                                                            .bg(rgb(c.hover))
+                                                            .border_color(rgb(c.accent))
                                                     })
                                                     .active(|style| style.opacity(0.86))
                                                     .on_click(move |event, window, cx| {
@@ -838,8 +974,8 @@ impl Render for LogConsole {
                                                     })
                                             })
                                             .when(open && show_focus, |btn| {
-                                                btn.focus(|style| {
-                                                    style.border_1().border_color(rgb(ACCENT))
+                                                btn.focus(move |style| {
+                                                    style.border_1().border_color(rgb(c.accent))
                                                 })
                                             })
                                             .h(ui_length(26.))
@@ -849,17 +985,17 @@ impl Render for LogConsole {
                                             .gap_1p5()
                                             .rounded_full()
                                             .border_1()
-                                            .border_color(rgb(BORDER))
-                                            .bg(with_opacity(PANEL, 0.94))
+                                            .border_color(rgb(c.border))
+                                            .bg(with_opacity(c.panel, 0.94))
                                             .shadow_md()
                                             .text_xs()
                                             .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(rgb(TEXT))
+                                            .text_color(rgb(c.text))
                                             .whitespace_nowrap()
                                             .child(svg_icon(
                                                 "icons/chevron-down.svg",
                                                 12.,
-                                                ACCENT_HOVER,
+                                                c.accent_hover,
                                             ))
                                             .child("回到最新"),
                                     )
@@ -870,194 +1006,6 @@ impl Render for LogConsole {
                     )),
             )
     }
-}
-
-struct MeasureHookElement {
-    layout_id_slot: Rc<Cell<Option<LayoutId>>>,
-    prepainted: Rc<Cell<bool>>,
-    scroll_runtime: Rc<RefCell<ScrollDriverRuntime>>,
-    child: gpui::AnyElement,
-}
-
-impl IntoElement for MeasureHookElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
-impl Element for MeasureHookElement {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let layout_id = self.child.request_layout(window, cx);
-        self.layout_id_slot.set(Some(layout_id));
-        (layout_id, ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        self.prepainted.set(true);
-        self.scroll_runtime.borrow_mut().last_line_height = window.line_height();
-        self.child.prepaint(window, cx);
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
-        _: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        self.child.paint(window, cx);
-    }
-}
-
-struct LogScrollDriver {
-    scroll_handle: ScrollHandle,
-    scroll_runtime: Rc<RefCell<ScrollDriverRuntime>>,
-    content_layout_id: Rc<Cell<Option<LayoutId>>>,
-    console_focus: FocusHandle,
-    jump_to_latest_focus: FocusHandle,
-    weak_console: WeakEntity<LogConsole>,
-    child: gpui::AnyElement,
-}
-
-impl IntoElement for LogScrollDriver {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
-impl Element for LogScrollDriver {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        (self.child.request_layout(window, cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if let Some(content_id) = self.content_layout_id.get() {
-            let content_size = window.layout_bounds(content_id).size;
-            let scroll_max = Size {
-                width: round_to_two_decimals((content_size.width - bounds.size.width).max(px(0.))),
-                height: round_to_two_decimals(
-                    (content_size.height - bounds.size.height).max(px(0.)),
-                ),
-            };
-            let reduced = is_reduced(cx);
-            let mut offset = self.scroll_handle.offset();
-            let now = Instant::now();
-
-            let (next_y, animating, state_changed, hidden_jump_button) = {
-                let mut runtime = self.scroll_runtime.borrow_mut();
-                let dt = runtime
-                    .last_tick
-                    .map_or(1.0 / 60.0, |prev| (now - prev).as_secs_f32());
-                let (next_y, animating, changed) = runtime.machine.reconcile_frame(
-                    f32::from(offset.y),
-                    f32::from(scroll_max.height),
-                    dt,
-                    reduced,
-                );
-                if animating {
-                    runtime.last_tick = Some(now);
-                } else {
-                    runtime.last_tick = None;
-                }
-                let hidden_jump =
-                    runtime.was_showing_jump && !runtime.machine.show_jump_to_latest;
-                runtime.was_showing_jump = runtime.machine.show_jump_to_latest;
-                (next_y, animating, changed, hidden_jump)
-            };
-
-            offset.y = px(next_y);
-            self.scroll_handle.set_offset(offset);
-
-            if animating {
-                window.request_animation_frame();
-            }
-            if hidden_jump_button && self.jump_to_latest_focus.is_focused(window) {
-                window.focus(&self.console_focus);
-            }
-            if state_changed {
-                let weak = self.weak_console.clone();
-                window.on_next_frame(move |_, cx| {
-                    let _ = weak.update(cx, |console, cx| console.emit_follow_changed(cx));
-                });
-            }
-        }
-        self.child.prepaint(window, cx);
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
-        _: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        self.child.paint(window, cx);
-    }
-}
-
-fn round_to_two_decimals(pixels: Pixels) -> Pixels {
-    const ROUNDING_FACTOR: f32 = 100.0;
-    (pixels * ROUNDING_FACTOR).round() / ROUNDING_FACTOR
 }
 
 fn strip_ansi_sgr(raw: &str) -> Cow<'_, str> {
@@ -1071,14 +1019,6 @@ fn ceil_char_boundary(text: &str, mut idx: usize) -> usize {
     idx = idx.min(text.len());
     while idx < text.len() && !text.is_char_boundary(idx) {
         idx += 1;
-    }
-    idx
-}
-
-fn floor_char_boundary(text: &str, mut idx: usize) -> usize {
-    idx = idx.min(text.len());
-    while idx > 0 && !text.is_char_boundary(idx) {
-        idx -= 1;
     }
     idx
 }
@@ -1138,89 +1078,7 @@ fn shift_range(
     let end = range.end - old_start + new_start;
     let start = start.min(new_len);
     let end = end.min(new_len);
-    if start >= end {
-        0..0
-    } else {
-        start..end
-    }
-}
-
-fn truncate_parsed(highlights: &mut Vec<Highlight>, links: &mut Vec<Link>, keep_before: usize) {
-    let keep_highlights = highlights.partition_point(|(range, _)| range.end <= keep_before);
-    highlights.truncate(keep_highlights);
-    let keep_links = links.partition_point(|link| link.range.end <= keep_before);
-    links.truncate(keep_links);
-}
-
-fn text_offset(layout: &TextLayout, position: Point<Pixels>, text: &str) -> usize {
-    let index = layout
-        .index_for_position(position)
-        .unwrap_or_else(|edge| edge);
-    floor_char_boundary(text, index)
-}
-
-fn parse(text: &str) -> (Vec<Highlight>, Vec<Link>) {
-    let mut highlights = Vec::new();
-    let mut links = Vec::new();
-    parse_range(text, 0, &mut highlights, &mut links);
-    (highlights, links)
-}
-
-fn parse_range(
-    text: &str,
-    base_offset: usize,
-    highlights: &mut Vec<Highlight>,
-    links: &mut Vec<Link>,
-) {
-    let mut line_start = base_offset;
-    let link_color = rgb(ACCENT_HOVER).into();
-    for line in text.split_inclusive('\n') {
-        if let Some(prefix) = PREFIX.captures(line) {
-            if let Some(time) = prefix.name("time") {
-                highlights.push((
-                    line_start + time.start()..line_start + time.end(),
-                    rgb(MUTED).into(),
-                ));
-            }
-            if let Some(level) = prefix.name("level") {
-                let color = match level.as_str().to_ascii_lowercase().as_str() {
-                    "fatal" | "error" => DANGER,
-                    "warn" | "warning" => WARNING,
-                    "info" => SUCCESS_BRIGHT,
-                    _ => MUTED,
-                };
-                highlights.push((
-                    line_start + level.start()..line_start + level.end(),
-                    rgb(color).into(),
-                ));
-            }
-        }
-        for candidate in WEB_URL.find_iter(line) {
-            let visible_url = trim_url(candidate.as_str());
-            let Ok(url) = Url::parse(visible_url) else {
-                continue;
-            };
-            if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
-                continue;
-            }
-            let start = line_start + candidate.start();
-            let range = start..start + visible_url.len();
-            highlights.push((
-                range.clone(),
-                HighlightStyle {
-                    color: Some(link_color),
-                    underline: Some(UnderlineStyle {
-                        color: Some(link_color),
-                        thickness: px(1.),
-                        wavy: false,
-                    }),
-                    ..Default::default()
-                },
-            ));
-            links.push(Link { range, url });
-        }
-        line_start += line.len();
-    }
+    if start >= end { 0..0 } else { start..end }
 }
 
 fn trim_url(url: &str) -> &str {

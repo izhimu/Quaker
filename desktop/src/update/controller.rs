@@ -97,8 +97,24 @@ impl Updater {
         self.check_with(super::check)
     }
 
+    pub fn check_auto(&self) -> Result<()> {
+        self.check_auto_with(super::check)
+    }
+
     pub(super) fn check_with(&self, fetch: impl FnOnce() -> Result<Check>) -> Result<()> {
-        {
+        self.check_internal(false, fetch)
+    }
+
+    pub(super) fn check_auto_with(&self, fetch: impl FnOnce() -> Result<Check>) -> Result<()> {
+        self.check_internal(true, fetch)
+    }
+
+    fn check_internal(
+        &self,
+        silent_failure: bool,
+        fetch: impl FnOnce() -> Result<Check>,
+    ) -> Result<()> {
+        let previous = {
             let mut state = self.state.lock().unwrap();
             ensure!(
                 matches!(
@@ -107,6 +123,7 @@ impl Updater {
                 ),
                 "更新操作正在执行或等待重启"
             );
+            let previous = silent_failure.then(|| (state.snapshot.clone(), state.release.clone()));
             state.snapshot.phase = UpdatePhase::Checking;
             state.snapshot.downloaded_bytes = None;
             state.snapshot.total_bytes = None;
@@ -114,7 +131,8 @@ impl Updater {
             state.snapshot.message = None;
             state.snapshot.retryable = false;
             state.release = None;
-        }
+            previous
+        };
         let result = fetch();
         let mut state = self.state.lock().unwrap();
         state.snapshot.phase = UpdatePhase::Idle;
@@ -133,7 +151,20 @@ impl Updater {
                     .then(|| "当前安装需通过 GitHub Releases 手动升级。".into())
             }
             Err(error) => {
-                state.fail(&error);
+                if let Some((prev_snapshot, prev_release)) = previous {
+                    if prev_snapshot.phase == UpdatePhase::Available
+                        || prev_snapshot.target_version.is_some()
+                    {
+                        state.snapshot = prev_snapshot;
+                        state.release = prev_release;
+                    } else {
+                        state.snapshot.phase = UpdatePhase::Idle;
+                        state.snapshot.message = None;
+                        state.snapshot.retryable = false;
+                    }
+                } else {
+                    state.fail(&error);
+                }
                 return Err(error);
             }
         };

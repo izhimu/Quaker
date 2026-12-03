@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
     rc::Rc,
     time::{Duration, Instant},
@@ -14,13 +14,11 @@ use crate::{
         empty_state, empty_state_loading, icon_button, kind_badge, svg_icon,
     },
     motion::{
-        DURATION_FAST, DURATION_MICRO, DURATION_STANDARD, animated_enter, animated_presence,
-        ease_out_cubic, lerp_px, pulse_dot, with_focus_visible,
+        DURATION_FAST, DURATION_STANDARD, animated_enter, animated_presence, ease_out_cubic,
+        lerp_px, pulse_dot, with_focus_visible,
     },
     theme::{
-        ACCENT, ACCENT_HOVER, BACKGROUND, BORDER, BORDER_SUBTLE, HOVER, MUTED, PANEL, SUBTLE_TEXT,
-        SUCCESS_BRIGHT, SURFACE, TEXT, WARNING, is_active_status, status_indicator_color,
-        status_label, ui_length, with_opacity,
+        is_active_status, palette, status_indicator_color, status_label, ui_length, with_opacity,
     },
 };
 
@@ -29,6 +27,7 @@ const INTERVAL: Duration = Duration::from_secs(2);
 #[derive(Default)]
 pub(super) struct RuntimeDashboard {
     open: bool,
+    presence_active: Rc<Cell<bool>>,
     current: Option<(Instant, Snapshot)>,
     previous: Option<(Instant, Snapshot)>,
     error: Option<String>,
@@ -171,6 +170,7 @@ impl QuakerApp {
                         Err(error) => {
                             if !this.runtime_dashboard.open && error.transport {
                                 this.connected = false;
+                                this.env_ui.check = Default::default();
                                 this.runtime_dashboard.clear_samples();
                                 cx.notify();
                                 return false;
@@ -276,13 +276,14 @@ impl QuakerApp {
         running: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let c = palette();
         let focus = self.dashboard_trigger_focus.clone();
         let totals = self.runtime_dashboard.trigger_totals(self.connected);
         let live_connected = self.connected && !self.runtime_dashboard.has_error();
         let dot_color = if live_connected {
-            SUCCESS_BRIGHT
+            c.success_bright
         } else {
-            MUTED
+            c.muted
         };
         let open = cx.listener(|this, _, window, cx| this.open_runtime_dashboard(window, cx));
         let open_key = cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
@@ -303,14 +304,14 @@ impl QuakerApp {
                 .items_center()
                 .gap_2()
                 .rounded_md()
-                .bg(rgb(SURFACE))
+                .bg(rgb(c.surface))
                 .border_1()
-                .border_color(rgb(BORDER_SUBTLE))
+                .border_color(rgb(c.border_subtle))
                 .when(show_focus, |el| {
-                    el.focus(|style| style.border_color(rgb(ACCENT)))
+                    el.focus(move |style| style.border_color(rgb(c.accent)))
                 })
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(HOVER)).border_color(rgb(BORDER)))
+                .hover(move |style| style.bg(rgb(c.hover)).border_color(rgb(c.border)))
                 .active(|style| style.opacity(0.82))
                 .on_click(open)
                 .on_key_down(open_key)
@@ -319,7 +320,7 @@ impl QuakerApp {
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .child(svg_icon("icons/layers.svg", 14., MUTED))
+                        .child(svg_icon("icons/layers.svg", 14., c.muted))
                         .child(pulse_dot(
                             "header-running-dot",
                             dot_color,
@@ -330,7 +331,7 @@ impl QuakerApp {
                             div()
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT))
+                                .text_color(rgb(c.text))
                                 .whitespace_nowrap()
                                 .child(running.to_string()),
                         ),
@@ -340,7 +341,7 @@ impl QuakerApp {
                         .w(px(1.))
                         .h(ui_length(12.))
                         .flex_none()
-                        .bg(rgb(BORDER_SUBTLE)),
+                        .bg(rgb(c.border_subtle)),
                 )
                 .child(render_trigger_metric("CPU", totals.cpu))
                 .child(
@@ -348,7 +349,7 @@ impl QuakerApp {
                         .w(px(1.))
                         .h(ui_length(12.))
                         .flex_none()
-                        .bg(rgb(BORDER_SUBTLE)),
+                        .bg(rgb(c.border_subtle)),
                 )
                 .child(render_trigger_metric("内存", totals.memory))
                 .into_any_element()
@@ -356,11 +357,13 @@ impl QuakerApp {
     }
 
     pub(super) fn render_runtime_dashboard(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = palette();
         let open = self.runtime_dashboard.open;
+        let show_body = open || self.runtime_dashboard.presence_active.get();
         let on_jump = Rc::new(cx.listener(|this, config_id: &str, window, cx| {
             this.jump_to_runtime_instance(config_id.to_string(), window, cx);
         }));
-        let body = open.then(|| {
+        let body = show_body.then(|| {
             let dashboard = &self.runtime_dashboard;
             if let Some(error) = &dashboard.error {
                 let error = error.clone();
@@ -372,7 +375,7 @@ impl QuakerApp {
                         div()
                             .flex_1()
                             .opacity(delta)
-                            .bg(rgb(BACKGROUND))
+                            .bg(rgb(c.background))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -420,11 +423,11 @@ impl QuakerApp {
                     "runtime-dashboard-state-loading",
                     DURATION_FAST,
                     ease_out_cubic,
-                    |delta| {
+                    move |delta| {
                         div()
                             .flex_1()
                             .opacity(delta)
-                            .bg(rgb(BACKGROUND))
+                            .bg(rgb(c.background))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -458,7 +461,7 @@ impl QuakerApp {
             "runtime-dashboard-presence",
             open,
             DURATION_STANDARD,
-            DURATION_MICRO,
+            DURATION_FAST,
             move |progress, is_open| {
                 let on_close_backdrop = Rc::clone(&on_close_backdrop);
                 let on_close_btn = Rc::clone(&on_close_btn);
@@ -490,7 +493,8 @@ impl QuakerApp {
                             .tab_group()
                             .tab_stop(false)
                             .opacity(progress)
-                            .mt(lerp_px(14., 0., progress))
+                            .mt(lerp_px(18., 0., progress))
+                            .mb(lerp_px(-18., 0., progress))
                             .when(is_open, |modal| {
                                 modal
                                     .on_action(move |action, window, cx| {
@@ -512,8 +516,8 @@ impl QuakerApp {
                             .overflow_hidden()
                             .rounded_xl()
                             .border_1()
-                            .border_color(rgb(BORDER))
-                            .bg(rgb(PANEL))
+                            .border_color(rgb(c.border))
+                            .bg(rgb(c.panel))
                             .shadow_lg()
                             .child(
                                 div()
@@ -525,7 +529,7 @@ impl QuakerApp {
                                     .justify_between()
                                     .gap_3()
                                     .border_b_1()
-                                    .border_color(rgb(BORDER))
+                                    .border_color(rgb(c.border))
                                     .child(
                                         div()
                                             .flex()
@@ -538,16 +542,16 @@ impl QuakerApp {
                                                     .h(ui_length(28.))
                                                     .flex_none()
                                                     .rounded_md()
-                                                    .bg(with_opacity(ACCENT, 0.14))
+                                                    .bg(with_opacity(c.accent, 0.14))
                                                     .border_1()
-                                                    .border_color(with_opacity(ACCENT, 0.28))
+                                                    .border_color(with_opacity(c.accent, 0.28))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
                                                     .child(svg_icon(
                                                         "icons/layers.svg",
                                                         15.,
-                                                        ACCENT,
+                                                        c.accent,
                                                     )),
                                             )
                                             .child(
@@ -559,13 +563,13 @@ impl QuakerApp {
                                                         div()
                                                             .text_sm()
                                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .text_color(rgb(TEXT))
+                                                            .text_color(rgb(c.text))
                                                             .child("运行看板"),
                                                     )
                                                     .child(
                                                         div()
                                                             .text_xs()
-                                                            .text_color(rgb(MUTED))
+                                                            .text_color(rgb(c.muted))
                                                             .truncate()
                                                             .child("托管实例实时资源、监听端口与 I/O 吞吐 · 每 2 秒自动采样"),
                                                     ),
@@ -574,6 +578,7 @@ impl QuakerApp {
                                     .child(icon_button(
                                         "close-runtime-dashboard",
                                         "icons/x.svg",
+                                        "关闭运行概览",
                                         is_open,
                                         move |event, window, cx| {
                                             on_close_btn(event, window, cx)
@@ -585,6 +590,7 @@ impl QuakerApp {
                     .into_any_element()
             },
         )
+        .track_active(Rc::clone(&self.runtime_dashboard.presence_active))
     }
 }
 
@@ -752,6 +758,7 @@ impl TriggerTotals {
 }
 
 fn render_trigger_metric(label: &'static str, metric: TriggerMetricDisplay) -> gpui::Div {
+    let c = palette();
     div()
         .flex()
         .items_center()
@@ -759,7 +766,7 @@ fn render_trigger_metric(label: &'static str, metric: TriggerMetricDisplay) -> g
         .child(
             div()
                 .text_size(ui_length(11.))
-                .text_color(rgb(SUBTLE_TEXT))
+                .text_color(rgb(c.subtle_text))
                 .whitespace_nowrap()
                 .child(label),
         )
@@ -771,7 +778,7 @@ fn render_trigger_metric(label: &'static str, metric: TriggerMetricDisplay) -> g
                 } else {
                     gpui::FontWeight::MEDIUM
                 })
-                .text_color(rgb(if metric.muted { MUTED } else { TEXT }))
+                .text_color(rgb(if metric.muted { c.muted } else { c.text }))
                 .whitespace_nowrap()
                 .child(metric.value),
         )
@@ -780,7 +787,7 @@ fn render_trigger_metric(label: &'static str, metric: TriggerMetricDisplay) -> g
                 div()
                     .text_size(ui_length(10.))
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgb(WARNING))
+                    .text_color(rgb(c.warning))
                     .whitespace_nowrap()
                     .child(partial),
             )
@@ -924,6 +931,7 @@ fn render_snapshot(
     };
     let mem_sub = format!("常驻内存 · 已采样 {} / {count}", memory.count);
 
+    let c = palette();
     div()
         .flex_1()
         .min_h_0()
@@ -931,7 +939,7 @@ fn render_snapshot(
         .flex_col()
         .p_5()
         .gap_3p5()
-        .bg(rgb(BACKGROUND))
+        .bg(rgb(c.background))
         .child(
             div()
                 .flex()
@@ -940,7 +948,7 @@ fn render_snapshot(
                 .child(metric_card_single(
                     "实例 CPU",
                     "icons/sliders.svg",
-                    ACCENT,
+                    c.accent,
                     cpu.coverage_badge(count),
                     percent(cpu.get()),
                     cpu_sub,
@@ -948,7 +956,7 @@ fn render_snapshot(
                 .child(metric_card_single(
                     "实例内存",
                     "icons/box.svg",
-                    SUCCESS_BRIGHT,
+                    c.success_bright,
                     memory.coverage_badge(count),
                     amount(memory.get()),
                     mem_sub,
@@ -956,7 +964,7 @@ fn render_snapshot(
                 .child(metric_card_pair(
                     disk_label,
                     "icons/layers.svg",
-                    WARNING,
+                    c.warning,
                     disk_badge,
                     instance_disk.or(local_disk),
                     "读",
@@ -966,7 +974,7 @@ fn render_snapshot(
                 .child(metric_card_pair(
                     "本机网络",
                     "icons/terminal.svg",
-                    ACCENT_HOVER,
+                    c.accent_hover,
                     net_badge,
                     local_network,
                     "收",
@@ -983,8 +991,8 @@ fn render_snapshot(
                 .rounded_lg()
                 .overflow_hidden()
                 .border_1()
-                .border_color(rgb(BORDER_SUBTLE))
-                .bg(rgb(SURFACE))
+                .border_color(rgb(c.border_subtle))
+                .bg(rgb(c.surface))
                 .child(
                     div()
                         .flex()
@@ -994,9 +1002,9 @@ fn render_snapshot(
                         .gap_3()
                         .px_4()
                         .h(ui_length(42.))
-                        .bg(rgb(PANEL))
+                        .bg(rgb(c.panel))
                         .border_b_1()
-                        .border_color(rgb(BORDER_SUBTLE))
+                        .border_color(rgb(c.border_subtle))
                         .child(
                             div()
                                 .flex()
@@ -1006,19 +1014,19 @@ fn render_snapshot(
                                     div()
                                         .text_sm()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(rgb(TEXT))
+                                        .text_color(rgb(c.text))
                                         .child("托管实例"),
                                 )
                                 .when(active_running > 0, |row| {
                                     row.child(summary_pill(
                                         format!("{active_running} 运行中"),
-                                        SUCCESS_BRIGHT,
+                                        c.success_bright,
                                     ))
                                 })
                                 .when(active_transitional > 0, |row| {
                                     row.child(summary_pill(
                                         format!("{active_transitional} 构建/过渡"),
-                                        WARNING,
+                                        c.warning,
                                     ))
                                 })
                                 .child(
@@ -1026,11 +1034,11 @@ fn render_snapshot(
                                         .px_2()
                                         .py_0p5()
                                         .rounded_full()
-                                        .bg(rgb(BACKGROUND))
+                                        .bg(rgb(c.background))
                                         .border_1()
-                                        .border_color(rgb(BORDER_SUBTLE))
+                                        .border_color(rgb(c.border_subtle))
                                         .text_xs()
-                                        .text_color(rgb(MUTED))
+                                        .text_color(rgb(c.muted))
                                         .child(format!("{count} 实例 · {port_summary}")),
                                 ),
                         )
@@ -1038,7 +1046,7 @@ fn render_snapshot(
                             header.child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(SUBTLE_TEXT))
+                                    .text_color(rgb(c.subtle_text))
                                     .child("点击实例可跳转至对应日志"),
                             )
                         }),
@@ -1109,6 +1117,7 @@ fn summary_pill(label: String, color: u32) -> gpui::Div {
 }
 
 fn runtime_table_header() -> gpui::Div {
+    let c = palette();
     div()
         .flex()
         .flex_none()
@@ -1116,12 +1125,12 @@ fn runtime_table_header() -> gpui::Div {
         .gap_3()
         .px_4()
         .py_2()
-        .bg(rgb(BACKGROUND))
+        .bg(rgb(c.background))
         .border_b_1()
-        .border_color(rgb(BORDER_SUBTLE))
+        .border_color(rgb(c.border_subtle))
         .text_xs()
         .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(rgb(SUBTLE_TEXT))
+        .text_color(rgb(c.subtle_text))
         .child(div().flex_1().min_w_0().child("启动入口"))
         .child(div().w(ui_length(210.)).flex_none().child("监听端口"))
         .children(
@@ -1148,6 +1157,7 @@ fn metric_card_header(
     accent: u32,
     badge: String,
 ) -> gpui::Div {
+    let c = palette();
     div()
         .flex()
         .items_center()
@@ -1177,7 +1187,7 @@ fn metric_card_header(
                     div()
                         .text_xs()
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(c.muted))
                         .truncate()
                         .child(label),
                 ),
@@ -1188,11 +1198,11 @@ fn metric_card_header(
                 .px_1p5()
                 .py_0p5()
                 .rounded_sm()
-                .bg(rgb(BACKGROUND))
+                .bg(rgb(c.background))
                 .border_1()
-                .border_color(rgb(BORDER_SUBTLE))
+                .border_color(rgb(c.border_subtle))
                 .text_xs()
-                .text_color(rgb(SUBTLE_TEXT))
+                .text_color(rgb(c.subtle_text))
                 .whitespace_nowrap()
                 .child(badge),
         )
@@ -1206,6 +1216,7 @@ fn metric_card_single(
     value: String,
     detail: String,
 ) -> gpui::Div {
+    let c = palette();
     div()
         .flex_1()
         .min_w_0()
@@ -1214,23 +1225,23 @@ fn metric_card_single(
         .gap_2()
         .p_3p5()
         .rounded_lg()
-        .bg(rgb(SURFACE))
+        .bg(rgb(c.surface))
         .border_1()
-        .border_color(rgb(BORDER_SUBTLE))
+        .border_color(rgb(c.border_subtle))
         .child(metric_card_header(label, icon, accent, badge))
         .child(
             div()
                 .text_lg()
                 .line_height(ui_length(24.))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(if value == "—" { MUTED } else { TEXT }))
+                .text_color(rgb(if value == "—" { c.muted } else { c.text }))
                 .truncate()
                 .child(value),
         )
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(SUBTLE_TEXT))
+                .text_color(rgb(c.subtle_text))
                 .truncate()
                 .child(detail),
         )
@@ -1247,6 +1258,7 @@ fn metric_card_pair(
     second_tag: &'static str,
     detail: String,
 ) -> gpui::Div {
+    let c = palette();
     let body = match pair {
         Some((first, second)) => div()
             .h(ui_length(24.))
@@ -1260,17 +1272,17 @@ fn metric_card_pair(
                     .flex()
                     .items_baseline()
                     .gap_1()
-                    .child(div().text_xs().text_color(rgb(SUBTLE_TEXT)).child(first_tag))
+                    .child(div().text_xs().text_color(rgb(c.subtle_text)).child(first_tag))
                     .child(
                         div()
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(c.text))
                             .truncate()
                             .child(rate(first)),
                     ),
             )
-            .child(div().w(px(1.)).h(ui_length(16.)).bg(rgb(BORDER_SUBTLE)))
+            .child(div().w(px(1.)).h(ui_length(16.)).bg(rgb(c.border_subtle)))
             .child(
                 div()
                     .flex_1()
@@ -1278,12 +1290,12 @@ fn metric_card_pair(
                     .flex()
                     .items_baseline()
                     .gap_1()
-                    .child(div().text_xs().text_color(rgb(SUBTLE_TEXT)).child(second_tag))
+                    .child(div().text_xs().text_color(rgb(c.subtle_text)).child(second_tag))
                     .child(
                         div()
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(c.text))
                             .truncate()
                             .child(rate(second)),
                     ),
@@ -1294,7 +1306,7 @@ fn metric_card_pair(
             .items_center()
             .text_lg()
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(rgb(MUTED))
+            .text_color(rgb(c.muted))
             .child("—"),
     };
     div()
@@ -1305,15 +1317,15 @@ fn metric_card_pair(
         .gap_2()
         .p_3p5()
         .rounded_lg()
-        .bg(rgb(SURFACE))
+        .bg(rgb(c.surface))
         .border_1()
-        .border_color(rgb(BORDER_SUBTLE))
+        .border_color(rgb(c.border_subtle))
         .child(metric_card_header(label, icon, accent, badge))
         .child(body)
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(SUBTLE_TEXT))
+                .text_color(rgb(c.subtle_text))
                 .truncate()
                 .child(detail),
         )
@@ -1334,6 +1346,7 @@ fn render_instance(
     network: Option<(f64, f64)>,
     on_select: impl Fn(&str, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let c = palette();
     let (project_prefix, entry_name) = split_instance_name(&row.name);
     let entry_name = entry_name.to_owned();
     let project_prefix = project_prefix.map(str::to_owned);
@@ -1367,25 +1380,25 @@ fn render_instance(
                         .px_1p5()
                         .py_0p5()
                         .rounded_sm()
-                        .bg(rgb(BACKGROUND))
+                        .bg(rgb(c.background))
                         .border_1()
-                        .border_color(rgb(BORDER_SUBTLE))
+                        .border_color(rgb(c.border_subtle))
                         .text_size(ui_length(10.))
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(rgb(SUBTLE_TEXT))
+                        .text_color(rgb(c.subtle_text))
                         .child(port.protocol.to_uppercase()),
                 )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(c.text))
                         .truncate()
                         .child(address),
                 )
         }))
         .when(row.listeners.is_empty() && row.listeners_complete, |cell| {
-            cell.child(div().text_color(rgb(SUBTLE_TEXT)).child("无监听端口"))
+            cell.child(div().text_color(rgb(c.subtle_text)).child("无监听端口"))
         })
         .when(!row.listeners_complete, |cell| {
             let label = if row.listeners.is_empty() {
@@ -1393,7 +1406,7 @@ fn render_instance(
             } else {
                 "端口数据不完整"
             };
-            cell.child(div().text_color(rgb(SUBTLE_TEXT)).child(label))
+            cell.child(div().text_color(rgb(c.subtle_text)).child(label))
         });
 
     let config_id = row.config_id.clone();
@@ -1403,13 +1416,13 @@ fn render_instance(
     let status_color = status_indicator_color(&status);
     let active = is_active_status(&status);
     let cpu_color = match cpu {
-        Some(value) if value >= 80.0 => WARNING,
-        Some(_) => TEXT,
-        None => MUTED,
+        Some(value) if value >= 80.0 => c.warning,
+        Some(_) => c.text,
+        None => c.muted,
     };
     let cpu_cell = value_cell(72., percent(cpu), cpu_color);
     let mem_value = amount(memory);
-    let mem_color = if mem_value == "—" { MUTED } else { TEXT };
+    let mem_color = if mem_value == "—" { c.muted } else { c.text };
     let mem_cell = value_cell(88., mem_value, mem_color);
     let disk_cell = pair_cell(124., disk, "读", "写");
     let net_cell = pair_cell(124., network, "收", "发");
@@ -1457,7 +1470,7 @@ fn render_instance(
                     ))
                     .tab_index(0)
                     .when(show_focus, |el| {
-                        el.focus(|style| style.border_1().border_color(rgb(ACCENT)))
+                        el.focus(move |style| style.border_1().border_color(rgb(c.accent)))
                     })
                     .flex()
                     .items_start()
@@ -1466,9 +1479,9 @@ fn render_instance(
                     .py_3()
                     .text_xs()
                     .border_b_1()
-                    .border_color(rgb(BORDER_SUBTLE))
+                    .border_color(rgb(c.border_subtle))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(HOVER)))
+                    .hover(move |style| style.bg(rgb(c.hover)))
                     .active(|style| style.opacity(0.85))
                     .on_click(move |_, window, cx| on_select(&config_id, window, cx))
                     .child(
@@ -1490,7 +1503,7 @@ fn render_instance(
                                             .flex_1()
                                             .min_w_0()
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(TEXT))
+                                            .text_color(rgb(c.text))
                                             .truncate()
                                             .child(entry_name),
                                     )
@@ -1517,7 +1530,7 @@ fn render_instance(
                                                 div()
                                                     .flex_1()
                                                     .min_w_0()
-                                                    .text_color(rgb(SUBTLE_TEXT))
+                                                    .text_color(rgb(c.subtle_text))
                                                     .truncate()
                                                     .child(meta),
                                             )
@@ -1562,23 +1575,24 @@ fn pair_cell(width: f32, pair: Option<(f64, f64)>, first: &str, second: &str) ->
             .gap_1()
             .child(pair_row(first, a))
             .child(pair_row(second, b)),
-        None => value_cell(width, "—".into(), MUTED),
+        None => value_cell(width, "—".into(), palette().muted),
     }
 }
 
 fn pair_row(label: &str, value: f64) -> gpui::Div {
+    let c = palette();
     div()
         .flex()
         .items_center()
         .justify_end()
         .gap_1p5()
-        .child(div().text_color(rgb(SUBTLE_TEXT)).child(label.to_owned()))
+        .child(div().text_color(rgb(c.subtle_text)).child(label.to_owned()))
         .child(
             div()
                 .min_w(ui_length(68.))
                 .flex()
                 .justify_end()
-                .text_color(rgb(TEXT))
+                .text_color(rgb(c.text))
                 .child(rate(value)),
         )
 }

@@ -4,9 +4,9 @@ Quaker 的正式版本发布在 [izhimu/Quaker GitHub Releases](https://github.c
 
 ## 发布流程
 
-1. 在准备发行的提交中，把 `Cargo.toml` 和 `desktop/Cargo.toml` 的 `[package].version` 更新为同一个 `MAJOR.MINOR.PATCH`，并用 Cargo 更新对应的锁文件。提交两个清单及其锁文件。
+1. 在准备发行的提交中，把 `Cargo.toml` 和 `desktop/Cargo.toml` 的 `[package].version` 更新为同一个 `MAJOR.MINOR.PATCH`，并用 Cargo 更新对应的锁文件。在[更新日志](../CHANGELOG.md)中以二级标题记录版本、日期及用户可见的变化，并与版本文件一起提交。
 2. 在该提交上创建并推送同版本的 `vMAJOR.MINOR.PATCH` 标签。发布工作流会检查两个清单、锁文件和实际可执行文件的版本，在 Linux 检查四种包的可执行文件，在 macOS 挂载 DMG，在 Windows 安装并卸载 MSI 和 Setup.exe、解压 ZIP。MSI 和 DMG 还会使用包内的 CLI 验证服务启停、监听端口、日志及历史记录。
-3. 各平台都验证成功后，发布任务上传全部 13 个附件，生成发行说明，并将 Release 公开发布。GitHub 的 CLI 会先创建草稿、上传附件，再公开发行。[GitHub CLI 发布说明](https://cli.github.com/manual/gh_release_create)
+3. 各平台都验证成功后，发布任务上传全部 13 个附件，使用更新日志中对应版本的正文作为发行说明，并将 Release 公开发布。缺少对应版本说明时使用 GitHub 自动生成的说明。GitHub 的 CLI 会先创建草稿、上传附件，再公开发行。[GitHub CLI 发布说明](https://cli.github.com/manual/gh_release_create)
 
 本机按平台运行 `scripts/package-linux.sh`、`scripts/package-macos.sh` 或 `scripts/package-windows.ps1`，以版本标签作为参数。
 

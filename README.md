@@ -4,7 +4,7 @@
 
 Quaker 基于 **Rust** 与 **GPUI** 构建，通过 **桌面端 + 单文件 CLI + Skill**，让开发者与 AI 助手都能按源码路径定位同组前后端项目、启停服务并排查日志。
 
-[功能特性](#主要功能) · [支持的项目](#支持的项目) · [安装与运行](#安装与运行) · [AI 接入](#ai-接入) · [从源码开发](#从源码开发) · [路线图](#路线图)
+[0.1.4 更新日志](CHANGELOG.md) · [功能特性](#主要功能) · [支持的项目](#支持的项目) · [安装与运行](#安装与运行) · [AI 接入](#ai-接入) · [从源码开发](#从源码开发) · [路线图](#路线图)
 
 > [!NOTE]
 > Quaker 正在积极开发中。当前已支持 Maven（Java / Kotlin / Spring Boot）、Cargo 和 Node.js 前端脚本的发现、构建、启停、分层参数配置、运行看板、历史日志管理及 AI CLI 全流程控制；Gradle、JVM HotSwap 与自动热重启能力见[路线图](#路线图)。
@@ -22,9 +22,14 @@ Quaker 基于 **Rust** 与 **GPUI** 构建，通过 **桌面端 + 单文件 CLI 
 - **按次管理进程与分流日志**
   - 每次运行独立记录**构建输出（`build`）**、**标准输出（`stdout`）**与**标准错误（`stderr`）**，支持实时跟随开关与历史记录清理。
   - 同一 `quaker` 可执行文件同时提供桌面端、CLI 与按用户隔离的后台守护进程（Linux 使用 `systemd` 用户服务，macOS 使用 `launchd`，Windows 使用 Job Object）；关闭桌面窗口后，已启动的服务继续在后台运行。
+  - 在「日志级别」选择最低级别。例如选 `INFO` 可查看 INFO、WARN、ERROR 和 FATAL 及其堆栈。「全部」包含未标级别的输出。点击运行 ID 可复制标识，点击日志复制按钮可复制当前筛选结果。
+  - 长日志按可见行渲染。手动上翻可暂停跟随，点击「回到最新」继续跟随输出。
+- **运行环境检查与管理**
+  - 在「设置 → 运行环境」查看项目缺失的工具链、检测到的版本和路径，并安装或卸载支持托管的工具。命令行可运行 `quaker env check` 获取同类信息。
 - **实时运行看板与端口监控**
   - 标题栏一键打开运行看板，每 2 秒采样展示实例 CPU、常驻内存、磁盘 I/O 与本机网络吞吐，以及每个托管实例的 PID、进程数与 TCP/UDP 监听端口；点击实例可直接跳转至对应日志视图。
 - **外观定制与键盘工作流**
+  - 外观设置提供深色与浅色主题，可选择 Darcula、VS Code、GitHub、One Dark 或 Nord 风格。
   - 在「设置」中支持界面缩放（`75%–150%`）、界面与终端字体大小调节、等宽字体选择、日志自动刷新策略，以及「减弱界面动画」（支持 `QUAKER_REDUCE_MOTION=1` 强制开启）。
   - 全界面支持 `Tab` / `Shift+Tab`、`↑` / `↓`、`←` / `→`、`Enter` 与 `Esc` 键盘流和模态框焦点隔离。
 
@@ -65,8 +70,10 @@ Quaker 基于 **Rust** 与 **GPUI** 构建，通过 **桌面端 + 单文件 CLI 
 <summary>Maven 与前端运行环境说明</summary>
 
 - **Maven 启动参数**：可在「设置 → 全局启动参数 → Maven → JVM 参数」设置全局 JVM 参数，或在入口「启动参数」中按项目或入口覆盖；支持「批量粘贴」整段 JVM 选项。需要 `--add-opens` 时请在 JVM 参数中显式配置；默认 profile 为 `dev`，Spring Boot 的 `--server.port=8081` 等选项添加在「应用参数」中。
-- **Maven 工具链与 `maven.toml`**：优先使用聚合根的 `mvnw`（Windows 为 `mvnw.cmd`），其次使用 `PATH` 中的 Maven。如需指定 JDK、默认 profile 或环境变量，可在 `~/.config/quaker/maven.toml`（Linux 遵循 `XDG_CONFIG_HOME`；Windows 为 `%LOCALAPPDATA%\quaker\maven.toml`；macOS 为 `~/Library/Application Support/quaker/maven.toml`）的 `[global]` 或 `[programs."/模块绝对目录"]` 下配置 `java_home`、`profile` 与 `env`。
-- **前端工具链**：请先在项目中安装依赖，并确保项目使用的 Node.js 与包管理器（npm / pnpm / Yarn）位于 Quaker 后台的 `PATH` 中。
+- **Maven 与 Kotlin 构建设置**。打开「设置 → 运行环境 → Maven 与 Kotlin 构建」，在「应用范围」选择全局默认或已导入的 Maven 模块。构建工具可选「自动（优先 Wrapper）」或「mvnd」，后者使用 `mvnd -T1`。Kotlin 增量编译和 Kotlin 编译守护进程均可选择「跟随项目」「开启」或「关闭」。模块还可逐项选择「继承全局」。点击即保存，下次通过 Quaker 启动时生效。
+- **JDK、Profile 与环境变量**。展开同一卡片中的「配置 JDK、Profile 与环境变量」，即可设置 JDK 目录、默认 Spring profile，以及添加、修改或移除环境变量。模块按变量名覆盖全局值，移除模块设置后会重新继承。已有环境变量仅显示名称。设置与 `maven.toml` 共用，项目 POM 保持原样。
+- **安装 mvnd**。在同一页的「各语言与工具链环境」选择「全部」，打开 Apache Maven Daemon 的检测开关，点击「安装」。Quaker 根据平台下载发行包、校验 SHA-512 并登记托管路径。已安装的托管版本可在该卡片卸载。[官方发行包](https://maven.apache.org/download.cgi)
+- **前端工具链**。先在项目中安装依赖，再通过「设置 → 运行环境」检查 Node.js 与项目使用的包管理器。可按配置优先使用系统工具或 Quaker 托管工具。
 
 </details>
 
@@ -82,6 +89,7 @@ Quaker 基于 **Rust** 与 **GPUI** 构建，通过 **桌面端 + 单文件 CLI 
 
 ### 桌面托盘与软件更新
 
+- **重启后台**。在「软件设置 → 后台与诊断」点击「重启后台」。桌面会连接到新后台并刷新项目列表。后台正在构建或安装工具链时可在操作结束后重试。Windows 上需先停止运行中的项目。
 - **后台与托盘**：关闭主窗口后后台服务与已启动项目继续运行。Windows 和 macOS 可最小化到任务栏或 Dock；Linux 在支持 `StatusNotifierItem` 的桌面环境下可收起到系统托盘，勾选「本次不再提醒」将记住当前会话偏好。
 - **桌面入门**：点击「打开项目」选择受信任的目录，或通过左侧「＋」菜单扫描父目录自动建组、多选管理项目成员。
 - **检查更新**：在「设置 → 软件更新」点击「检查更新」。Linux 的 tar.gz、AppImage、DEB 和 RPM 发行包从 0.1.2 起均支持应用内升级。发现新版后，点击「下载并安装」确认，Quaker 会下载匹配的附件、校验大小和 SHA-256 并安装。DEB 和 RPM 会请求系统授权。成功后点击「立即重启」打开新版。
@@ -103,6 +111,7 @@ quaker check          # 检查本机后台连接与已登记项目数
 | 能力分类 | 常用命令 | 说明 |
 | --- | --- | --- |
 | **项目与组查询** | `resolve-path`、`groups`、`group-projects`、`projects`、`list` | 按源码路径定位所属项目与同组前后端入口 |
+| **运行环境** | `env check`、`env install`、`env status`、`env cancel`、`env uninstall` | 检查缺失工具链，管理安装任务与托管版本 |
 | **运行态监控** | `dashboard`、`status <config-id>` | 获取托管实例状态、PID、监听端口及资源占用 |
 | **启停与重启** | `start`、`stop`、`restart` | 构建并启停指定配置（`stop` / `restart` 支持传入 `run_id`） |
 | **日志与历史** | `runs <config-id>`、`logs <run-id> [--stream build\|stdout\|stderr]`、`delete-run` | 排查构建或运行时日志，清理已结束运行记录 |

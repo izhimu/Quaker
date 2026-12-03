@@ -62,6 +62,7 @@ icon_assets!(
     "copy.svg",
     "expand-all.svg",
     "folder.svg",
+    "follow.svg",
     "history.svg",
     "layers.svg",
     "more.svg",

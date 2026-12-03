@@ -39,6 +39,20 @@ pub struct Config {
     pub manifest: String,
 }
 
+pub struct ProjectPrereqs {
+    pub project_id: String,
+    pub kind: String,
+    pub root: String,
+    pub package: String,
+    pub manifest: String,
+}
+
+impl ProjectPrereqs {
+    pub fn module_dir(&self) -> &Path {
+        Path::new(&self.manifest).parent().unwrap_or(Path::new(&self.root))
+    }
+}
+
 pub struct Store(Mutex<Connection>);
 
 impl ArgumentKind {
@@ -155,6 +169,32 @@ impl Store {
         }
         tx.commit()?;
         Ok((ids, group))
+    }
+
+    pub fn maven_module(&self, id: &str) -> Result<std::path::PathBuf> {
+        let db = self.0.lock().unwrap();
+        let path: String = db.query_row(
+            "SELECT path FROM projects WHERE id=? AND kind='maven'", [id], |row| row.get(0),
+        ).optional()?.ok_or_else(|| Fault("NOT_FOUND", "Maven 模块不存在".into()))?;
+        Ok(path.into())
+    }
+
+    pub fn project_prereqs(&self) -> Result<Vec<ProjectPrereqs>> {
+        let db = self.0.lock().unwrap();
+        let mut query = db.prepare(
+            "SELECT DISTINCT c.project_id, p.kind, c.root, c.package, c.manifest
+             FROM configs c JOIN projects p ON p.id = c.project_id
+             ORDER BY c.manifest, c.root, c.package",
+        )?;
+        Ok(query.query_map([], |row| {
+            Ok(ProjectPrereqs {
+                project_id: row.get(0)?,
+                kind: row.get(1)?,
+                root: row.get(2)?,
+                package: row.get(3)?,
+                manifest: row.get(4)?,
+            })
+        })?.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn ids(&self) -> Result<Vec<String>> {
@@ -370,10 +410,10 @@ fn register(
 
 #[derive(Serialize)]
 pub struct Project {
-    id: String,
-    path: String,
-    name: String,
-    kind: String,
+    pub id: String,
+    pub path: String,
+    pub name: String,
+    pub kind: String,
     targets: Vec<Entry>,
 }
 

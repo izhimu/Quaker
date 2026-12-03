@@ -47,6 +47,7 @@ pub const HELP: &str = concat!(
     "  type-configure <kind> [--jvm] (--inherit | --empty | -- [arg...])\n",
     "                                Configure or reset type-level arguments\n",
     "  check                         Check the local backend connection\n",
+    "  env <subcommand>              Check, toggle, and install runtime environments\n",
     "  skill [status|install|update] Print SKILL.md, or check/install/update ~/.agents/skills/quaker",
 );
 
@@ -227,7 +228,7 @@ pub fn dispatch(args: &[OsString]) -> Option<Result<()>> {
         | "status" | "start" | "stop" | "restart" | "runs" | "logs" | "delete-run" | "import"
         | "scan-group" | "create-group" | "add-to-group" | "remove-from-group" | "configure"
         | "project-settings" | "project-configure" | "type-settings" | "type-configure"
-        | "check" | "skill" => Some(run(command, &args[1..])),
+        | "check" | "env" | "skill" => Some(run(command, &args[1..])),
         _ => None,
     }
 }
@@ -520,6 +521,7 @@ fn run(command: &str, args: &[OsString]) -> Result<()> {
                 registered_projects: projects.len(),
             })?
         }
+        ("env", rest) => run_env_command(rest)?,
         ("skill", []) => {
             io::stdout().lock().write_all(SKILL.as_bytes())?;
             return Ok(());
@@ -541,8 +543,123 @@ fn run(command: &str, args: &[OsString]) -> Result<()> {
 fn timeout_for(method: &str) -> Duration {
     match method {
         "start" => Duration::from_secs(300),
-        "stop" | "import" | "scan_group" => Duration::from_secs(30),
+        "stop" | "import" | "scan_group" | "env_check" | "env_uninstall" => Duration::from_secs(30),
         _ => Duration::from_secs(15),
+    }
+}
+
+fn run_env_command(args: &[OsString]) -> Result<Value> {
+    let sub = args
+        .first()
+        .and_then(|a| a.to_str())
+        .context("INVALID: 用法: quaker env <check|toggle|preflight|policy|mirror|install|status|cancel|uninstall>")?;
+    let rest = &args[1..];
+    match (sub, rest) {
+        ("check", []) => lookup("env_check", &json!({ "refresh": false })),
+        ("check", [flag]) if flag == "--refresh" => {
+            lookup("env_check", &json!({ "refresh": true }))
+        }
+        ("toggle", [env_id, state]) => {
+            let enabled = match state.to_str() {
+                Some("on" | "true") => true,
+                Some("off" | "false") => false,
+                _ => bail!("INVALID: 开关状态仅支持 on 或 off"),
+            };
+            lookup(
+                "env_configure",
+                &json!({ "toggle_env": [utf8_arg(env_id, "env_id")?, enabled] }),
+            )
+        }
+        ("preflight", [state]) => {
+            let enabled = match state.to_str() {
+                Some("on" | "true") => true,
+                Some("off" | "false") => false,
+                _ => bail!("INVALID: 开关状态仅支持 on 或 off"),
+            };
+            lookup("env_configure", &json!({ "auto_preflight_check": enabled }))
+        }
+        ("policy", [policy]) => {
+            let p = utf8_arg(policy, "policy")?;
+            ensure!(
+                matches!(p, "system_first" | "managed_first"),
+                "INVALID: policy 仅支持 system_first 或 managed_first"
+            );
+            lookup("env_configure", &json!({ "policy": p }))
+        }
+        ("mirror", [preset]) => {
+            let m = utf8_arg(preset, "mirror")?;
+            ensure!(
+                matches!(m, "official" | "cn"),
+                "INVALID: 不带 URL 时 mirror 仅支持 official 或 cn"
+            );
+            lookup("env_configure", &json!({ "mirror": m }))
+        }
+        ("mirror", [preset, url]) if preset == "custom" => lookup(
+            "env_configure",
+            &json!({ "mirror": "custom", "custom_mirror_url": utf8_arg(url, "url")? }),
+        ),
+        ("install", [env_id, tail @ ..]) => {
+            let env_id = utf8_arg(env_id, "env_id")?;
+            let mut version: Option<String> = None;
+            let mut include_deps = false;
+            let mut async_mode = false;
+            let mut idx = 0;
+            while idx < tail.len() {
+                let flag = tail[idx].to_str().context("INVALID: 参数必须是有效的 UTF-8")?;
+                if flag == "--with-deps" {
+                    include_deps = true;
+                } else if flag == "--async" {
+                    async_mode = true;
+                } else if flag == "--version" {
+                    idx += 1;
+                    let v = tail.get(idx).context("INVALID: --version 缺少参数值")?;
+                    version = Some(utf8_arg(v, "version")?.to_owned());
+                } else {
+                    bail!("INVALID: 未知选项 {flag}");
+                }
+                idx += 1;
+            }
+            let job = lookup(
+                "env_install",
+                &json!({ "env_id": env_id, "version": version, "include_deps": include_deps }),
+            )?;
+            if async_mode {
+                return Ok(job);
+            }
+            let job_id = job["job_id"]
+                .as_str()
+                .context("后台未返回 job_id")?
+                .to_owned();
+            loop {
+                let list = lookup("env_install_status", &json!({ "job_id": job_id }))?;
+                let latest = list
+                    .as_array()
+                    .and_then(|items| items.first())
+                    .cloned()
+                    .context("无法查询安装任务状态")?;
+                match latest["phase"].as_str() {
+                    Some("done") => return Ok(latest),
+                    Some("failed" | "cancelled") => {
+                        bail!(
+                            "BUILD_FAILED: {}",
+                            latest["message"].as_str().unwrap_or("环境安装失败")
+                        );
+                    }
+                    _ => std::thread::sleep(Duration::from_millis(250)),
+                }
+            }
+        }
+        ("status", []) => lookup("env_install_status", &json!({})),
+        ("status", [job_id]) => {
+            lookup("env_install_status", &json!({ "job_id": utf8_arg(job_id, "job_id")? }))
+        }
+        ("cancel", [job_id]) => {
+            lookup("env_cancel_install", &json!({ "job_id": utf8_arg(job_id, "job_id")? }))
+        }
+        ("uninstall", [env_id]) => {
+            lookup("env_uninstall", &json!({ "env_id": utf8_arg(env_id, "env_id")? }))
+        }
+        _ => bail!("参数无效，请使用 --help"),
     }
 }
 

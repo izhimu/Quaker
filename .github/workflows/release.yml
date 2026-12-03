@@ -203,6 +203,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: quaker-*
@@ -222,5 +225,9 @@ jobs:
           done
           packages+=("dist/quaker_${version}_amd64.deb" "dist/quaker_${version}_arm64.deb")
           for file in "${packages[@]}"; do test -s "$file"; done
+          notes_file="$RUNNER_TEMP/quaker-release-notes.md"
+          awk -v version="$version" '/^## / { if (active) exit; active = ($2 == version); next } active' CHANGELOG.md > "$notes_file"
+          notes=(--generate-notes)
+          if grep -q '[^[:space:]]' "$notes_file"; then notes=(--notes-file "$notes_file"); fi
           gh release create "$RELEASE_TAG" "${packages[@]}" \
-            --verify-tag --generate-notes --title "Quaker $version"
+            --verify-tag "${notes[@]}" --title "Quaker $version"

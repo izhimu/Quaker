@@ -7,6 +7,8 @@
 | method | params 字段 | 成功时的 data |
 | --- | --- | --- |
 | list | 无 | Config 数组 |
+| env_preflight | 无 | 自动预检开启时返回含环境快照的 snapshot 字段。关闭时该字段为 null，后台跳过探测。 |
+| env_check | refresh: bool（可省略） | 手动请求环境快照，传 true 重新探测。 |
 | runtime_dashboard | 无 | {instances, interfaces, disks, sampled_at}，包含托管实例、本机网络接口和磁盘的采样数据 |
 | import | path: string，用户选定的受信任目录（绝对路径） | 本次发现或复用的 Config 数组，每个主类、bin 或启动脚本一份；项目可独立存在 |
 | configure | config_id: string，args: string[] 或 null | 修改后的 Config，参数逐项传递到下一次启动 |
@@ -18,6 +20,12 @@
 | logs | run_id: string，stream: stdout 或 stderr 或 build | {"text":string,"truncated":bool}，最近 64 KiB |
 
 批量删除使用同一个入口下由 `runs` 返回的 `Run.id`。数组至少包含一个 ID，空白 ID 和无效路径分量返回 `INVALID`。重复 ID 只计一次，已不存在的 ID 计零。只有 `exited`、`failed` 可删。入口正在执行互斥操作或选中了活动记录时返回 `BUSY`，入口不存在或选中其他入口的记录时返回 `NOT_FOUND`。整批在一个事务中提交，成功后客户端用原 `config_id` 再次调用 `runs` 刷新列表。
+
+`env_cancel_install` 接收 `job_id`。取消成功受理后，通过 `env_install_status` 查询最终状态。安装器切换已验证的工具链目录或开始执行 rustup-init 后，取消请求返回 `BUSY`，客户端可继续查询该任务。
+
+## 后台重启
+
+`prepare_daemon_restart` 接收空参数。后台在关闭监听并释放状态库锁后返回 `{"pid": 原进程号}`。客户端通过原有的按需启动流程重新连接，再调用 `daemon_info`（空参数）获取新后台的 `pid`。有请求正在执行、工具链正在安装，或 Windows 后台仍管理着活动作业时，重启请求返回 `BUSY`，可在操作结束后重试。
 
 ## 项目组和源码目录
 

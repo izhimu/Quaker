@@ -1,8 +1,11 @@
+mod adapter;
 mod cargo;
 mod catalog;
 pub mod cli;
+pub mod env;
 pub mod launcher;
 mod maven;
+pub use maven::{BuildChange, BuildPreferences, BuildPreferencesView, KotlinMode, Runner};
 pub mod mcp;
 mod node;
 pub mod platform;
@@ -22,7 +25,7 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock, mpsc},
     time::Duration,
 };
 use store::{Config, Run, Store};
@@ -75,8 +78,11 @@ pub enum ArgumentKind {
 
 impl ArgumentKind {
     fn check_project_kind(self, kind: &str) -> Result<()> {
+        let supports_jvm = adapter::AdapterRegistry::builtin()
+            .get(kind)
+            .is_some_and(|a| a.metadata().supports_jvm_args);
         ensure!(
-            self != Self::Jvm || kind == "maven",
+            self != Self::Jvm || supports_jvm,
             invalid("JVM 参数仅支持 Maven 项目")
         );
         Ok(())
@@ -174,9 +180,41 @@ struct ByType {
     argument_kind: ArgumentKind,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvCheckParams {
+    #[serde(default)]
+    refresh: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvInstallParams {
+    env_id: String,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    include_deps: bool,
+}
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvInstallStatusParams {
+    #[serde(default)]
+    job_id: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvByJobParams {
+    job_id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvByIdParams {
+    env_id: String,
+}
+
 fn validate_kind(kind: &str) -> Result<()> {
     ensure!(
-        matches!(kind, "cargo" | "node" | "maven"),
+        adapter::AdapterRegistry::builtin().get(kind).is_some(),
         invalid("未知项目类型")
     );
     Ok(())
@@ -210,6 +248,10 @@ struct Backend {
     pending_log_deletions: PathBuf,
     busy: Mutex<HashSet<String>>,
     cpu_history: Mutex<runtime::CpuHistory>,
+    adapters: adapter::AdapterRegistry,
+    env_mgr: env::EnvManager,
+    // Taking the sender closes admission to new requests.
+    restart_reply: RwLock<Option<mpsc::Sender<UnixStream>>>,
 }
 struct Reservation<'a> {
     backend: &'a Backend,
@@ -329,14 +371,21 @@ impl Backend {
             for stream in ["build", "stdout", "stderr"] {
                 File::create(dir.join(stream))?;
             }
-            let result = match cfg.kind.as_str() {
-                "node" => return node::command(&cfg).map_err(|e| invalid(e).into()),
-                "maven" => maven::build(&cfg, &dir),
-                "cargo" => cargo::build(&cfg, &dir.join("build"))
-                    .and_then(|exe| service::Launch::module(&cfg, exe, Vec::new())),
-                kind => return Err(invalid(format!("未知启动类型 {kind}")).into()),
-            };
-            result.map_err(|e| Fault("BUILD_FAILED", format!("{e:#}")).into())
+            let adapter = self
+                .adapters
+                .get(&cfg.kind)
+                .ok_or_else(|| invalid(format!("未知启动类型 {}", cfg.kind)))?;
+            let resolver = env::EnvResolver::load()?;
+            let result = adapter.prepare_launch(&cfg, &dir, &resolver);
+            result.map_err(|e| {
+                if e.is::<Fault>() {
+                    e
+                } else if adapter.metadata().has_build_step {
+                    Fault("BUILD_FAILED", format!("{e:#}")).into()
+                } else {
+                    invalid(e).into()
+                }
+            })
         })();
         let plan = match prepared {
             Ok(p) => p,
@@ -448,11 +497,12 @@ impl Backend {
     }
 
     fn handle(&self, req: Request) -> Result<Value> {
-        if req.version != 1 {
-            return Err(invalid("不支持的协议版本").into());
-        }
         let p = req.params;
         Ok(match req.method.as_str() {
+            "daemon_info" => {
+                let _: Empty = decode(p)?;
+                json!({"pid": std::process::id()})
+            }
             "list" => {
                 let _: Empty = decode(p)?;
                 let mut configs = Vec::new();
@@ -469,7 +519,9 @@ impl Backend {
                 let input: Import = decode(p)?;
                 let root = catalog::directory(&input.path).map_err(invalid)?;
                 let recursive = req.method == "scan_group";
-                let found = catalog::discover(&root, recursive).map_err(invalid)?;
+                let resolver = env::EnvResolver::load()?;
+                let found = catalog::discover(&root, recursive, &self.adapters, &resolver)
+                    .map_err(|e| if e.is::<Fault>() { e } else { invalid(e).into() })?;
                 if recursive && found.targets.is_empty() {
                     let detail = found
                         .warnings
@@ -605,6 +657,67 @@ impl Backend {
                 .context("日志文件不可用")?;
                 tail(file)?
             }
+            "maven_build_settings" | "maven_build_configure" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Params {
+                    project_id: Option<String>,
+                    change: Option<BuildChange>,
+                }
+                let input: Params = decode(p)?;
+                let module = input.project_id.as_deref().map(|id| self.db.maven_module(id)).transpose()?;
+                let view = if req.method == "maven_build_configure" {
+                    let change = input.change.ok_or_else(|| invalid("缺少构建设置"))?;
+                    let view = maven::update_preferences(module.as_deref(), change)?;
+                    self.env_mgr.invalidate_cache();
+                    view
+                } else {
+                    ensure!(input.change.is_none(), invalid("读取构建设置时不能提交修改"));
+                    maven::MavenSettings::load()?.view(module.as_deref())
+                };
+                json!(view)
+            }
+            "env_preflight" => {
+                let _: Empty = decode(p)?;
+                let snapshot = if env::EnvConfig::load()?.auto_preflight_check {
+                    Some(self.env_mgr.check(&self.db, &self.adapters, false)?)
+                } else {
+                    None
+                };
+                json!({ "snapshot": snapshot })
+            }
+            "env_check" => {
+                let input: EnvCheckParams = decode(p)?;
+                json!(self.env_mgr.check(&self.db, &self.adapters, input.refresh)?)
+            }
+            "env_configure" => {
+                let patch: env::EnvConfigPatch = decode(p)?;
+                json!(self.env_mgr.configure(patch)?)
+            }
+            "env_install" => {
+                let input: EnvInstallParams = decode(p)?;
+                json!(
+                    self.env_mgr
+                        .start_install(&input.env_id, input.version, input.include_deps)?
+                )
+            }
+            "env_install_status" => {
+                let input: EnvInstallStatusParams = decode(p)?;
+                json!(self.env_mgr.install_status(input.job_id.as_deref()))
+            }
+            "env_cancel_install" => {
+                let input: EnvByJobParams = decode(p)?;
+                json!(self.env_mgr.cancel_install(&input.job_id)?)
+            }
+            "env_uninstall" => {
+                let input: EnvByIdParams = decode(p)?;
+                let mut configs = Vec::new();
+                for id in self.db.ids()? {
+                    configs.push(self.view(&id)?);
+                }
+                self.env_mgr.uninstall(&input.env_id, &configs)?;
+                json!({ "env_id": input.env_id, "removed": true })
+            }
             _ => return Err(invalid("未知方法").into()),
         })
     }
@@ -641,27 +754,87 @@ fn tail(mut file: File) -> Result<Value> {
     Ok(json!({"text":String::from_utf8_lossy(&bytes),"truncated":start>0}))
 }
 
-fn serve(backend: &Backend, mut stream: UnixStream) -> Result<()> {
+fn read_request(stream: &UnixStream) -> Result<Request> {
     const LIMIT: u64 = 256 * 1024;
+    let mut input = Vec::new();
+    BufReader::new(stream)
+        .take(LIMIT + 1)
+        .read_until(b'\n', &mut input)?;
+    ensure!(
+        input.len() as u64 <= LIMIT && input.ends_with(b"\n"),
+        invalid("请求过大或缺少换行")
+    );
+    let req: Request = serde_json::from_slice(&input).map_err(invalid)?;
+    ensure!(req.version == 1, invalid("不支持的协议版本"));
+    Ok(req)
+}
+
+fn prepare_restart(backend: &Backend, stream: &UnixStream, params: Value) -> Result<()> {
+    let _: Empty = decode(params)?;
+    let mut sender = backend
+        .restart_reply
+        .try_write()
+        .map_err(|_| Fault("BUSY", "后台正在处理请求，请稍后重试".into()))?;
+    ensure!(sender.is_some(), Fault("BUSY", "后台正在重启".into()));
+    ensure!(
+        backend
+            .env_mgr
+            .install_status(None)
+            .iter()
+            .all(|job| job.phase.is_terminal()),
+        Fault("BUSY", "运行环境正在安装，请等待安装结束后重启后台".into())
+    );
+    // Windows Job Objects are terminated when the daemon closes their handles.
+    #[cfg(windows)]
+    for id in backend.db.active_config_ids()? {
+        ensure!(
+            backend.refresh(&id)?.current_run.is_none(),
+            Fault("BUSY", "请先停止运行中的项目，再重启 Windows 后台".into())
+        );
+    }
+    let socket = platform::socket_path()?;
+    let reply = stream.try_clone()?;
+    sender
+        .take()
+        .unwrap()
+        .send(reply)
+        .context("后台监听已结束")?;
+    // Wake an idle accept. If another connection already woke it, the listener
+    // may have closed by now. The listener owns the acknowledgement in either case.
+    let _ = UnixStream::connect(socket);
+    Ok(())
+}
+
+fn serve(backend: &Backend, mut stream: UnixStream) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-    let result = (|| -> Result<Value> {
-        let mut input = Vec::new();
-        BufReader::new(&stream)
-            .take(LIMIT + 1)
-            .read_until(b'\n', &mut input)?;
-        if input.len() as u64 > LIMIT || !input.ends_with(b"\n") {
-            return Err(invalid("请求过大或缺少换行").into());
-        }
-        backend.handle(serde_json::from_slice(&input).map_err(invalid)?)
-    })();
+    let req = match read_request(&stream) {
+        Ok(req) => req,
+        Err(error) => return write_reply(&mut stream, Err(error)),
+    };
+    if req.method == "prepare_daemon_restart" {
+        return match prepare_restart(backend, &stream, req.params) {
+            Ok(()) => Ok(()), // The listener replies once it has released both locks.
+            Err(error) => write_reply(&mut stream, Err(error)),
+        };
+    }
+    let sender = backend.restart_reply.read().unwrap();
+    let result = if sender.is_none() {
+        Err(Fault("BUSY", "后台正在重启".into()).into())
+    } else {
+        backend.handle(req)
+    };
+    write_reply(&mut stream, result)
+}
+
+fn write_reply(stream: &mut UnixStream, result: Result<Value>) -> Result<()> {
     let reply = match result {
         Ok(data) => json!({"ok":true,"data":data}),
         Err(e) => {
             json!({"ok":false,"error":{"code":e.downcast_ref::<Fault>().map_or("INTERNAL",|f|f.0),"message":format!("{e:#}")}})
         }
     };
-    serde_json::to_writer(&mut stream, &reply)?;
+    serde_json::to_writer(&mut *stream, &reply)?;
     stream.write_all(b"\n")?;
     Ok(())
 }
@@ -711,12 +884,16 @@ pub fn run() -> Result<()> {
     private_dir(&runs)?;
     let pending_log_deletions = state.join("pending-run-deletions");
     private_dir(&pending_log_deletions)?;
+    let (restart_tx, restart_rx) = mpsc::channel();
     let backend = Arc::new(Backend {
         db: Store::open(&state.join("state.db"))?,
         runs,
         pending_log_deletions,
         busy: Mutex::default(),
         cpu_history: Mutex::default(),
+        adapters: adapter::AdapterRegistry::builtin(),
+        env_mgr: env::EnvManager::default(),
+        restart_reply: RwLock::new(Some(restart_tx)),
     });
     if let Err(error) = backend.recover_log_deletions() {
         eprintln!("恢复运行日志删除失败：{error:#}");
@@ -734,14 +911,20 @@ pub fn run() -> Result<()> {
         socket.display(),
         std::process::id()
     );
-    for stream in listener.incoming() {
-        let stream = stream?;
+    let mut reply = loop {
+        let (stream, _) = listener.accept()?;
+        if let Ok(reply) = restart_rx.try_recv() {
+            break reply;
+        }
         let backend = backend.clone();
         std::thread::spawn(move || {
             if let Err(e) = serve(&backend, stream) {
                 eprintln!("IPC: {e:#}");
             }
         });
-    }
-    Ok(())
+    };
+    drop(state_lock);
+    drop(lock);
+    drop(listener);
+    write_reply(&mut reply, Ok(json!({"pid": std::process::id()})))
 }

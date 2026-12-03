@@ -11,7 +11,7 @@ use crate::{
     components::svg_icon,
     input::{InputChanged, TextInput},
     motion::is_keyboard_focus_visible,
-    theme::{ACCENT, BORDER, HOVER, MUTED, PANEL, SELECTION, SURFACE, TEXT, ui_length},
+    theme::{palette, ui_length},
 };
 
 // GPUI 0.2.2 also returns these fallback names when they are unavailable.
@@ -176,6 +176,7 @@ impl QuakerApp {
     }
 
     pub(super) fn render_terminal_font_picker(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let c = palette();
         let picker = &self.terminal_font_picker;
         let trigger_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let menu = picker
@@ -212,13 +213,13 @@ impl QuakerApp {
                             .px_2p5()
                             .rounded_md()
                             .border_1()
-                            .border_color(rgb(BORDER))
-                            .bg(rgb(PANEL))
+                            .border_color(rgb(c.border))
+                            .bg(rgb(c.panel))
                             .text_xs()
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgb(HOVER)))
+                            .hover(move |style| style.bg(rgb(c.hover)))
                             .when(is_keyboard_focus_visible(cx) || picker.open, |trigger| {
-                                trigger.focus(|style| style.border_color(rgb(ACCENT)))
+                                trigger.focus(move |style| style.border_color(rgb(c.accent)))
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_terminal_font_picker(window, cx);
@@ -233,7 +234,7 @@ impl QuakerApp {
                                 }
                             }))
                             .child(div().min_w_0().truncate().child(label))
-                            .child(svg_icon("icons/chevron-down.svg", 13., MUTED)),
+                            .child(svg_icon("icons/chevron-down.svg", 13., c.muted)),
                     )
                     .when_some(menu, |field, menu| {
                         field.child(
@@ -253,6 +254,7 @@ impl QuakerApp {
         trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let c = palette();
         let picker = &self.terminal_font_picker;
         let choices = picker.options(cx);
         let active_index = picker.active_index;
@@ -282,14 +284,14 @@ impl QuakerApp {
                         .gap_2()
                         .rounded_md()
                         .text_xs()
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(c.text))
                         .cursor_pointer()
-                        .when(index == active_index, |row| row.bg(rgb(SELECTION)))
-                        .hover(|style| style.bg(rgb(HOVER)))
+                        .when(index == active_index, |row| row.bg(rgb(c.selection)))
+                        .hover(move |style| style.bg(rgb(c.hover)))
                         .on_click(move |_, window, cx| on_select(&choice, window, cx))
                         .child(div().min_w_0().truncate().child(title))
                         .when(checked, |row| {
-                            row.child(svg_icon("icons/check.svg", 12., ACCENT))
+                            row.child(svg_icon("icons/check.svg", 12., c.accent))
                         })
                 })
                 .collect()
@@ -306,8 +308,8 @@ impl QuakerApp {
             .flex_col()
             .rounded_md()
             .border_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(SURFACE))
+            .border_color(rgb(c.border))
+            .bg(rgb(c.surface))
             .shadow_lg()
             .on_mouse_down_out(cx.listener(
                 move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -325,7 +327,7 @@ impl QuakerApp {
                         .px_2()
                         .py_1()
                         .text_xs()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(c.muted))
                         .child("没有匹配的字体"),
                 )
             })

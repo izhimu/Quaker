@@ -1,4 +1,95 @@
 use super::*;
+use crate::theme::ThemeId;
+
+// Flatten row-local spans only for assertions against the full source.
+fn parse(text: &str) -> (Vec<Highlight>, Vec<Link>) {
+    let mut source = SourceLines::default();
+    source.replace(text.to_owned().into());
+    let view = source.project(LogLevelFilter::All);
+    let mut highlights = Vec::new();
+    let mut links = Vec::new();
+    for row in &view.rows {
+        for (range, kind) in &row.line.highlights {
+            highlights.push((row.start + range.start..row.start + range.end, *kind));
+        }
+        for link in &row.line.links {
+            links.push(Link {
+                range: row.start + link.range.start..row.start + link.range.end,
+                url: link.url.clone(),
+            });
+        }
+    }
+    (highlights, links)
+}
+
+#[test]
+fn filters_levels_and_keeps_exception_details_and_unclassified_output() {
+    let raw = concat!(
+        "compiling app\n",
+        "[wArNiNg] retry\r\n",
+        "2026-12-03T10:11:12Z \x1b[31mERROR\x1b[0m 请求失败\n",
+        "java.lang.IllegalStateException: offline\n",
+        "\tat demo.Main.run(Main.java:7)\n",
+        "Caused by: java.io.IOException\n",
+        "  More details at https://example.test/error\n",
+        "2026-12-03 10:12:00 message mentions ERROR\n",
+        "[INFO] ready\n",
+        "FATAL exit",
+    );
+    let source = SharedString::from(strip_ansi_sgr(raw).into_owned());
+    let errors = LogLevelFilter::Error.visible_text(&source);
+    assert_eq!(
+        errors.as_ref(),
+        concat!(
+            "2026-12-03T10:11:12Z ERROR 请求失败\n",
+            "java.lang.IllegalStateException: offline\n",
+            "\tat demo.Main.run(Main.java:7)\n",
+            "Caused by: java.io.IOException\n",
+            "  More details at https://example.test/error\n",
+            "FATAL exit",
+        )
+    );
+    let (_, links) = parse(&errors);
+    assert_eq!(
+        &errors[links[0].range.clone()],
+        "https://example.test/error"
+    );
+    assert_eq!(LogLevelFilter::All.visible_text(&source), source);
+}
+
+#[test]
+fn includes_every_level_at_or_above_the_selected_minimum() {
+    let output = "plain\nTRACE t\nDEBUG d\nINFO i\n[wArNiNg] w\nERROR e\nFATAL f\n";
+    let source = SharedString::from(output);
+    for (minimum, first_line) in [
+        (LogLevelFilter::All, "plain"),
+        (LogLevelFilter::Trace, "TRACE"),
+        (LogLevelFilter::Debug, "DEBUG"),
+        (LogLevelFilter::Info, "INFO"),
+        (LogLevelFilter::Warn, "[wArNiNg]"),
+        (LogLevelFilter::Error, "ERROR"),
+        (LogLevelFilter::Fatal, "FATAL"),
+    ] {
+        assert_eq!(
+            minimum.visible_text(&source).as_ref(),
+            &output[output.find(first_line).unwrap()..],
+            "{minimum:?}"
+        );
+    }
+}
+
+#[test]
+fn applies_selected_level_to_partial_lines_and_replacement_tails() {
+    let filter = LogLevelFilter::Warn;
+    for (tail, expected) in [
+        ("[DEBUG] old\n[ERR", ""),
+        ("[DEBUG] old\n[ERROR] 新", "[ERROR] 新"),
+        ("[ERROR] 新内容\n[INFO] done", "[ERROR] 新内容\n"),
+        ("artial\n[DEBUG] only", ""),
+    ] {
+        assert_eq!(filter.visible_text(&tail.into()).as_ref(), expected);
+    }
+}
 
 #[test]
 fn highlights_log_prefixes_after_removing_color_codes() {
@@ -12,19 +103,20 @@ fn highlights_log_prefixes_after_removing_color_codes() {
     );
     let text = strip_ansi_sgr(raw);
     let (highlights, links) = parse(&text);
+    let palette = ThemeId::DefaultDark.palette();
     let tokens: Vec<_> = highlights
         .iter()
-        .map(|(range, style)| (&text[range.clone()], style.color))
+        .map(|(range, kind)| (&text[range.clone()], kind.style(palette).color))
         .collect();
     assert_eq!(
         tokens,
         [
-            ("2026-11-28 16:37:41.123", Some(rgb(MUTED).into())),
-            ("INFO", Some(rgb(SUCCESS_BRIGHT).into())),
-            ("WARN", Some(rgb(WARNING).into())),
-            ("error", Some(rgb(DANGER).into())),
-            ("Debug", Some(rgb(MUTED).into())),
-            ("TRACE", Some(rgb(MUTED).into())),
+            ("2026-11-28 16:37:41.123", Some(rgb(palette.muted).into())),
+            ("INFO", Some(rgb(palette.success_bright).into())),
+            ("WARN", Some(rgb(palette.warning).into())),
+            ("error", Some(rgb(palette.danger).into())),
+            ("Debug", Some(rgb(palette.muted).into())),
+            ("TRACE", Some(rgb(palette.muted).into())),
         ]
     );
     assert!(links.is_empty());
@@ -61,34 +153,38 @@ fn incremental_append_matches_full_parse_across_partial_lines_and_urls() {
         "2026-12-01 10:00:02 ERROR failed\n",
     );
     let split_points = [0, 12, 39, 68, 92, full.len()];
-    let mut accumulated = String::new();
-    let mut inc_highlights = Vec::new();
-    let mut inc_links = Vec::new();
-
-    for window in split_points.windows(2) {
-        let prev_len = accumulated.len();
-        let reparse_from = accumulated.rfind('\n').map_or(0, |idx| idx + 1);
-        accumulated.push_str(&full[window[0]..window[1]]);
-        assert_eq!(accumulated.len(), window[1]);
-        assert!(accumulated.is_char_boundary(prev_len));
-        truncate_parsed(&mut inc_highlights, &mut inc_links, reparse_from);
-        parse_range(
-            &accumulated[reparse_from..],
-            reparse_from,
-            &mut inc_highlights,
-            &mut inc_links,
-        );
+    let mut cached = SourceLines::default();
+    for &end in &split_points[1..] {
+        cached.replace(full[..end].to_owned().into());
+        let mut fresh = SourceLines::default();
+        fresh.replace(full[..end].to_owned().into());
+        for level in LogLevelFilter::OPTIONS {
+            let a = cached.project(level);
+            let b = fresh.project(level);
+            assert_eq!(a.text(), b.text());
+            for (left, right) in a.rows.iter().zip(&b.rows) {
+                assert_eq!(left.line.highlights, right.line.highlights);
+                assert_eq!(left.line.links, right.line.links);
+            }
+        }
     }
+}
 
-    let (full_highlights, full_links) = parse(full);
-    assert_eq!(inc_highlights.len(), full_highlights.len());
-    for ((r1, s1), (r2, s2)) in inc_highlights.iter().zip(full_highlights.iter()) {
-        assert_eq!(r1, r2);
-        assert_eq!(s1.color, s2.color);
-    }
-    let inc_urls: Vec<_> = inc_links.iter().map(|l| &full[l.range.clone()]).collect();
-    let full_urls: Vec<_> = full_links.iter().map(|l| &full[l.range.clone()]).collect();
-    assert_eq!(inc_urls, full_urls);
+#[test]
+fn sliding_window_reuses_complete_rows_and_reclassifies_orphaned_continuations() {
+    let mut source = SourceLines::default();
+    source.replace("[ERROR] fault\n    stack\n[INFO] ok\n[WAR".into());
+    let before = source.project(LogLevelFilter::All);
+    source.replace("ult\n    stack\n[INFO] ok\n[WARN] retry\n".into());
+    let after = source.project(LogLevelFilter::All);
+    assert_eq!(before.retained_rows(&after, source.overlap), (1, 1, 2));
+    assert!(Rc::ptr_eq(&before.rows[1].line, &after.rows[1].line));
+    assert!(Rc::ptr_eq(&before.rows[2].line, &after.rows[2].line));
+    assert_eq!(
+        source.project(LogLevelFilter::Info).text(),
+        "[INFO] ok\n[WARN] retry\n"
+    );
+    assert_eq!(source.project(LogLevelFilter::Error).text(), "");
 }
 
 #[test]
@@ -136,7 +232,10 @@ fn shift_range_preserves_in_window_selection_and_clears_evicted_selection() {
     assert_eq!(&new[shifted_partial], "bbbb");
 
     let sel_evicted = 0..4; // "aaaa"
-    assert_eq!(shift_range(sel_evicted, old_start, new_start, new.len()), 0..0);
+    assert_eq!(
+        shift_range(sel_evicted, old_start, new_start, new.len()),
+        0..0
+    );
 }
 
 #[test]

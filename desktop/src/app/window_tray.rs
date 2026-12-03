@@ -9,14 +9,16 @@ use gpui::{
     prelude::*, rgb, rgba,
 };
 
+#[cfg(target_os = "linux")]
+use super::settings::UpdateResumeSnapshot;
 use super::{QuakerApp, Tab, TabPrev, navigate_modal};
 use crate::{
     components::{primary_button, secondary_button, svg_icon},
     motion::{
-        DURATION_FAST, DURATION_MICRO, DURATION_STANDARD, animated_collapse, animated_presence,
-        lerp_px, with_focus_visible,
+        DURATION_FAST, DURATION_STANDARD, animated_collapse, animated_presence, lerp_px,
+        with_focus_visible,
     },
-    theme::{ACCENT, BORDER, DANGER, HOVER, MUTED, PANEL, TEXT, WHITE, ui_length},
+    theme::{palette, ui_length},
 };
 
 #[cfg(target_os = "linux")]
@@ -43,6 +45,7 @@ pub struct WindowResume {
     selected_config: Option<String>,
     drafts: Vec<ArgumentDraftSnapshot>,
     close_to_tray_without_prompt: bool,
+    update: Option<UpdateResumeSnapshot>,
 }
 
 #[cfg(target_os = "linux")]
@@ -63,6 +66,10 @@ impl QuakerApp {
                 draft.inherit = snapshot.inherit;
                 draft.dirty = true;
             }
+        }
+        if let Some(update_resume) = resume.update {
+            self.update_ui.restore_from_resume(update_resume);
+            self.sync_update_snapshot();
         }
     }
 
@@ -224,7 +231,7 @@ impl QuakerApp {
             "close-prompt-presence",
             open,
             DURATION_STANDARD,
-            DURATION_MICRO,
+            DURATION_FAST,
             move |progress, is_open| {
                 let on_tray = Rc::clone(&on_tray);
                 let on_quit = Rc::clone(&on_quit);
@@ -266,8 +273,8 @@ impl QuakerApp {
                             .p_5()
                             .rounded_lg()
                             .border_1()
-                            .border_color(rgb(BORDER))
-                            .bg(rgb(PANEL))
+                            .border_color(rgb(palette().border))
+                            .bg(rgb(palette().panel))
                             .shadow_lg()
                             .flex()
                             .flex_col()
@@ -276,10 +283,10 @@ impl QuakerApp {
                                 div()
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT))
+                                    .text_color(rgb(palette().text))
                                     .child("关闭 Quaker"),
                             )
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(
+                            .child(div().text_xs().text_color(rgb(palette().muted)).child(
                                 if cfg!(target_os = "linux") { "收起后可从系统托盘恢复窗口。后台和已启动的项目会继续运行。" } else { "可最小化窗口，或退出桌面。后台和已启动的项目会继续运行。" },
                             ))
                             .child(animated_collapse(
@@ -288,7 +295,7 @@ impl QuakerApp {
                                 DURATION_FAST,
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(DANGER))
+                                    .text_color(rgb(palette().danger))
                                     .child("无法连接系统托盘。可以重试，或选择退出 Quaker。"),
                             ))
                             .child(div().flex().child(remember_close_checkbox(
@@ -359,6 +366,7 @@ impl QuakerApp {
                 selected_config: self.selected_config_id.clone(),
                 drafts,
                 close_to_tray_without_prompt: self.close_to_tray_without_prompt,
+                update: self.update_ui.snapshot_for_resume(),
             },
         });
     }
@@ -369,6 +377,7 @@ fn remember_close_checkbox(
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let c = palette();
     with_focus_visible(move |show_focus| {
         div()
             .id("remember-close-choice")
@@ -381,14 +390,14 @@ fn remember_close_checkbox(
             .border_1()
             .border_color(rgba(0x00000000))
             .text_xs()
-            .text_color(rgb(TEXT))
+            .text_color(rgb(c.text))
             .when(enabled, |row| {
                 row.tab_index(0)
                     .when(show_focus, |row| {
-                        row.focus(|style| style.border_color(rgb(ACCENT)))
+                        row.focus(move |style| style.border_color(rgb(c.accent)))
                     })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(HOVER)))
+                    .hover(move |style| style.bg(rgb(c.hover)))
                     .on_click(on_click)
             })
             .child(
@@ -401,11 +410,11 @@ fn remember_close_checkbox(
                     .justify_center()
                     .rounded_sm()
                     .border_1()
-                    .border_color(rgb(if checked { ACCENT } else { MUTED }))
+                    .border_color(rgb(if checked { c.accent } else { c.muted }))
                     .when(checked, |box_el| {
                         box_el
-                            .bg(rgb(ACCENT))
-                            .child(svg_icon("icons/check.svg", 10., WHITE))
+                            .bg(rgb(c.accent))
+                            .child(svg_icon("icons/check.svg", 10., c.white))
                     }),
             )
             .child("本次不再提醒")

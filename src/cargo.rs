@@ -1,4 +1,4 @@
-use crate::{catalog::Target, store::Config};
+use crate::{catalog::Target, env::EnvResolver, store::Config};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
@@ -27,10 +27,23 @@ struct Binary {
     name: String,
     kind: Vec<String>,
 }
-pub fn discover(path: &Path) -> Result<Vec<Target>> {
+
+pub fn discover_with_env(path: &Path, resolver: Option<&EnvResolver>) -> Result<Vec<Target>> {
     let path = crate::platform::canonicalize(path)?;
     ensure!(path.join("Cargo.toml").is_file(), "所选目录缺少 Cargo.toml");
-    let output = Command::new("cargo")
+    let mut cmd = if let Some(resolver) = resolver {
+        let resolved = resolver.resolve("rust")?;
+        let mut c = Command::new(resolved.executable);
+        if let Some(prepend) = resolved.path_prepend
+            && let Ok(merged) = resolver.merged_path(&[prepend])
+        {
+            c.env("PATH", merged);
+        }
+        c
+    } else {
+        Command::new("cargo")
+    };
+    let output = cmd
         .current_dir(path)
         .args(["metadata", "--no-deps", "--format-version", "1"])
         .output()
@@ -70,9 +83,16 @@ pub fn discover(path: &Path) -> Result<Vec<Target>> {
     Ok(targets)
 }
 
-pub fn build(config: &Config, log: &Path) -> Result<PathBuf> {
+pub fn build(config: &Config, log: &Path, resolver: &EnvResolver) -> Result<PathBuf> {
+    let resolved = resolver.resolve("rust")?;
     let mut file = File::options().create(true).append(true).open(log)?;
-    let mut child = Command::new("cargo")
+    let mut cmd = Command::new(&resolved.executable);
+    if let Some(prepend) = resolved.path_prepend
+        && let Ok(merged) = resolver.merged_path(&[prepend])
+    {
+        cmd.env("PATH", merged);
+    }
+    let mut child = cmd
         .current_dir(&config.root)
         .args([
             "build",

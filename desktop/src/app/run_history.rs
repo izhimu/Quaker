@@ -18,9 +18,7 @@ use crate::{
         spinning_icon, with_focus_visible,
     },
     theme::{
-        ACCENT, BACKGROUND, BORDER, BORDER_SUBTLE, DANGER, HOVER, MUTED, PANEL, SELECTION,
-        SUBTLE_TEXT, SURFACE, TEXT, WHITE, is_active_status, status_indicator_color,
-        status_label, ui_length, with_opacity,
+        is_active_status, palette, status_indicator_color, status_label, ui_length, with_opacity,
     },
 };
 
@@ -184,6 +182,7 @@ fn run_checkbox(
     enabled: bool,
     on_toggle: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
 ) -> impl IntoElement {
+    let c = palette();
     let el_id: ElementId = id.into();
     let anim_id = (el_id.clone(), "check-anim");
     if !enabled {
@@ -201,7 +200,7 @@ fn run_checkbox(
                     .h(ui_length(14.))
                     .rounded_sm()
                     .border_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(c.border))
                     .opacity(0.25),
             )
             .into_any_element();
@@ -215,7 +214,7 @@ fn run_checkbox(
                 .id(el_id)
                 .tab_index(0)
                 .when(show_focus, |el| {
-                    el.focus(|style| style.border_1().border_color(rgb(ACCENT)))
+                    el.focus(move |style| style.border_1().border_color(rgb(c.accent)))
                 })
                 .w(ui_length(18.))
                 .h(ui_length(18.))
@@ -225,7 +224,7 @@ fn run_checkbox(
                 .justify_center()
                 .rounded_sm()
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(HOVER)))
+                .hover(move |style| style.bg(rgb(c.hover)))
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .when_some(on_toggle, |el, handler| {
                     el.on_click(move |event, window, cx| {
@@ -239,8 +238,8 @@ fn run_checkbox(
                         .h(ui_length(14.))
                         .rounded_sm()
                         .border_1()
-                        .border_color(lerp_color(rgb(MUTED), rgb(ACCENT), t))
-                        .bg(lerp_color(hsla(0., 0., 0., 0.), rgb(ACCENT), t))
+                        .border_color(lerp_color(rgb(c.muted), rgb(c.accent), t))
+                        .bg(lerp_color(hsla(0., 0., 0., 0.), rgb(c.accent), t))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -248,7 +247,7 @@ fn run_checkbox(
                             box_el.child(div().opacity(t).child(svg_icon(
                                 "icons/check.svg",
                                 10.,
-                                WHITE,
+                                c.white,
                             )))
                         }),
                 )
@@ -446,9 +445,9 @@ impl QuakerApp {
                             }
                             this.cancel_run_deletion(window, cx);
                             if is_warning {
-                                this.set_warning(message);
+                                this.set_warning(message, cx);
                             } else {
-                                this.set_notice(message);
+                                this.set_notice(message, cx);
                             }
                             if same_config {
                                 let cleared_logs = apply_deleted_runs_to_state(
@@ -477,7 +476,7 @@ impl QuakerApp {
                                     dialog.pending = false;
                                 }
                                 this.cancel_run_deletion(window, cx);
-                                this.set_error(error);
+                                this.set_error(error, cx);
                             }
                         }
                     }
@@ -522,6 +521,7 @@ impl QuakerApp {
         &self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let c = palette();
         let open = self.run_history_open;
         let count = self.runs.len();
         let on_click = Rc::new(cx.listener(|this, _, _, cx| {
@@ -534,15 +534,15 @@ impl QuakerApp {
             ease_out_cubic,
             move |t| {
                 let on_click = Rc::clone(&on_click);
-                let bg = lerp_color(rgb(PANEL), rgb(SELECTION), t);
-                let border = lerp_color(rgb(BORDER), with_opacity(ACCENT, 0.55), t);
-                let icon_color = if open { ACCENT } else { MUTED };
+                let bg = lerp_color(rgb(c.panel), rgb(c.selection), t);
+                let border = lerp_color(rgb(c.border), with_opacity(c.accent, 0.55), t);
+                let icon_color = if open { c.accent } else { c.muted };
                 with_focus_visible(move |show_focus| {
                     div()
                         .id("toggle-run-history")
                         .tab_index(0)
                         .when(show_focus, |el| {
-                            el.focus(|style| style.border_1().border_color(rgb(ACCENT)))
+                            el.focus(move |style| style.border_1().border_color(rgb(c.accent)))
                         })
                         .flex_none()
                         .h(ui_length(30.))
@@ -555,15 +555,15 @@ impl QuakerApp {
                         .border_1()
                         .border_color(border)
                         .bg(bg)
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(c.text))
                         .text_xs()
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .cursor_pointer()
                         .hover(move |style| {
                             if open {
-                                style.bg(rgb(SELECTION)).border_color(rgb(ACCENT))
+                                style.bg(rgb(c.selection)).border_color(rgb(c.accent))
                             } else {
-                                style.bg(rgb(HOVER)).border_color(rgb(MUTED))
+                                style.bg(rgb(c.hover)).border_color(rgb(c.muted))
                             }
                         })
                         .active(|style| style.opacity(0.86))
@@ -576,9 +576,9 @@ impl QuakerApp {
                                     .px_1p5()
                                     .py_0p5()
                                     .rounded_full()
-                                    .bg(rgb(if open { SURFACE } else { BACKGROUND }))
+                                    .bg(rgb(if open { c.surface } else { c.background }))
                                     .text_xs()
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(c.muted))
                                     .child(format!("{count}")),
                             )
                         })
@@ -594,6 +594,7 @@ impl QuakerApp {
         cx: &mut Context<Self>,
         compact: bool,
     ) -> impl IntoElement + use<> {
+        let c = palette();
         let history_open = self.run_history_open;
         let history_width = if compact {
             COMPACT_HISTORY_WIDTH
@@ -644,9 +645,9 @@ impl QuakerApp {
             .flex()
             .flex_col()
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(c.border))
             .rounded_lg()
-            .bg(rgb(SURFACE))
+            .bg(rgb(c.surface))
             .overflow_hidden()
             .child(
                 section_card_header("icons/history.svg", "运行历史")
@@ -662,14 +663,15 @@ impl QuakerApp {
                                         .px_1p5()
                                         .py_0p5()
                                         .rounded_full()
-                                        .bg(rgb(BACKGROUND))
+                                        .bg(rgb(c.background))
                                         .text_xs()
-                                        .text_color(rgb(MUTED))
+                                        .text_color(rgb(c.muted))
                                         .child(format!("{}", self.runs.len())),
                                 )
                                 .child(icon_button(
                                     "delete-selected-run",
                                     "icons/trash.svg",
+                                    "删除运行记录",
                                     self.connected
                                         && self.run_deletion.is_none()
                                         && selected_run.as_ref().is_some_and(Run::can_delete),
@@ -681,6 +683,7 @@ impl QuakerApp {
                             .child(spinning_icon_button(
                                 "refresh-runs",
                                 "icons/refresh.svg",
+                                "刷新运行历史",
                                 !self.runs_loading,
                                 self.runs_loading,
                                 cx.listener(|this, _, _, cx| this.load_runs(cx)),
@@ -688,6 +691,7 @@ impl QuakerApp {
                             .child(icon_button(
                                 "collapse-run-history",
                                 "icons/x.svg",
+                                "收起运行历史",
                                 true,
                                 cx.listener(|this, _, _, cx| this.toggle_run_history(cx)),
                             )),
@@ -707,8 +711,8 @@ impl QuakerApp {
                         .gap_2()
                         .when(compact, |row| row.flex_wrap())
                         .border_b_1()
-                        .border_color(rgb(BORDER_SUBTLE))
-                        .bg(rgb(PANEL))
+                        .border_color(rgb(c.border_subtle))
+                        .bg(rgb(c.panel))
                         .child({
                             let on_toggle_all_row = Rc::clone(&on_toggle_all);
                             let on_toggle_all_box: Option<
@@ -724,7 +728,7 @@ impl QuakerApp {
                                 .rounded_sm()
                                 .when(select_all_enabled, |row| {
                                     row.cursor_pointer()
-                                        .hover(|style| style.bg(rgb(HOVER)))
+                                        .hover(move |style| style.bg(rgb(c.hover)))
                                         .on_click(move |event, window, cx| {
                                             on_toggle_all_row(event, window, cx);
                                         })
@@ -740,9 +744,9 @@ impl QuakerApp {
                                         .min_w_0()
                                         .text_xs()
                                         .text_color(rgb(if select_all_enabled {
-                                            TEXT
+                                            c.text
                                         } else {
-                                            SUBTLE_TEXT
+                                            c.subtle_text
                                         }))
                                         .truncate()
                                         .child(select_label),
@@ -780,7 +784,7 @@ impl QuakerApp {
                                     .mt(lerp_px(4., 0., delta))
                                     .text_center()
                                     .text_xs()
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(c.muted))
                                     .child("暂无运行记录")
                                     .into_any_element()
                             },
@@ -791,7 +795,7 @@ impl QuakerApp {
                             "run-list-loading",
                             DURATION_FAST,
                             ease_out_cubic,
-                            |delta| {
+                            move |delta| {
                                 div()
                                     .p_5()
                                     .opacity(delta)
@@ -804,12 +808,12 @@ impl QuakerApp {
                                         true,
                                         "icons/refresh.svg",
                                         13.,
-                                        ACCENT,
+                                        c.accent,
                                     ))
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(MUTED))
+                                            .text_color(rgb(c.muted))
                                             .child("加载中…"),
                                     )
                                     .into_any_element()
@@ -863,17 +867,17 @@ impl QuakerApp {
                                             let run_status = run_status.clone();
                                             let run_detail = run_detail.clone();
                                             let bg = lerp_color(
-                                                rgb(BACKGROUND),
-                                                rgb(SELECTION),
+                                                rgb(c.background),
+                                                rgb(c.selection),
                                                 sel_t,
                                             );
                                             let border = lerp_color(
-                                                rgb(BORDER_SUBTLE),
-                                                with_opacity(ACCENT, 0.45),
+                                                rgb(c.border_subtle),
+                                                with_opacity(c.accent, 0.45),
                                                 sel_t,
                                             );
                                             let id_color =
-                                                lerp_color(rgb(MUTED), rgb(TEXT), sel_t);
+                                                lerp_color(rgb(c.muted), rgb(c.text), sel_t);
                                             with_focus_visible(move |show_focus| {
                                                 div()
                                                     .id(SharedString::from(format!(
@@ -881,8 +885,8 @@ impl QuakerApp {
                                                     )))
                                                     .tab_index(0)
                                                     .when(show_focus, |el| {
-                                                        el.focus(|style| {
-                                                            style.border_color(rgb(ACCENT))
+                                                        el.focus(move |style| {
+                                                            style.border_color(rgb(c.accent))
                                                         })
                                                     })
                                                     .px_2()
@@ -898,14 +902,14 @@ impl QuakerApp {
                                                     .hover(move |style| {
                                                         if selected {
                                                             style
-                                                                .bg(rgb(SELECTION))
+                                                                .bg(rgb(c.selection))
                                                                 .border_color(with_opacity(
-                                                                    ACCENT, 0.6,
+                                                                    c.accent, 0.6,
                                                                 ))
                                                         } else {
                                                             style
-                                                                .bg(rgb(HOVER))
-                                                                .border_color(rgb(BORDER))
+                                                                .bg(rgb(c.hover))
+                                                                .border_color(rgb(c.border))
                                                         }
                                                     })
                                                     .active(|style| style.opacity(0.88))
@@ -948,7 +952,7 @@ impl QuakerApp {
                                                                             .font_weight(
                                                                                 gpui::FontWeight::MEDIUM,
                                                                             )
-                                                                            .text_color(rgb(TEXT))
+                                                                            .text_color(rgb(c.text))
                                                                             .whitespace_nowrap()
                                                                             .child(status_label(
                                                                                 &run_status,
@@ -970,7 +974,7 @@ impl QuakerApp {
                                                                         div()
                                                                             .text_xs()
                                                                             .text_color(rgb(
-                                                                                SUBTLE_TEXT,
+                                                                                c.subtle_text,
                                                                             ))
                                                                             .truncate()
                                                                             .child(
@@ -1072,11 +1076,12 @@ impl QuakerApp {
             }
         }));
 
+        let c = palette();
         animated_presence(
             "delete-run-modal-presence",
             open,
             DURATION_STANDARD,
-            DURATION_MICRO,
+            DURATION_FAST,
             move |progress, is_open| {
                 let on_cancel = Rc::clone(&on_cancel);
                 let on_confirm = Rc::clone(&on_confirm);
@@ -1118,8 +1123,8 @@ impl QuakerApp {
                             .p_5()
                             .rounded_lg()
                             .border_1()
-                            .border_color(rgb(BORDER))
-                            .bg(rgb(PANEL))
+                            .border_color(rgb(c.border))
+                            .bg(rgb(c.panel))
                             .shadow_lg()
                             .flex()
                             .flex_col()
@@ -1128,20 +1133,20 @@ impl QuakerApp {
                                 div()
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT))
+                                    .text_color(rgb(c.text))
                                     .child(snapshot.title),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(c.muted))
                                     .child(snapshot.description),
                             )
                             .child(
                                 div()
                                     .font_family("monospace")
                                     .text_xs()
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(c.muted))
                                     .truncate()
                                     .child(snapshot.detail),
                             )
@@ -1151,7 +1156,7 @@ impl QuakerApp {
                                 DURATION_FAST,
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(DANGER))
+                                    .text_color(rgb(c.danger))
                                     .child(err_text),
                             ))
                             .child(

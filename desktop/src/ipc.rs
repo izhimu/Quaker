@@ -4,7 +4,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use quaker_backend::ArgumentKind;
+use quaker_backend::{
+    ArgumentKind,
+    env::{EnvCheckSnapshot, EnvConfig, EnvInstallJob},
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -195,8 +198,23 @@ impl IpcError {
                 Some("当前后台版本不支持删除运行记录。请使用新版 Quaker 重启后台后重试。")
             } else if method == "delete_runs" && error.message == "未知方法" {
                 Some("当前后台版本不支持批量删除运行记录。请使用新版 Quaker 重启后台后重试。")
+            } else if method == "prepare_daemon_restart" && error.message == "未知方法" {
+                Some("当前后台版本不支持从设置重启。请先手动退出旧后台，再点击「重连并刷新项目」。")
             } else if method == "runtime_dashboard" && error.message == "未知方法" {
                 Some("当前后台版本不支持运行看板。请使用新版 Quaker 重启后台后重试。")
+            } else if matches!(
+                method,
+                "env_check" | "env_preflight"
+                    | "maven_build_settings"
+                    | "maven_build_configure"
+                    | "env_configure"
+                    | "env_install"
+                    | "env_install_status"
+                    | "env_cancel_install"
+                    | "env_uninstall"
+            ) && error.message == "未知方法"
+            {
+                Some("当前后台版本不支持运行环境检查与安装。请使用新版 Quaker 重启后台后重试。")
             } else {
                 None
             };
@@ -258,6 +276,20 @@ impl IpcClient {
 
     pub fn list(&self) -> Result<Vec<Config>, IpcError> {
         self.call("list", json!({}))
+    }
+
+    pub fn restart_backend(&self) -> Result<(), IpcError> {
+        #[derive(Deserialize)]
+        struct DaemonInfo {
+            pid: u32,
+        }
+        let previous: DaemonInfo = self.call("prepare_daemon_restart", json!({}))?;
+        // The old listener has closed. The normal activation path starts or joins its successor.
+        let current: DaemonInfo = self.call("daemon_info", json!({}))?;
+        if current.pid == previous.pid {
+            return Err(IpcError::protocol("仍连接到原后台进程，请重新尝试"));
+        }
+        Ok(())
     }
 
     pub fn runtime_dashboard(&self) -> Result<quaker_backend::runtime::Snapshot, IpcError> {
@@ -427,6 +459,56 @@ impl IpcClient {
         )
     }
 
+    pub fn maven_preferences(
+        &self, project_id: Option<&str>, change: Option<quaker_backend::BuildChange>,
+    ) -> Result<quaker_backend::BuildPreferencesView, IpcError> {
+        let method = if change.is_some() { "maven_build_configure" } else { "maven_build_settings" };
+        self.call(method, json!({ "project_id": project_id, "change": change }))
+    }
+
+    pub fn env_check(&self, manual: bool) -> Result<Option<EnvCheckSnapshot>, IpcError> {
+        if manual {
+            return self.call("env_check", json!({ "refresh": true })).map(Some);
+        }
+        #[derive(Deserialize)]
+        struct Preflight { snapshot: Option<EnvCheckSnapshot> }
+        let response: Preflight = self.call("env_preflight", json!({}))?;
+        Ok(response.snapshot)
+    }
+
+    pub fn env_configure(&self, params: Value) -> Result<EnvConfig, IpcError> {
+        self.call("env_configure", params)
+    }
+
+    pub fn env_install(
+        &self,
+        env_id: &str,
+        version: Option<&str>,
+        include_deps: bool,
+    ) -> Result<EnvInstallJob, IpcError> {
+        self.call(
+            "env_install",
+            json!({
+                "env_id": env_id,
+                "version": version,
+                "include_deps": include_deps,
+            }),
+        )
+    }
+
+    pub fn env_install_status(&self, job_id: Option<&str>) -> Result<Vec<EnvInstallJob>, IpcError> {
+        self.call("env_install_status", json!({ "job_id": job_id }))
+    }
+
+    pub fn env_cancel_install(&self, job_id: &str) -> Result<EnvInstallJob, IpcError> {
+        self.call("env_cancel_install", json!({ "job_id": job_id }))
+    }
+
+    pub fn env_uninstall(&self, env_id: &str) -> Result<(), IpcError> {
+        let _: Value = self.call("env_uninstall", json!({ "env_id": env_id }))?;
+        Ok(())
+    }
+
     fn call<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T, IpcError> {
         let mut stream =
             quaker_backend::launcher::connect_or_start(&self.socket_path).map_err(|error| {
@@ -436,10 +518,10 @@ impl IpcClient {
                 ))
             })?;
 
-        if method == "runtime_dashboard" {
+        if matches!(method, "runtime_dashboard" | "prepare_daemon_restart" | "daemon_info") {
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(12)))
-                .map_err(|error| IpcError::transport(format!("设置看板读取超时失败：{error}")))?;
+                .map_err(|error| IpcError::transport(format!("设置 IPC 读取超时失败：{error}")))?;
         }
         let request = serde_json::to_vec(&Request {
             version: PROTOCOL_VERSION,

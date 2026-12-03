@@ -1,5 +1,6 @@
 use crate::{
     catalog::{Target, children, local_manifest, utf8},
+    env::{EnvResolver, probe::find_in_dir, toolchain_missing},
     service::Launch,
 };
 use anyhow::{Context, Result, ensure};
@@ -43,13 +44,7 @@ fn node(dir: &Path) -> Result<Vec<Target>> {
     Ok(result)
 }
 
-pub fn command(cfg: &crate::store::Config) -> Result<Launch> {
-    let dir = Path::new(&cfg.root);
-    ensure!(
-        node(dir)?.iter().any(|t| t.bin == cfg.bin),
-        "启动脚本已移除：{}",
-        cfg.bin
-    );
+pub fn detect_manager(dir: &Path) -> Result<&'static str> {
     let mut manager = "npm";
     for ancestor in dir.ancestors() {
         let manifest = ancestor.join("package.json");
@@ -82,30 +77,59 @@ pub fn command(cfg: &crate::store::Config) -> Result<Launch> {
             break;
         }
     }
+    Ok(manager)
+}
+
+pub fn has_node_modules(dir: &Path) -> bool {
+    for ancestor in dir.ancestors() {
+        if ancestor.join("node_modules").is_dir() {
+            return true;
+        }
+        if ancestor.join(".git").exists() {
+            break;
+        }
+    }
+    false
+}
+
+pub fn command(cfg: &crate::store::Config, resolver: &EnvResolver) -> Result<Launch> {
+    let dir = Path::new(&cfg.root);
+    ensure!(
+        node(dir)?.iter().any(|t| t.bin == cfg.bin),
+        "启动脚本已移除：{}",
+        cfg.bin
+    );
+    let manager = detect_manager(dir)?;
+    let node_env = resolver.resolve("node")?;
+    let mut prepends = Vec::new();
+    if let Some(dir) = node_env.path_prepend {
+        prepends.push(dir);
+    }
+
+    let executable = if manager == "npm" {
+        let node_dir = node_env
+            .executable
+            .parent()
+            .context("无效的 Node 可执行路径")?;
+        find_in_dir(node_dir, &["npm"]).ok_or_else(|| {
+            toolchain_missing("node", "Node.js", "未在 Node 安装目录找到 npm")
+        })?
+    } else {
+        let mgr_env = resolver.resolve(manager)?;
+        if let Some(dir) = mgr_env.path_prepend {
+            prepends.push(dir);
+        }
+        mgr_env.executable
+    };
+
     let mut args = vec!["run".into(), cfg.bin.clone()];
     if manager == "npm" {
         args.push("--".into());
     }
-    let path = std::env::var("PATH").context("缺少包管理器 PATH")?;
-    let executable = std::env::split_paths(&path)
-        .filter(|p| p.is_absolute())
-        .flat_map(|dir| {
-            #[cfg(windows)]
-            let candidates = [dir.join(format!("{manager}.exe")), dir.join(format!("{manager}.cmd"))];
-            #[cfg(unix)]
-            let candidates = [dir.join(manager)];
-            candidates
-        })
-        .find(|path| {
-            let Ok(meta) = path.metadata() else { return false };
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if meta.permissions().mode() & 0o111 == 0 { return false; }
-            }
-            meta.is_file()
-        })
-        .with_context(|| format!("PATH 中未找到 {manager}"))?;
+    let path = resolver
+        .merged_path(&prepends)?
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("PATH 需要有效的 UTF-8"))?;
     let mut plan = Launch::module(cfg, executable, args)?;
     plan.env.insert("PATH".into(), path);
     Ok(plan)

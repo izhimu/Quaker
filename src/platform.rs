@@ -61,7 +61,7 @@ pub fn state_dir() -> Result<PathBuf> {
     location(base, "状态")
 }
 
-pub(crate) fn config_dir() -> Result<PathBuf> {
+pub fn config_dir() -> Result<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         location(
@@ -73,6 +73,24 @@ pub(crate) fn config_dir() -> Result<PathBuf> {
     {
         state_dir()
     }
+}
+
+pub fn data_dir() -> Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        location(
+            variable("XDG_DATA_HOME").or_else(|| home_dir().ok().map(|p| p.join(".local/share"))),
+            "数据",
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        state_dir()
+    }
+}
+
+pub fn toolchains_dir() -> Result<PathBuf> {
+    Ok(data_dir()?.join("toolchains"))
 }
 
 #[cfg(windows)]

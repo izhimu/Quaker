@@ -1,5 +1,7 @@
 use std::{
+    cell::Cell,
     f32::consts::{FRAC_PI_2, PI, TAU},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -160,6 +162,7 @@ pub fn ease_out_quart(t: f32) -> f32 {
 }
 
 /// Cubic ease-in: crisp exit acceleration.
+#[allow(dead_code)]
 pub fn ease_in_cubic(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * t
@@ -503,6 +506,7 @@ pub fn animated_enter(
 
 struct EnterState {
     start: Instant,
+    primed: bool,
 }
 
 pub struct EnterElement {
@@ -541,11 +545,27 @@ impl Element for EnterElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let reduced = is_reduced(cx);
         let delta = window.with_element_state(global_id.unwrap(), |state, window| {
-            let state = state.unwrap_or_else(|| EnterState {
-                start: Instant::now(),
+            let mut is_mount = false;
+            let mut state = state.unwrap_or_else(|| {
+                is_mount = true;
+                EnterState {
+                    start: Instant::now(),
+                    primed: false,
+                }
             });
             if reduced || self.duration.is_zero() {
+                state.primed = true;
                 return (1.0, state);
+            }
+            if is_mount {
+                window.request_animation_frame();
+                return (0.0, state);
+            }
+            if !state.primed {
+                state.primed = true;
+                if state.start.elapsed() > Duration::from_millis(24) {
+                    state.start = Instant::now() - Duration::from_millis(16);
+                }
             }
             let raw_t =
                 (state.start.elapsed().as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
@@ -600,6 +620,7 @@ pub fn animated_presence(
         open,
         enter_duration,
         exit_duration,
+        active_tracker: None,
         builder: Box::new(builder),
     }
 }
@@ -609,6 +630,7 @@ struct PresenceState {
     to: f32,
     current: f32,
     start: Instant,
+    primed: bool,
 }
 
 pub struct PresenceElement {
@@ -616,7 +638,16 @@ pub struct PresenceElement {
     open: bool,
     enter_duration: Duration,
     exit_duration: Duration,
+    active_tracker: Option<Rc<Cell<bool>>>,
     builder: Box<dyn Fn(f32, bool) -> AnyElement + 'static>,
+}
+
+impl PresenceElement {
+    /// Tracks whether this presence element is still visible or animating out.
+    pub fn track_active(mut self, tracker: Rc<Cell<bool>>) -> Self {
+        self.active_tracker = Some(tracker);
+        self
+    }
 }
 
 impl IntoElement for PresenceElement {
@@ -654,19 +685,32 @@ impl Element for PresenceElement {
                 to: 0.0,
                 current: 0.0,
                 start: Instant::now(),
+                primed: true,
             });
 
             if reduced {
                 state.from = target;
                 state.to = target;
                 state.current = target;
+                state.primed = true;
                 return (target, state);
             }
 
-            if (state.to - target).abs() > 1e-4 {
+            let transition_started = (state.to - target).abs() > 1e-4;
+            if transition_started {
                 state.from = state.current;
                 state.to = target;
                 state.start = Instant::now();
+                state.primed = false;
+                window.request_animation_frame();
+                return (state.current, state);
+            }
+
+            if !state.primed {
+                state.primed = true;
+                if state.start.elapsed() > Duration::from_millis(24) {
+                    state.start = Instant::now() - Duration::from_millis(16);
+                }
             }
 
             let duration = if self.open {
@@ -680,11 +724,7 @@ impl Element for PresenceElement {
             } else {
                 (state.start.elapsed().as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0)
             };
-            let eased = if self.open {
-                ease_out_cubic(raw_t)
-            } else {
-                ease_in_cubic(raw_t)
-            };
+            let eased = ease_out_cubic(raw_t);
             let current = state.from + (state.to - state.from) * eased;
             state.current = current;
 
@@ -695,7 +735,12 @@ impl Element for PresenceElement {
             (current, state)
         });
 
-        if !self.open && progress <= 0.001 {
+        let active = self.open || progress > 0.001;
+        if let Some(tracker) = &self.active_tracker {
+            tracker.set(active);
+        }
+
+        if !active {
             let layout_id = window.request_layout(Style::default(), [], cx);
             return (layout_id, None);
         }

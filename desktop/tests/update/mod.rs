@@ -196,3 +196,36 @@ fn checking_excludes_other_operations_and_an_error_can_be_retried() {
     assert!(!current.retryable);
     assert!(current.downloaded_bytes.is_none() && current.total_bytes.is_none());
 }
+
+#[test]
+fn auto_check_keeps_idle_or_available_state_on_transient_errors() {
+    let updater = Updater::default();
+
+    assert!(
+        updater
+            .check_auto_with(|| bail!("offline auto check"))
+            .is_err()
+    );
+    let idle = updater.snapshot();
+    assert_eq!(idle.phase, UpdatePhase::Idle);
+    assert!(!idle.retryable);
+    assert!(idle.message.is_none());
+
+    let available_release = release(b"payload");
+    updater
+        .check_auto_with(|| Ok(Check::Available(available_release)))
+        .unwrap();
+    let available = updater.snapshot();
+    assert_eq!(available.phase, UpdatePhase::Available);
+    assert_eq!(available.target_version.as_deref(), Some(NEW_VERSION));
+
+    assert!(
+        updater
+            .check_auto_with(|| bail!("transient timeout"))
+            .is_err()
+    );
+    let preserved = updater.snapshot();
+    assert_eq!(preserved.phase, UpdatePhase::Available);
+    assert_eq!(preserved.target_version.as_deref(), Some(NEW_VERSION));
+    assert!(!preserved.retryable);
+}

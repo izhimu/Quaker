@@ -29,12 +29,12 @@ use crate::{
     input::TextInput,
     motion::{
         DURATION_FAST, animated_bool, animated_collapse, animated_enter, ease_out_cubic,
-        env_reduce_motion, lerp_color, lerp_px, set_reduced, spinning_icon,
+        env_reduce_motion, lerp_color, lerp_px, set_reduced, spinning_icon, with_focus_visible,
     },
     state::{self, AppearancePreferences},
     theme::{
-        ACCENT, BACKGROUND, BORDER_SUBTLE, CONSOLE_BG, DANGER, MUTED, PANEL, SUBTLE_TEXT, SUCCESS,
-        SUCCESS_BRIGHT, SURFACE, TEXT, WARNING, kind_label, ui_length, with_opacity,
+        ThemeDefinition, ThemeId, ThemeMode, ThemePalette, all_themes, kind_label, palette,
+        ui_length, with_opacity,
     },
     update::{self, UpdatePhase, UpdateSnapshot, Updater},
 };
@@ -47,36 +47,68 @@ pub(super) enum SettingsTab {
     Appearance,
     TypeDefaults,
     RuntimeLogs,
+    Environments,
     Ai,
     Diagnostics,
     Updates,
 }
 
 impl SettingsTab {
-    pub(super) const NAVIGATION: [(Self, &'static str, &'static str); 6] = [
+    pub(super) const NAVIGATION: [(Self, &'static str, &'static str); 7] = [
         (Self::Appearance, "icons/layers.svg", "外观与交互"),
         (Self::TypeDefaults, "icons/sliders.svg", "全局启动参数"),
         (Self::RuntimeLogs, "icons/terminal.svg", "运行与日志"),
-        (Self::Ai, "icons/box.svg", "AI 接入"),
+        (Self::Environments, "icons/box.svg", "运行环境"),
+        (Self::Ai, "icons/terminal.svg", "AI 接入"),
         (Self::Diagnostics, "icons/settings.svg", "后台与诊断"),
         (Self::Updates, "icons/refresh.svg", "软件更新"),
     ];
 }
 
 const UPDATE_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const AUTO_UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(2);
+const AUTO_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum UpdateInFlight {
+    Check,
+    Install,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum UpdateBadgeState {
+    Available { version: String },
+    InProgress { label: String },
+    ReadyToRestart { version: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct UpdatePromptContent {
+    pub(super) version: String,
+    pub(super) current_version: String,
+    pub(super) ready_to_restart: bool,
+    pub(super) can_install_in_app: bool,
+}
 
 #[derive(Default)]
 pub(super) struct UpdateUiState {
-    updater: Option<Updater>,
-    snapshot: Option<UpdateSnapshot>,
-    in_flight: bool,
+    pub(super) updater: Option<Updater>,
+    pub(super) snapshot: Option<UpdateSnapshot>,
+    pub(super) in_flight: Option<UpdateInFlight>,
     restarting: bool,
     poll_task: Option<Task<()>>,
+    auto_check_task: Option<Task<()>>,
+    pub(super) auto_checked_once: bool,
+    pub(super) prompt_open: bool,
+    pub(super) prompted_version: Option<String>,
+    pub(super) notified_version: Option<String>,
+    pub(super) notified_ready_version: Option<String>,
+    pub(super) last_prompt_content: std::cell::RefCell<Option<UpdatePromptContent>>,
 }
 
 impl UpdateUiState {
     fn should_poll(&self) -> bool {
-        self.in_flight
+        self.in_flight.is_some()
             || self.snapshot.as_ref().is_some_and(|snapshot| {
                 matches!(
                     snapshot.phase,
@@ -86,6 +118,66 @@ impl UpdateUiState {
                         | UpdatePhase::Installing
                 )
             })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn snapshot_for_resume(&self) -> Option<UpdateResumeSnapshot> {
+        let updater = self.updater.clone()?;
+        Some(UpdateResumeSnapshot {
+            updater,
+            auto_checked_once: self.auto_checked_once,
+            prompt_open: self.prompt_open,
+            prompted_version: self.prompted_version.clone(),
+            notified_version: self.notified_version.clone(),
+            notified_ready_version: self.notified_ready_version.clone(),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn restore_from_resume(&mut self, resume: UpdateResumeSnapshot) {
+        self.updater = Some(resume.updater);
+        self.auto_checked_once = resume.auto_checked_once;
+        self.prompt_open = resume.prompt_open;
+        self.prompted_version = resume.prompted_version;
+        self.notified_version = resume.notified_version;
+        self.notified_ready_version = resume.notified_ready_version;
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) struct UpdateResumeSnapshot {
+    updater: Updater,
+    auto_checked_once: bool,
+    prompt_open: bool,
+    prompted_version: Option<String>,
+    notified_version: Option<String>,
+    notified_ready_version: Option<String>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum ThemeFilter {
+    All,
+    Dark,
+    Light,
+}
+
+impl ThemeFilter {
+    const ALL: [Self; 3] = [Self::All, Self::Dark, Self::Light];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Dark => "深色",
+            Self::Light => "浅色",
+        }
+    }
+
+    fn matches(self, mode: ThemeMode) -> bool {
+        match self {
+            Self::All => true,
+            Self::Dark => mode == ThemeMode::Dark,
+            Self::Light => mode == ThemeMode::Light,
+        }
     }
 }
 
@@ -211,8 +303,14 @@ impl QuakerApp {
         self.settings_feedback = None;
         if tab == SettingsTab::TypeDefaults {
             self.ensure_settings_type_editor(cx);
+        } else if tab == SettingsTab::Environments {
+            self.check_environments(false, cx);
+            self.load_maven_build_settings(cx);
         } else if tab == SettingsTab::Ai {
             self.check_skill_status(cx);
+        }
+        if tab != SettingsTab::Environments {
+            self.env_ui.highlighted_env = None;
         }
         if tab == SettingsTab::Updates {
             self.on_open_updates_view(cx);
@@ -222,7 +320,7 @@ impl QuakerApp {
         cx.notify();
     }
 
-    fn copy_setting(&mut self, text: String, message: &'static str, cx: &mut Context<Self>) {
+    pub(super) fn copy_setting(&mut self, text: String, message: &'static str, cx: &mut Context<Self>) {
         self.settings_feedback = Some((NotificationKind::Info, message.into()));
         self.copy_text(text, message, cx);
     }
@@ -232,7 +330,7 @@ impl QuakerApp {
             Ok(()) => None,
             Err(error) => {
                 let message = format!("偏好已在当前窗口生效，保存失败：{error}");
-                self.push_notification(NotificationKind::Error, message.clone());
+                self.push_notification(NotificationKind::Error, message.clone(), cx);
                 Some((NotificationKind::Error, message))
             }
         };
@@ -350,7 +448,7 @@ impl QuakerApp {
                         div()
                             .w(ui_length(14.))
                             .text_xs()
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(palette().muted))
                             .child(unit),
                     )
                     .child(secondary_button(
@@ -363,6 +461,214 @@ impl QuakerApp {
                         }),
                     )),
             )
+    }
+
+    fn apply_theme(&mut self, theme: ThemeId, cx: &mut Context<Self>) {
+        if self.appearance.theme == theme {
+            return;
+        }
+        self.appearance.theme = theme;
+        crate::theme::set_theme(cx, theme);
+        self.save_preferences(cx);
+    }
+
+    fn render_theme_preferences(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let c = palette();
+        let active_theme = self.appearance.theme;
+        let active_def = active_theme.definition();
+        let filter = self.theme_filter;
+        let filtered: Vec<&'static ThemeDefinition> = all_themes()
+            .iter()
+            .filter(|theme| filter.matches(theme.palette.mode))
+            .collect();
+
+        let filter_bar = segmented_bar(
+            "settings-theme-filter",
+            filter as usize,
+            c.background,
+            ThemeFilter::ALL
+                .into_iter()
+                .map(|item| {
+                    segmented_tab(
+                        ("settings-theme-filter-tab", item as usize),
+                        item.label(),
+                        filter == item,
+                        true,
+                        24.,
+                        cx.listener(move |this, _, _, cx| {
+                            this.theme_filter = item;
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element()
+                })
+                .collect(),
+        );
+
+        let mut grid = div().flex().flex_col().gap_2p5();
+        for pair in filtered.chunks(2) {
+            let mut row = div().flex().gap_2p5();
+            for theme in pair {
+                let selected = theme.id == active_theme;
+                row = row.child(self.render_theme_option_card(theme, selected, cx));
+            }
+            if pair.len() == 1 {
+                row = row.child(div().flex_1().min_w_0());
+            }
+            grid = grid.child(row);
+        }
+
+        settings_card("界面主题")
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(rgb(c.muted))
+                            .child("内置默认深/浅色、IDEA、VS Code 等主流工作台配色，切换后立即生效。"),
+                    )
+                    .child(filter_bar),
+            )
+            .child(grid)
+            .child(div().h(px(1.)).bg(rgb(c.border_subtle)))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(c.muted))
+                            .child(format!("当前主题：{}（{}）", active_def.name, active_def.subtitle)),
+                    )
+                    .child(secondary_button(
+                        "reset-theme-preference",
+                        None,
+                        "恢复默认主题".into(),
+                        active_theme != ThemeId::DefaultDark,
+                        cx.listener(|this, _, _, cx| {
+                            this.apply_theme(ThemeId::DefaultDark, cx);
+                        }),
+                    )),
+            )
+    }
+
+    fn render_theme_option_card(
+        &self,
+        theme: &'static ThemeDefinition,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let c = palette();
+        let theme_id = theme.id;
+        let is_default = theme_id == ThemeId::DefaultDark;
+        let preview = render_theme_preview(&theme.palette);
+        let on_click = Rc::new(cx.listener(move |this, _, _, cx| {
+            this.apply_theme(theme_id, cx);
+        }));
+        let on_key = Rc::new(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                this.apply_theme(theme_id, cx);
+                cx.stop_propagation();
+            }
+        }));
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .child(with_focus_visible(move |show_focus| {
+                let on_click = Rc::clone(&on_click);
+                let on_key = Rc::clone(&on_key);
+                div()
+                    .id(("theme-option", theme_id as usize))
+                    .tab_index(0)
+                    .when(show_focus, |el| {
+                        el.focus(move |style| style.border_1().border_color(rgb(c.accent)))
+                    })
+                    .w_full()
+                    .p_2p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if selected { c.accent } else { c.border_subtle }))
+                    .bg(if selected {
+                        with_opacity(c.accent, 0.10)
+                    } else {
+                        rgb(c.background).into()
+                    })
+                    .cursor_pointer()
+                    .hover(move |style| {
+                        if selected {
+                            style.border_color(rgb(c.accent_hover))
+                        } else {
+                            style.bg(rgb(c.hover)).border_color(rgb(c.border))
+                        }
+                    })
+                    .active(|style| style.opacity(0.88))
+                    .on_click(move |event, window, cx| on_click(event, window, cx))
+                    .on_key_down(move |event, window, cx| on_key(event, window, cx))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(preview)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(c.text))
+                                            .truncate()
+                                            .child(theme.name),
+                                    )
+                                    .when(is_default, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_none()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(with_opacity(c.accent, 0.14))
+                                                .text_size(ui_length(10.))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(rgb(c.accent))
+                                                .child("默认"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(c.muted))
+                                    .truncate()
+                                    .child(theme.subtitle),
+                            ),
+                    )
+                    .when(selected, |card| {
+                        card.child(svg_icon("icons/check.svg", 14., c.accent))
+                    })
+                    .into_any_element()
+            }))
     }
 
     fn render_display_preferences(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -378,7 +684,11 @@ impl QuakerApp {
                 "恢复默认".into(),
                 true,
                 cx.listener(|this, _, _, cx| {
-                    this.appearance = AppearancePreferences::default();
+                    let theme = this.appearance.theme;
+                    this.appearance = AppearancePreferences {
+                        theme,
+                        ..AppearancePreferences::default()
+                    };
                     for setting in AppearanceNumber::ALL {
                         this.appearance_inputs.set_text(
                             setting,
@@ -504,6 +814,15 @@ impl QuakerApp {
     }
 
     pub(super) fn init_updater(&mut self, cx: &mut Context<Self>) {
+        if self.update_ui.updater.is_some() {
+            self.sync_update_snapshot();
+            if self.settings_open && self.settings_tab == SettingsTab::Updates {
+                self.ensure_update_polling(cx);
+            }
+            self.schedule_auto_update_check(cx);
+            cx.notify();
+            return;
+        }
         let task = cx.background_executor().spawn(async { Updater::default() });
         cx.spawn(async move |this, cx| {
             let updater = task.await;
@@ -513,6 +832,7 @@ impl QuakerApp {
                 if this.settings_open && this.settings_tab == SettingsTab::Updates {
                     this.ensure_update_polling(cx);
                 }
+                this.schedule_auto_update_check(cx);
                 cx.notify();
             });
         })
@@ -525,19 +845,202 @@ impl QuakerApp {
         }
     }
 
+    pub(super) fn stop_auto_update_check(&mut self) {
+        self.update_ui.auto_check_task = None;
+    }
+
+    pub(super) fn schedule_auto_update_check(&mut self, cx: &mut Context<Self>) {
+        if !self.auto_check_updates || self.update_ui.updater.is_none() {
+            self.update_ui.auto_check_task = None;
+            return;
+        }
+        if self.update_ui.auto_check_task.is_some() {
+            return;
+        }
+        self.update_ui.auto_check_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let delay = this
+                    .update(cx, |this, _| {
+                        if !this.auto_check_updates {
+                            return None;
+                        }
+                        Some(if this.update_ui.auto_checked_once {
+                            AUTO_UPDATE_CHECK_INTERVAL
+                        } else {
+                            AUTO_UPDATE_INITIAL_DELAY
+                        })
+                    })
+                    .ok()
+                    .flatten();
+                let Some(delay) = delay else {
+                    break;
+                };
+                cx.background_executor().timer(delay).await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if !this.auto_check_updates {
+                            this.update_ui.auto_check_task = None;
+                            return false;
+                        }
+                        this.run_auto_update_check(cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn trigger_auto_update_check_now(&mut self, cx: &mut Context<Self>) {
+        if !self.auto_check_updates {
+            return;
+        }
+        let should_run = !self.update_ui.auto_checked_once
+            || self.update_ui.snapshot.as_ref().is_some_and(|snap| {
+                snap.phase == UpdatePhase::Idle && snap.target_version.is_none()
+            });
+        if should_run {
+            self.run_auto_update_check(cx);
+        }
+    }
+
+    fn start_update_check(&mut self, auto: bool, cx: &mut Context<Self>) {
+        self.update_ui.auto_checked_once = true;
+        let Some(updater) = self.update_ui.updater.clone() else {
+            return;
+        };
+        if self.update_ui.in_flight.is_some() || self.update_ui.restarting {
+            return;
+        }
+        let snapshot = updater.snapshot();
+        self.update_ui.snapshot = Some(snapshot.clone());
+        if !matches!(
+            snapshot.phase,
+            UpdatePhase::Idle | UpdatePhase::Available | UpdatePhase::Failed
+        ) {
+            return;
+        }
+        if !auto {
+            self.update_ui.prompt_open = false;
+        }
+        self.update_ui.in_flight = Some(UpdateInFlight::Check);
+        self.ensure_update_polling(cx);
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            if auto {
+                updater.check_auto()
+            } else {
+                updater.check()
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.update_ui.in_flight = None;
+                this.update_ui.poll_task = None;
+                this.sync_update_snapshot();
+                if auto {
+                    if result.is_ok() {
+                        this.handle_auto_update_result(cx);
+                    }
+                } else if let Some(target) = this
+                    .update_ui
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snap| snap.target_version.as_deref())
+                    && this.skipped_update_version.as_deref() == Some(target)
+                {
+                    this.skipped_update_version = None;
+                    let _ = this.write_ui_state();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_auto_update_check(&mut self, cx: &mut Context<Self>) {
+        self.start_update_check(true, cx);
+    }
+
+    fn handle_auto_update_result(&mut self, cx: &mut Context<Self>) {
+        let Some(snap) = self.update_ui.snapshot.clone() else {
+            return;
+        };
+        let Some(prompt) =
+            update_prompt_content(Some(&snap), self.skipped_update_version.as_deref())
+        else {
+            return;
+        };
+        let version = prompt.version.clone();
+        if prompt.ready_to_restart {
+            if self.update_ui.notified_ready_version.as_deref() != Some(version.as_str()) {
+                self.update_ui.notified_ready_version = Some(version.clone());
+                self.set_notice(format!("Quaker {version} 已安装就绪，重启桌面即可生效。"), cx);
+            }
+        } else if self.update_ui.notified_version.as_deref() != Some(version.as_str()) {
+            self.update_ui.notified_version = Some(version.clone());
+            let notice = if prompt.can_install_in_app {
+                format!("发现新版本 Quaker {version}，可在「设置 → 软件更新」中下载并安装。")
+            } else {
+                format!("发现新版本 Quaker {version}，请前往 GitHub Releases 下载更新。")
+            };
+            self.set_notice(notice, cx);
+        }
+        let viewing_updates = self.settings_open && self.settings_tab == SettingsTab::Updates;
+        if self.update_ui.prompted_version.as_deref() != Some(version.as_str()) {
+            self.update_ui.prompted_version = Some(version);
+            if !viewing_updates {
+                self.update_ui.prompt_open = true;
+            }
+        }
+    }
+
+    fn handle_post_install_update(&mut self, cx: &mut Context<Self>) {
+        let Some(snap) = self.update_ui.snapshot.clone() else {
+            return;
+        };
+        let viewing_updates = self.settings_open && self.settings_tab == SettingsTab::Updates;
+        match snap.phase {
+            UpdatePhase::ReadyToRestart => {
+                if let Some(version) = snap.target_version.as_deref()
+                    && self.update_ui.notified_ready_version.as_deref() != Some(version)
+                {
+                    self.update_ui.notified_ready_version = Some(version.to_owned());
+                    self.set_notice(format!("Quaker {version} 已安装就绪，重启桌面即可生效。"), cx);
+                }
+                if !viewing_updates {
+                    self.update_ui.prompt_open = true;
+                }
+            }
+            UpdatePhase::Failed if !viewing_updates => {
+                let detail = snap
+                    .message
+                    .as_deref()
+                    .unwrap_or("请前往「设置 → 软件更新」查看详情");
+                self.set_warning(format!("更新安装失败：{detail}"), cx);
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn on_open_updates_view(&mut self, cx: &mut Context<Self>) {
         self.sync_update_snapshot();
         self.ensure_update_polling(cx);
     }
 
     pub(super) fn on_leave_updates_view(&mut self) {
-        self.update_ui.poll_task = None;
+        if self.update_ui.in_flight != Some(UpdateInFlight::Install) {
+            self.update_ui.poll_task = None;
+        }
     }
 
     fn ensure_update_polling(&mut self, cx: &mut Context<Self>) {
-        let should_poll = self.settings_open
-            && self.settings_tab == SettingsTab::Updates
-            && self.update_ui.should_poll();
+        let viewing_updates = self.settings_open && self.settings_tab == SettingsTab::Updates;
+        let should_poll = (viewing_updates && self.update_ui.should_poll())
+            || self.update_ui.in_flight == Some(UpdateInFlight::Install);
         if !should_poll {
             self.update_ui.poll_task = None;
             return;
@@ -551,9 +1054,10 @@ impl QuakerApp {
                 let keep_going = this
                     .update(cx, |this, cx| {
                         this.sync_update_snapshot();
-                        let active = this.settings_open
-                            && this.settings_tab == SettingsTab::Updates
-                            && this.update_ui.should_poll();
+                        let viewing = this.settings_open
+                            && this.settings_tab == SettingsTab::Updates;
+                        let active = (viewing && this.update_ui.should_poll())
+                            || this.update_ui.in_flight == Some(UpdateInFlight::Install);
                         if !active {
                             this.update_ui.poll_task = None;
                         }
@@ -569,41 +1073,14 @@ impl QuakerApp {
     }
 
     fn check_for_update(&mut self, cx: &mut Context<Self>) {
-        let Some(updater) = self.update_ui.updater.clone() else {
-            return;
-        };
-        if self.update_ui.in_flight || self.update_ui.restarting {
-            return;
-        }
-        let snapshot = updater.snapshot();
-        self.update_ui.snapshot = Some(snapshot.clone());
-        if !matches!(
-            snapshot.phase,
-            UpdatePhase::Idle | UpdatePhase::Available | UpdatePhase::Failed
-        ) {
-            return;
-        }
-        self.update_ui.in_flight = true;
-        self.ensure_update_polling(cx);
-        cx.notify();
-        let task = cx.background_executor().spawn(async move { updater.check() });
-        cx.spawn(async move |this, cx| {
-            let _result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.update_ui.in_flight = false;
-                this.update_ui.poll_task = None;
-                this.sync_update_snapshot();
-                cx.notify();
-            });
-        })
-        .detach();
+        self.start_update_check(false, cx);
     }
 
-    fn install_update(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn install_update(&mut self, cx: &mut Context<Self>) {
         let Some(updater) = self.update_ui.updater.clone() else {
             return;
         };
-        if self.update_ui.in_flight || self.update_ui.restarting {
+        if self.update_ui.in_flight.is_some() || self.update_ui.restarting {
             return;
         }
         let snapshot = updater.snapshot();
@@ -611,7 +1088,14 @@ impl QuakerApp {
         if !snapshot.supported || snapshot.phase != UpdatePhase::Available {
             return;
         }
-        self.update_ui.in_flight = true;
+        if let Some(target) = snapshot.target_version.as_deref()
+            && self.skipped_update_version.as_deref() == Some(target)
+        {
+            self.skipped_update_version = None;
+            let _ = self.write_ui_state();
+        }
+        self.update_ui.prompt_open = false;
+        self.update_ui.in_flight = Some(UpdateInFlight::Install);
         self.ensure_update_polling(cx);
         cx.notify();
         let task = cx
@@ -620,9 +1104,10 @@ impl QuakerApp {
         cx.spawn(async move |this, cx| {
             let _result = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.update_ui.in_flight = false;
+                this.update_ui.in_flight = None;
                 this.update_ui.poll_task = None;
                 this.sync_update_snapshot();
+                this.handle_post_install_update(cx);
                 cx.notify();
             });
         })
@@ -639,11 +1124,11 @@ impl QuakerApp {
         }
     }
 
-    fn restart_for_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn restart_for_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(updater) = self.update_ui.updater.clone() else {
             return;
         };
-        if self.update_ui.in_flight || self.update_ui.restarting {
+        if self.update_ui.in_flight.is_some() || self.update_ui.restarting {
             return;
         }
         let snapshot = updater.snapshot();
@@ -651,6 +1136,7 @@ impl QuakerApp {
         if snapshot.phase != UpdatePhase::ReadyToRestart {
             return;
         }
+        self.update_ui.prompt_open = false;
         self.update_ui.restarting = true;
         cx.notify();
         let task = cx
@@ -673,11 +1159,46 @@ impl QuakerApp {
         .detach();
     }
 
+    pub(super) fn header_update_badge(&self) -> Option<UpdateBadgeState> {
+        update_badge_state(
+            self.update_ui.snapshot.as_ref(),
+            self.update_ui.in_flight,
+            self.skipped_update_version.as_deref(),
+        )
+    }
+
+    pub(super) fn active_update_prompt(&self) -> Option<UpdatePromptContent> {
+        update_prompt_content(
+            self.update_ui.snapshot.as_ref(),
+            self.skipped_update_version.as_deref(),
+        )
+    }
+
+    pub(super) fn dismiss_update_prompt(&mut self, cx: &mut Context<Self>) {
+        if self.update_ui.prompt_open {
+            self.update_ui.prompt_open = false;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn skip_current_update_version(&mut self, cx: &mut Context<Self>) {
+        if let Some(version) = self
+            .update_ui
+            .snapshot
+            .as_ref()
+            .and_then(|snap| snap.target_version.clone())
+        {
+            self.skipped_update_version = Some(version);
+            self.update_ui.prompt_open = false;
+            self.save_preferences(cx);
+        }
+    }
+
     pub(super) fn render_settings_updates(&self, cx: &mut Context<Self>) -> gpui::Div {
         let snapshot = self.update_ui.snapshot.as_ref();
-        let in_flight = self.update_ui.in_flight;
+        let in_flight = self.update_ui.in_flight.is_some();
         let restarting = self.update_ui.restarting;
-        let phase = snapshot.map(|snap| effective_update_phase(snap, in_flight));
+        let phase = snapshot.map(|snap| effective_update_phase_for(snap, self.update_ui.in_flight));
         let current_version = snapshot
             .map(|snap| snap.current_version.as_str())
             .unwrap_or(env!("CARGO_PKG_VERSION"));
@@ -694,6 +1215,7 @@ impl QuakerApp {
             _ => None,
         };
 
+        let c = palette();
         let mut card = settings_card("版本信息").child(kv_row(
             "当前运行版本",
             format!("Quaker {current_version}"),
@@ -704,7 +1226,7 @@ impl QuakerApp {
 
         let card = match (snapshot, phase) {
             (None, _) => card
-                .child(div().text_xs().text_color(rgb(MUTED)).child("正在检测当前安装方式…"))
+                .child(div().text_xs().text_color(rgb(c.muted)).child("正在检测当前安装方式…"))
                 .child(
                     div()
                         .flex()
@@ -732,9 +1254,9 @@ impl QuakerApp {
                     UpdatePhase::Idle => {
                         let status = snap.message.as_deref().map(|message| {
                             let color = if !snap.supported && snap.target_version.is_none() {
-                                MUTED
+                                c.muted
                             } else {
-                                TEXT
+                                c.text
                             };
                             (message.to_owned(), color)
                         });
@@ -745,7 +1267,7 @@ impl QuakerApp {
                     UpdatePhase::Checking => card.child(
                         div()
                             .text_xs()
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(c.muted))
                             .child("正在从 GitHub Releases 检查最新版本…"),
                     ),
                     UpdatePhase::Available => {
@@ -756,13 +1278,13 @@ impl QuakerApp {
                                     snap.target_version.as_deref().unwrap_or_default()
                                 )
                             });
-                            (msg, TEXT)
+                            (msg, c.text)
                         } else {
                             let msg = snap
                                 .message
                                 .clone()
                                 .unwrap_or_else(|| "当前安装需通过 GitHub Releases 手动升级。".into());
-                            (msg, MUTED)
+                            (msg, c.muted)
                         };
                         card.child(div().text_xs().text_color(rgb(color)).child(message))
                     }
@@ -924,6 +1446,68 @@ impl QuakerApp {
             _ => unreachable!(),
         };
 
+        let mut auto_card = settings_card("自动检查").child(settings_toggle_row(
+            "toggle-auto-check-updates",
+            "自动检查更新",
+            "启动桌面端及长时间运行时，后台静默检查 GitHub Releases 并在发现新版本时提示。",
+            self.auto_check_updates,
+            true,
+            cx.listener(|this, _, _, cx| {
+                this.auto_check_updates = !this.auto_check_updates;
+                this.save_preferences(cx);
+                if this.auto_check_updates {
+                    this.trigger_auto_update_check_now(cx);
+                    this.schedule_auto_update_check(cx);
+                } else {
+                    this.stop_auto_update_check();
+                }
+            }),
+        ));
+        if let Some(skipped) = &self.skipped_update_version {
+            let skipped = skipped.clone();
+            auto_card = auto_card
+                .child(div().h(px(1.)).bg(rgb(c.border_subtle)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .py_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(ui_length(13.))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgb(c.text))
+                                        .child(format!("已忽略版本 {skipped}")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(c.muted))
+                                        .child("后台自动检查将跳过此版本的弹窗与头部提示，直到发布更新版本。"),
+                                ),
+                        )
+                        .child(secondary_button(
+                            "settings-clear-skipped-update",
+                            None,
+                            "恢复提醒".into(),
+                            true,
+                            cx.listener(|this, _, _, cx| {
+                                this.skipped_update_version = None;
+                                this.save_preferences(cx);
+                            }),
+                        )),
+                );
+        }
+
         div()
             .flex()
             .flex_col()
@@ -934,9 +1518,11 @@ impl QuakerApp {
                 header_badge,
             ))
             .child(card)
+            .child(auto_card)
     }
 
     pub(super) fn render_settings_appearance(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let c = palette();
         let forced_motion = env_reduce_motion();
         let collapsed_groups = self.collapsed_groups.len();
         let collapsed_projects = self.collapsed_projects.len();
@@ -956,9 +1542,10 @@ impl QuakerApp {
             .gap_5()
             .child(settings_page_header(
                 "外观与交互",
-                "管理缩放、字体、窗口行为与界面动效。",
+                "管理界面主题、缩放、字体、窗口行为与界面动效。",
                 None,
             ))
+            .child(self.render_theme_preferences(cx))
             .child(self.render_display_preferences(cx))
             .child(settings_card("窗口行为").child(settings_toggle_row(
                 "toggle-prefer-tray",
@@ -994,7 +1581,7 @@ impl QuakerApp {
                             this.save_preferences(cx);
                         }),
                     ))
-                    .child(div().h(px(1.)).bg(rgb(BORDER_SUBTLE)))
+                    .child(div().h(px(1.)).bg(rgb(c.border_subtle)))
                     .child(settings_toggle_row(
                         "toggle-smooth-scroll",
                         "平滑滚动",
@@ -1032,10 +1619,10 @@ impl QuakerApp {
                                     div()
                                         .text_size(ui_length(13.))
                                         .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(rgb(TEXT))
+                                        .text_color(rgb(c.text))
                                         .child("侧栏折叠状态"),
                                 )
-                                .child(div().text_xs().text_color(rgb(MUTED)).child(tree_summary)),
+                                .child(div().text_xs().text_color(rgb(c.muted)).child(tree_summary)),
                         )
                         .child(
                             div()
@@ -1090,6 +1677,7 @@ impl QuakerApp {
     }
 
     pub(super) fn render_settings_type_defaults(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let c = palette();
         let kind = self.settings_kind.clone();
         let is_jvm = self.settings_argument_kind == ArgumentKind::Jvm;
         let key = self.settings_editor_key();
@@ -1119,17 +1707,17 @@ impl QuakerApp {
                         .rounded_sm()
                         .border_1()
                         .border_color(lerp_color(
-                            rgb(BORDER_SUBTLE),
-                            with_opacity(WARNING, 0.35),
+                            rgb(c.border_subtle),
+                            with_opacity(c.warning, 0.35),
                             t,
                         ))
                         .bg(lerp_color(
-                            rgb(SURFACE),
-                            with_opacity(WARNING, 0.16),
+                            rgb(c.surface),
+                            with_opacity(c.warning, 0.16),
                             t,
                         ))
                         .text_xs()
-                        .text_color(lerp_color(rgb(MUTED), rgb(WARNING), t))
+                        .text_color(lerp_color(rgb(c.muted), rgb(c.warning), t))
                         .child(if dirty {
                             "未保存"
                         } else if legacy {
@@ -1160,16 +1748,16 @@ impl QuakerApp {
                     .flex_col()
                     .rounded_lg()
                     .border_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .bg(rgb(SURFACE))
+                    .border_color(rgb(c.border_subtle))
+                    .bg(rgb(c.surface))
                     .overflow_hidden()
                     .child(
                         div()
                             .px_4()
                             .py_3()
-                            .bg(rgb(PANEL))
+                            .bg(rgb(c.panel))
                             .border_b_1()
-                            .border_color(rgb(BORDER_SUBTLE))
+                            .border_color(rgb(c.border_subtle))
                             .flex()
                             .flex_wrap()
                             .items_center()
@@ -1184,7 +1772,7 @@ impl QuakerApp {
                                 segmented_bar(
                                     "settings-kind-bar",
                                     selected_idx,
-                                    BACKGROUND,
+                                    c.background,
                                     kinds
                                         .into_iter()
                                         .map(|item| {
@@ -1373,12 +1961,12 @@ impl QuakerApp {
                                             true,
                                             "icons/refresh.svg",
                                             14.,
-                                            ACCENT,
+                                            c.accent,
                                         ))
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .text_color(rgb(MUTED))
+                                                .text_color(rgb(c.muted))
                                                 .child("正在读取类型默认参数…"),
                                         ),
                                 )
@@ -1396,11 +1984,11 @@ impl QuakerApp {
                                                 div()
                                                     .p_4()
                                                     .rounded_md()
-                                                    .bg(rgb(BACKGROUND))
+                                                    .bg(rgb(c.background))
                                                     .border_1()
-                                                    .border_color(rgb(BORDER_SUBTLE))
+                                                    .border_color(rgb(c.border_subtle))
                                                     .text_xs()
-                                                    .text_color(rgb(MUTED))
+                                                    .text_color(rgb(c.muted))
                                                     .child(if restoring {
                                                         "保存后将移除该类型的参数覆盖，恢复为系统默认行为。"
                                                     } else if dirty || configured {
@@ -1419,9 +2007,9 @@ impl QuakerApp {
                                                 div()
                                                     .p_4()
                                                     .rounded_md()
-                                                    .bg(rgb(BACKGROUND))
+                                                    .bg(rgb(c.background))
                                                     .border_1()
-                                                    .border_color(rgb(BORDER_SUBTLE))
+                                                    .border_color(rgb(c.border_subtle))
                                                     .flex()
                                                     .items_center()
                                                     .justify_between()
@@ -1429,7 +2017,7 @@ impl QuakerApp {
                                                     .child(
                                                         div()
                                                             .text_xs()
-                                                            .text_color(rgb(MUTED))
+                                                            .text_color(rgb(c.muted))
                                                             .child("类型参数暂未加载。"),
                                                     )
                                                     .child(secondary_button(
@@ -1471,7 +2059,7 @@ impl QuakerApp {
                                                                 .text_right()
                                                                 .text_xs()
                                                                 .font_family("monospace")
-                                                                .text_color(rgb(SUBTLE_TEXT))
+                                                                .text_color(rgb(c.subtle_text))
                                                                 .child(format!("{}", index + 1)),
                                                         )
                                                         .child(
@@ -1485,6 +2073,7 @@ impl QuakerApp {
                                                                 "settings-remove-arg-{index}"
                                                             )),
                                                             "icons/x.svg",
+                                                            "移除参数",
                                                             true,
                                                             move |event, window, cx| {
                                                                 on_remove(event, window, cx)
@@ -1519,6 +2108,7 @@ impl QuakerApp {
     }
 
     pub(super) fn render_settings_args_source(&self) -> gpui::Div {
+        let c = palette();
         let is_jvm = self.settings_argument_kind == ArgumentKind::Jvm;
         let label = if is_jvm {
             "当前选中入口的额外 JVM 参数"
@@ -1552,7 +2142,7 @@ impl QuakerApp {
                             div()
                                 .text_size(ui_length(13.))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(rgb(TEXT))
+                                .text_color(rgb(c.text))
                                 .truncate()
                                 .child(config.name.clone()),
                         ),
@@ -1562,11 +2152,11 @@ impl QuakerApp {
                         .px_2()
                         .py_0p5()
                         .rounded_sm()
-                        .bg(rgb(BACKGROUND))
+                        .bg(rgb(c.background))
                         .border_1()
-                        .border_color(rgb(BORDER_SUBTLE))
+                        .border_color(rgb(c.border_subtle))
                         .text_xs()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(c.muted))
                         .child(format!(
                             "来源：{} · {} 个参数",
                             argument_source_label(source),
@@ -1584,9 +2174,9 @@ impl QuakerApp {
                 .overflow_y_scroll()
                 .p_3()
                 .rounded_md()
-                .bg(rgb(BACKGROUND))
+                .bg(rgb(c.background))
                 .border_1()
-                .border_color(rgb(BORDER_SUBTLE))
+                .border_color(rgb(c.border_subtle))
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -1601,7 +2191,7 @@ impl QuakerApp {
                                 .text_right()
                                 .text_xs()
                                 .font_family("monospace")
-                                .text_color(rgb(SUBTLE_TEXT))
+                                .text_color(rgb(c.subtle_text))
                                 .child(format!("{}", index + 1)),
                         )
                         .child(
@@ -1610,7 +2200,7 @@ impl QuakerApp {
                                 .min_w_0()
                                 .font_family("monospace")
                                 .text_xs()
-                                .text_color(rgb(TEXT))
+                                .text_color(rgb(c.text))
                                 .child(arg.clone()),
                         )
                 })),
@@ -1618,6 +2208,7 @@ impl QuakerApp {
     }
 
     pub(super) fn render_settings_runtime_logs(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let c = palette();
         div()
             .flex()
             .flex_col()
@@ -1643,7 +2234,7 @@ impl QuakerApp {
                             this.save_preferences(cx);
                         }),
                     ))
-                    .child(div().h(px(1.)).bg(rgb(BORDER_SUBTLE)))
+                    .child(div().h(px(1.)).bg(rgb(c.border_subtle)))
                     .child(settings_toggle_row(
                         "toggle-auto-switch-stdout",
                         "运行后自动切换到标准输出",
@@ -1659,6 +2250,7 @@ impl QuakerApp {
     }
 
     pub(super) fn render_settings_ai(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let c = palette();
         let executable = quaker_backend::platform::executable_path();
         let copy_path = executable
             .as_ref()
@@ -1680,7 +2272,7 @@ impl QuakerApp {
             .or_else(|| skill_install_path().ok().map(|p| p.display().to_string()))
             .unwrap_or_else(|| "~/.agents/skills/quaker/SKILL.md".into());
         let (skill_badge_label, skill_badge_color, skill_banner) = if checking_skill {
-            ("正在检查…", WARNING, None)
+            ("正在检查…", c.warning, None)
         } else {
             match &self.skill_status {
                 Some(Ok(report)) => {
@@ -1692,7 +2284,7 @@ impl QuakerApp {
                     match report.status {
                         SkillInstallState::NotInstalled => (
                             "未安装",
-                            MUTED,
+                            c.muted,
                             Some((
                                 false,
                                 format!("尚未安装 quaker Skill，点击「安装 Skill」即可部署。{legacy_hint}"),
@@ -1700,7 +2292,7 @@ impl QuakerApp {
                         ),
                         SkillInstallState::Installed => (
                             "已安装",
-                            SUCCESS_BRIGHT,
+                            c.success_bright,
                             Some((
                                 false,
                                 if report.legacy_path.is_some() {
@@ -1712,7 +2304,7 @@ impl QuakerApp {
                         ),
                         SkillInstallState::UpdateAvailable => (
                             "可更新",
-                            WARNING,
+                            c.warning,
                             Some((
                                 false,
                                 format!(
@@ -1724,10 +2316,10 @@ impl QuakerApp {
                 }
                 Some(Err(error)) => (
                     "检查失败",
-                    DANGER,
+                    c.danger,
                     Some((true, format!("检查 Skill 状态失败：{error}"))),
                 ),
-                None => ("待检查", MUTED, None),
+                None => ("待检查", c.muted, None),
             }
         };
         let (install_btn_label, install_btn_enabled) = if installing {
@@ -1857,16 +2449,16 @@ impl QuakerApp {
                             .px_3()
                             .py_2()
                             .rounded_md()
-                            .bg(rgb(BACKGROUND))
+                            .bg(rgb(c.background))
                             .border_1()
-                            .border_color(rgb(BORDER_SUBTLE))
+                            .border_color(rgb(c.border_subtle))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .font_family("monospace")
                                     .text_xs()
-                                    .text_color(rgb(TEXT))
+                                    .text_color(rgb(c.text))
                                     .truncate()
                                     .child(skill_path_display),
                             )
@@ -1931,19 +2523,64 @@ impl QuakerApp {
                             .overflow_y_scroll()
                             .p_3()
                             .rounded_md()
-                            .bg(rgb(CONSOLE_BG))
+                            .bg(rgb(c.console_bg))
                             .border_1()
-                            .border_color(rgb(BORDER_SUBTLE))
+                            .border_color(rgb(c.border_subtle))
                             .font_family("monospace")
                             .text_xs()
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(c.muted))
                             .child(SKILL),
                     ),
             )
     }
 
+    fn restart_backend(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if self.restarting_backend {
+            return;
+        }
+        self.restarting_backend = true;
+        self.list_generation += 1;
+        self.list_loading = false;
+        self.settings_feedback = None;
+        let task = cx
+            .background_executor()
+            .spawn(async move { client.restart_backend() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.restarting_backend = false;
+                match result {
+                    Ok(()) => {
+                        this.connected = true;
+                        this.clear_error();
+                        this.env_ui.snapshot = None;
+                        this.runtime_dashboard.clear_samples();
+                        let message = "后台已重启并重新连接";
+                        this.settings_feedback = Some((NotificationKind::Info, message.into()));
+                        this.set_notice(message, cx);
+                        this.refresh(cx);
+                    }
+                    Err(error) => {
+                        this.settings_feedback =
+                            Some((NotificationKind::Error, error.message.clone()));
+                        this.set_error(error, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(super) fn render_settings_diagnostics(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let status = if self.list_loading {
+        let c = palette();
+        let status = if self.restarting_backend {
+            "后台正在重启…"
+        } else if self.list_loading {
             "正在同步…"
         } else if self.connected {
             "后台已连接"
@@ -2004,7 +2641,7 @@ impl QuakerApp {
                 "查看守护进程连接状态、工作区统计概览以及本地日志与状态文件路径。",
                 Some(
                     status_badge(
-                        (self.connected && !self.list_loading).then_some("running"),
+                        (self.connected && !self.list_loading && !self.restarting_backend).then_some("running"),
                         status.into(),
                     )
                     .into_any_element(),
@@ -2027,16 +2664,16 @@ impl QuakerApp {
                         div()
                             .flex()
                             .gap_3()
-                            .child(settings_stat_tile("已登记项目", self.projects.len(), TEXT))
-                            .child(settings_stat_tile("项目组", self.groups.len(), TEXT))
-                            .child(settings_stat_tile("启动入口", self.configs.len(), TEXT))
+                            .child(settings_stat_tile("已登记项目", self.projects.len(), c.text))
+                            .child(settings_stat_tile("项目组", self.groups.len(), c.text))
+                            .child(settings_stat_tile("启动入口", self.configs.len(), c.text))
                             .child(settings_stat_tile(
                                 "运行中实例",
                                 self.running_count(),
                                 if self.running_count() > 0 {
-                                    SUCCESS_BRIGHT
+                                    c.success_bright
                                 } else {
-                                    MUTED
+                                    c.muted
                                 },
                             )),
                     )
@@ -2054,12 +2691,20 @@ impl QuakerApp {
                                     "重连并刷新项目"
                                 }
                                 .into(),
-                                self.client.is_some() && !self.list_loading,
+                                self.client.is_some() && !self.list_loading && !self.restarting_backend,
                                 self.list_loading,
                                 cx.listener(|this, _, _, cx| {
                                     this.settings_feedback = None;
                                     this.refresh(cx);
                                 }),
+                            ))
+                            .child(spinning_secondary_button(
+                                "settings-restart-backend",
+                                "icons/refresh.svg",
+                                if self.restarting_backend { "正在重启…" } else { "重启后台" }.into(),
+                                self.client.is_some() && !self.restarting_backend,
+                                self.restarting_backend,
+                                cx.listener(|this, _, _, cx| this.restart_backend(cx)),
                             ))
                             .child(secondary_button(
                                 "settings-copy-diagnostics",
@@ -2075,7 +2720,7 @@ impl QuakerApp {
             .child(
                 settings_card("环境与运行文件")
                     .child(kv_row("软件版本", version))
-                    .child(div().h(px(1.)).bg(rgb(BORDER_SUBTLE)))
+                    .child(div().h(px(1.)).bg(rgb(c.border_subtle)))
                     .child(copyable_path_row(
                         "settings-copy-socket-path",
                         "控制 Socket",
@@ -2116,15 +2761,16 @@ impl QuakerApp {
     }
 }
 
-fn settings_page_header(
+pub(super) fn settings_page_header(
     title: &'static str,
     description: &'static str,
     right: Option<gpui::AnyElement>,
 ) -> gpui::Div {
+    let c = palette();
     div()
         .pb_3()
         .border_b_1()
-        .border_color(rgb(BORDER_SUBTLE))
+        .border_color(rgb(c.border_subtle))
         .flex()
         .items_start()
         .justify_between()
@@ -2140,13 +2786,13 @@ fn settings_page_header(
                     div()
                         .text_base()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(c.text))
                         .child(title),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(c.muted))
                         .child(description),
                 ),
         )
@@ -2155,30 +2801,110 @@ fn settings_page_header(
         })
 }
 
+fn render_theme_preview(p: &ThemePalette) -> gpui::Div {
+    div()
+        .w(ui_length(64.))
+        .h(ui_length(42.))
+        .flex_none()
+        .rounded_md()
+        .overflow_hidden()
+        .border_1()
+        .border_color(rgb(p.border))
+        .bg(rgb(p.background))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .h(ui_length(9.))
+                .px_1()
+                .bg(rgb(p.panel))
+                .border_b_1()
+                .border_color(rgb(p.border_subtle))
+                .flex()
+                .items_center()
+                .gap_0p5()
+                .child(div().w(px(4.)).h(px(4.)).rounded_full().bg(rgb(p.danger)))
+                .child(div().w(px(4.)).h(px(4.)).rounded_full().bg(rgb(p.warning)))
+                .child(div().w(px(4.)).h(px(4.)).rounded_full().bg(rgb(p.success_bright))),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(
+                    div()
+                        .w(ui_length(18.))
+                        .h_full()
+                        .p_0p5()
+                        .bg(rgb(p.panel))
+                        .border_r_1()
+                        .border_color(rgb(p.border_subtle))
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(div().h(px(5.)).rounded_sm().bg(rgb(p.selection)))
+                        .child(div().h(px(4.)).w(px(10.)).rounded_sm().bg(rgb(p.muted))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .p_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .child(div().h(px(4.)).w(px(14.)).rounded_sm().bg(rgb(p.text)))
+                                .child(div().h(px(5.)).w(px(10.)).rounded_sm().bg(rgb(p.accent))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .p_0p5()
+                                .rounded_sm()
+                                .bg(rgb(p.console_bg))
+                                .flex()
+                                .flex_col()
+                                .justify_center()
+                                .gap_0p5()
+                                .child(div().h(px(3.)).w(px(16.)).rounded_sm().bg(rgb(p.success_bright)))
+                                .child(div().h(px(3.)).w(px(24.)).rounded_sm().bg(rgb(p.muted))),
+                        ),
+                ),
+        )
+}
+
 pub(super) fn settings_card(title: &'static str) -> gpui::Div {
+    let c = palette();
     div()
         .flex()
         .flex_col()
         .gap_3p5()
         .p_4()
         .rounded_lg()
-        .bg(rgb(SURFACE))
+        .bg(rgb(c.surface))
         .border_1()
-        .border_color(rgb(BORDER_SUBTLE))
+        .border_color(rgb(c.border_subtle))
         .child(
             div()
                 .text_sm()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(TEXT))
+                .text_color(rgb(c.text))
                 .child(title),
         )
 }
 
 fn settings_detail(message: &'static str) -> gpui::Div {
-    div().text_xs().text_color(rgb(MUTED)).child(message)
+    div().text_xs().text_color(rgb(palette().muted)).child(message)
 }
 
-fn settings_toggle_row(
+pub(super) fn settings_toggle_row(
     id: impl Into<gpui::ElementId>,
     title: &'static str,
     detail: &'static str,
@@ -2186,6 +2912,7 @@ fn settings_toggle_row(
     interactive: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let c = palette();
     div()
         .flex()
         .items_center()
@@ -2203,10 +2930,10 @@ fn settings_toggle_row(
                     div()
                         .text_size(ui_length(13.))
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(c.text))
                         .child(title),
                 )
-                .child(div().text_xs().text_color(rgb(MUTED)).child(detail)),
+                .child(div().text_xs().text_color(rgb(c.muted)).child(detail)),
         )
         .child(
             div()
@@ -2220,7 +2947,11 @@ fn settings_toggle_row(
         )
 }
 
-pub(super) fn kv_row(label: &'static str, value: impl Into<SharedString>) -> impl IntoElement {
+pub(super) fn kv_row(
+    label: impl Into<SharedString>,
+    value: impl Into<SharedString>,
+) -> impl IntoElement {
+    let c = palette();
     div()
         .flex()
         .items_center()
@@ -2231,14 +2962,14 @@ pub(super) fn kv_row(label: &'static str, value: impl Into<SharedString>) -> imp
             div()
                 .flex_none()
                 .text_xs()
-                .text_color(rgb(MUTED))
-                .child(label),
+                .text_color(rgb(c.muted))
+                .child(label.into()),
         )
         .child(
             div()
                 .min_w_0()
                 .text_xs()
-                .text_color(rgb(TEXT))
+                .text_color(rgb(c.text))
                 .text_right()
                 .truncate()
                 .child(value.into()),
@@ -2246,13 +2977,14 @@ pub(super) fn kv_row(label: &'static str, value: impl Into<SharedString>) -> imp
 }
 
 pub(super) fn copyable_path_row(
-    copy_id: &'static str,
+    copy_id: impl Into<gpui::ElementId>,
     label: &'static str,
     status_tag: Option<&'static str>,
     display_value: String,
     copy_value: Option<String>,
     on_copy: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let c = palette();
     div()
         .flex()
         .flex_col()
@@ -2263,18 +2995,18 @@ pub(super) fn copyable_path_row(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+                .child(div().text_xs().text_color(rgb(c.muted)).child(label))
                 .when_some(status_tag, |row, tag| {
                     row.child(
                         div()
                             .px_1p5()
                             .py_0p5()
                             .rounded_sm()
-                            .bg(rgb(BACKGROUND))
+                            .bg(rgb(c.background))
                             .border_1()
-                            .border_color(rgb(BORDER_SUBTLE))
+                            .border_color(rgb(c.border_subtle))
                             .text_xs()
-                            .text_color(rgb(SUBTLE_TEXT))
+                            .text_color(rgb(c.subtle_text))
                             .child(tag),
                     )
                 }),
@@ -2284,9 +3016,9 @@ pub(super) fn copyable_path_row(
                 .px_3()
                 .py_1p5()
                 .rounded_md()
-                .bg(rgb(BACKGROUND))
+                .bg(rgb(c.background))
                 .border_1()
-                .border_color(rgb(BORDER_SUBTLE))
+                .border_color(rgb(c.border_subtle))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -2297,13 +3029,14 @@ pub(super) fn copyable_path_row(
                         .min_w_0()
                         .font_family("monospace")
                         .text_xs()
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(c.text))
                         .truncate()
                         .child(display_value),
                 )
                 .child(icon_button(
                     copy_id,
                     "icons/copy.svg",
+                    "复制路径",
                     copy_value.is_some(),
                     on_copy,
                 )),
@@ -2311,22 +3044,23 @@ pub(super) fn copyable_path_row(
 }
 
 fn settings_stat_tile(label: &'static str, value: usize, value_color: u32) -> impl IntoElement {
+    let c = palette();
     div()
         .flex_1()
         .min_w_0()
         .px_3()
         .py_2p5()
         .rounded_md()
-        .bg(rgb(BACKGROUND))
+        .bg(rgb(c.background))
         .border_1()
-        .border_color(rgb(BORDER_SUBTLE))
+        .border_color(rgb(c.border_subtle))
         .flex()
         .flex_col()
         .gap_1()
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(MUTED))
+                .text_color(rgb(c.muted))
                 .truncate()
                 .child(label),
         )
@@ -2339,13 +3073,17 @@ fn settings_stat_tile(label: &'static str, value: usize, value_color: u32) -> im
         )
 }
 
-fn settings_notice_banner(is_error: bool, message: impl Into<SharedString>) -> impl IntoElement {
+pub(super) fn settings_notice_banner(
+    is_error: bool,
+    message: impl Into<SharedString>,
+) -> impl IntoElement {
+    let c = palette();
     let (accent, icon_path) = if is_error {
-        (DANGER, "icons/alert.svg")
+        (c.danger, "icons/alert.svg")
     } else {
-        (SUCCESS, "icons/check.svg")
+        (c.success, "icons/check.svg")
     };
-    let text_color = if is_error { DANGER } else { SUCCESS_BRIGHT };
+    let text_color = if is_error { c.danger } else { c.success_bright };
     div()
         .px_3()
         .py_2p5()
@@ -2368,11 +3106,31 @@ fn settings_notice_banner(is_error: bool, message: impl Into<SharedString>) -> i
 }
 
 #[derive(Debug, PartialEq)]
-struct DownloadProgress {
-    label: String,
-    ratio: Option<f32>,
+pub(super) struct DownloadProgress {
+    pub(super) label: String,
+    pub(super) ratio: Option<f32>,
 }
 
+fn effective_update_phase_for(
+    snapshot: &UpdateSnapshot,
+    in_flight: Option<UpdateInFlight>,
+) -> UpdatePhase {
+    match in_flight {
+        Some(UpdateInFlight::Check) => match snapshot.phase {
+            UpdatePhase::Idle | UpdatePhase::Failed | UpdatePhase::Available => {
+                UpdatePhase::Checking
+            }
+            phase => phase,
+        },
+        Some(UpdateInFlight::Install) => match snapshot.phase {
+            UpdatePhase::Available => UpdatePhase::Downloading,
+            phase => phase,
+        },
+        None => snapshot.phase,
+    }
+}
+
+#[cfg(test)]
 fn effective_update_phase(snapshot: &UpdateSnapshot, in_flight: bool) -> UpdatePhase {
     if !in_flight {
         return snapshot.phase;
@@ -2384,7 +3142,77 @@ fn effective_update_phase(snapshot: &UpdateSnapshot, in_flight: bool) -> UpdateP
     }
 }
 
-fn describe_download_progress(
+pub(super) fn update_badge_state(
+    snapshot: Option<&UpdateSnapshot>,
+    in_flight: Option<UpdateInFlight>,
+    skipped_version: Option<&str>,
+) -> Option<UpdateBadgeState> {
+    let snapshot = snapshot?;
+    let phase = effective_update_phase_for(snapshot, in_flight);
+    match phase {
+        UpdatePhase::ReadyToRestart => Some(UpdateBadgeState::ReadyToRestart {
+            version: snapshot
+                .target_version
+                .clone()
+                .unwrap_or_else(|| "新版".into()),
+        }),
+        UpdatePhase::Downloading | UpdatePhase::Verifying | UpdatePhase::Installing => {
+            let label = match phase {
+                UpdatePhase::Downloading => match (snapshot.downloaded_bytes, snapshot.total_bytes) {
+                    (Some(downloaded), Some(total)) if total > 0 => format!(
+                        "更新 {:.0}%",
+                        (downloaded as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+                    ),
+                    _ => "正在下载…".into(),
+                },
+                UpdatePhase::Verifying => "正在校验…".into(),
+                UpdatePhase::Installing => "正在安装…".into(),
+                _ => unreachable!(),
+            };
+            Some(UpdateBadgeState::InProgress { label })
+        }
+        UpdatePhase::Available | UpdatePhase::Idle => {
+            let version = snapshot.target_version.as_deref()?;
+            if skipped_version == Some(version) {
+                return None;
+            }
+            Some(UpdateBadgeState::Available {
+                version: version.to_owned(),
+            })
+        }
+        UpdatePhase::Checking | UpdatePhase::Failed => None,
+    }
+}
+
+pub(super) fn update_prompt_content(
+    snapshot: Option<&UpdateSnapshot>,
+    skipped_version: Option<&str>,
+) -> Option<UpdatePromptContent> {
+    let snapshot = snapshot?;
+    match snapshot.phase {
+        UpdatePhase::ReadyToRestart => Some(UpdatePromptContent {
+            version: snapshot.target_version.clone()?,
+            current_version: snapshot.current_version.clone(),
+            ready_to_restart: true,
+            can_install_in_app: false,
+        }),
+        UpdatePhase::Available | UpdatePhase::Idle => {
+            let version = snapshot.target_version.clone()?;
+            if skipped_version == Some(version.as_str()) {
+                return None;
+            }
+            Some(UpdatePromptContent {
+                version,
+                current_version: snapshot.current_version.clone(),
+                ready_to_restart: false,
+                can_install_in_app: snapshot.phase == UpdatePhase::Available && snapshot.supported,
+            })
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn describe_download_progress(
     downloaded_bytes: Option<u64>,
     total_bytes: Option<u64>,
 ) -> DownloadProgress {
@@ -2416,21 +3244,22 @@ fn describe_download_progress(
     }
 }
 
-fn render_update_progress(
-    stage: &'static str,
+pub(super) fn render_update_progress(
+    stage: impl Into<SharedString>,
     progress: DownloadProgress,
     installing: bool,
 ) -> impl IntoElement {
-    let accent = if installing { SUCCESS_BRIGHT } else { ACCENT };
+    let c = palette();
+    let accent = if installing { c.success_bright } else { c.accent };
     let bar = match progress.ratio {
         Some(ratio) => div()
             .h(ui_length(6.))
             .w_full()
             .rounded_full()
             .overflow_hidden()
-            .bg(rgb(BACKGROUND))
+            .bg(rgb(c.background))
             .border_1()
-            .border_color(rgb(BORDER_SUBTLE))
+            .border_color(rgb(c.border_subtle))
             .child(
                 div()
                     .h_full()
@@ -2441,7 +3270,7 @@ fn render_update_progress(
             .into_any_element(),
         None => div()
             .text_xs()
-            .text_color(rgb(SUBTLE_TEXT))
+            .text_color(rgb(c.subtle_text))
             .child("未提供总字节数，无法预估剩余百分比。")
             .into_any_element(),
     };
@@ -2452,9 +3281,9 @@ fn render_update_progress(
         .gap_2()
         .p_3()
         .rounded_md()
-        .bg(rgb(BACKGROUND))
+        .bg(rgb(c.background))
         .border_1()
-        .border_color(rgb(BORDER_SUBTLE))
+        .border_color(rgb(c.border_subtle))
         .child(
             div()
                 .flex()
@@ -2478,16 +3307,16 @@ fn render_update_progress(
                             div()
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(rgb(TEXT))
+                                .text_color(rgb(c.text))
                                 .truncate()
-                                .child(stage),
+                                .child(stage.into()),
                         ),
                 )
                 .child(
                     div()
                         .flex_none()
                         .text_xs()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(c.muted))
                         .whitespace_nowrap()
                         .child(progress.label),
                 ),
@@ -2541,5 +3370,115 @@ mod tests {
 
         snap.phase = UpdatePhase::Failed;
         assert_eq!(effective_update_phase(&snap, true), UpdatePhase::Checking);
+    }
+
+    #[test]
+    fn effective_update_phase_for_distinguishes_check_and_install_dispatch() {
+        let mut snap = UpdateSnapshot {
+            current_version: "0.1.3".into(),
+            target_version: Some("0.1.4".into()),
+            supported: true,
+            phase: UpdatePhase::Available,
+            downloaded_bytes: None,
+            total_bytes: None,
+            message: None,
+            retryable: false,
+        };
+        assert_eq!(
+            effective_update_phase_for(&snap, Some(UpdateInFlight::Check)),
+            UpdatePhase::Checking
+        );
+        assert_eq!(
+            effective_update_phase_for(&snap, Some(UpdateInFlight::Install)),
+            UpdatePhase::Downloading
+        );
+        snap.phase = UpdatePhase::ReadyToRestart;
+        assert_eq!(
+            effective_update_phase_for(&snap, None),
+            UpdatePhase::ReadyToRestart
+        );
+    }
+
+    #[test]
+    fn badge_and_prompt_respect_skipped_versions_except_ready_to_restart() {
+        let mut snap = UpdateSnapshot {
+            current_version: "0.1.3".into(),
+            target_version: Some("0.1.4".into()),
+            supported: true,
+            phase: UpdatePhase::Available,
+            downloaded_bytes: None,
+            total_bytes: None,
+            message: None,
+            retryable: false,
+        };
+
+        assert_eq!(
+            update_badge_state(Some(&snap), None, None),
+            Some(UpdateBadgeState::Available {
+                version: "0.1.4".into()
+            })
+        );
+        assert_eq!(
+            update_prompt_content(Some(&snap), None),
+            Some(UpdatePromptContent {
+                version: "0.1.4".into(),
+                current_version: "0.1.3".into(),
+                ready_to_restart: false,
+                can_install_in_app: true,
+            })
+        );
+
+        assert_eq!(update_badge_state(Some(&snap), None, Some("0.1.4")), None);
+        assert_eq!(update_prompt_content(Some(&snap), Some("0.1.4")), None);
+
+        // Newer version bypasses skip of older version.
+        assert_eq!(
+            update_badge_state(Some(&snap), None, Some("0.1.3-old")),
+            Some(UpdateBadgeState::Available {
+                version: "0.1.4".into()
+            })
+        );
+
+        // Unsupported / manual upgrade also surfaces prompt and badge.
+        snap.supported = false;
+        snap.phase = UpdatePhase::Idle;
+        assert_eq!(
+            update_prompt_content(Some(&snap), None),
+            Some(UpdatePromptContent {
+                version: "0.1.4".into(),
+                current_version: "0.1.3".into(),
+                ready_to_restart: false,
+                can_install_in_app: false,
+            })
+        );
+
+        // ReadyToRestart is always surfaced.
+        snap.supported = true;
+        snap.phase = UpdatePhase::ReadyToRestart;
+        assert_eq!(
+            update_badge_state(Some(&snap), None, Some("0.1.4")),
+            Some(UpdateBadgeState::ReadyToRestart {
+                version: "0.1.4".into()
+            })
+        );
+        assert_eq!(
+            update_prompt_content(Some(&snap), Some("0.1.4")),
+            Some(UpdatePromptContent {
+                version: "0.1.4".into(),
+                current_version: "0.1.3".into(),
+                ready_to_restart: true,
+                can_install_in_app: false,
+            })
+        );
+    }
+
+    #[test]
+    fn theme_filter_matches_dark_and_light_modes() {
+        assert!(ThemeFilter::All.matches(ThemeMode::Dark));
+        assert!(ThemeFilter::All.matches(ThemeMode::Light));
+        assert!(ThemeFilter::Dark.matches(ThemeMode::Dark));
+        assert!(!ThemeFilter::Dark.matches(ThemeMode::Light));
+        assert!(!ThemeFilter::Light.matches(ThemeMode::Dark));
+        assert!(ThemeFilter::Light.matches(ThemeMode::Light));
     }
 }

@@ -1,17 +1,18 @@
 //! Discover Maven entry points from trusted sources and launch the compiled class directly.
 use crate::{
     catalog::{Target, utf8},
+    env::EnvResolver,
     service::Launch,
     store::Config,
 };
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use roxmltree::{Document, Node};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     env, fs,
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     sync::LazyLock,
@@ -199,9 +200,65 @@ pub fn discover(dir: &Path, descend_modules: bool) -> Result<Vec<Target>> {
     Ok(targets)
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Runner {
+    #[default]
+    Auto,
+    Mvnd,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum KotlinMode {
+    Project,
+    On,
+    Off,
+}
+
+impl KotlinMode {
+    fn argument(self, property: &str) -> Option<String> {
+        match self {
+            Self::Project => None,
+            Self::On => Some(format!("-D{property}=true")),
+            Self::Off => Some(format!("-D{property}=false")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct BuildPreferences {
+    pub runner: Option<Runner>,
+    pub kotlin_incremental: Option<KotlinMode>,
+    pub kotlin_daemon: Option<KotlinMode>,
+    pub java_home: Option<PathBuf>,
+    pub profile: Option<String>,
+    pub env_keys: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct BuildPreferencesView {
+    pub global: BuildPreferences,
+    pub local: BuildPreferences,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "setting", content = "value", rename_all = "snake_case")]
+pub enum BuildChange {
+    Runner(Option<Runner>),
+    KotlinIncremental(Option<KotlinMode>),
+    KotlinDaemon(Option<KotlinMode>),
+    JavaHome(Option<PathBuf>),
+    Profile(Option<String>),
+    Env { key: String, value: Option<String> },
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
+    runner: Option<Runner>,
+    kotlin_incremental: Option<KotlinMode>,
+    kotlin_daemon: Option<KotlinMode>,
     java_home: Option<PathBuf>,
     profile: Option<String>,
     #[serde(default)]
@@ -209,35 +266,76 @@ struct Settings {
 }
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct MavenSettings {
+pub(crate) struct MavenSettings {
     global: Settings,
     programs: BTreeMap<PathBuf, Settings>,
 }
 
-fn settings(module: &Path) -> Result<Settings> {
-    let config = crate::platform::config_dir()?.join("maven.toml");
-    let text = match fs::read_to_string(&config) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Settings::default()),
-        result => result.with_context(|| config.display().to_string())?,
-    };
-    // TOML diagnostics can contain environment values. Keep those out of IPC and logs.
-    let mut cfg: MavenSettings =
-        toml::from_str(&text).map_err(|_| anyhow::anyhow!("无法解析 {}", config.display()))?;
-    let mut global = cfg.global;
-    if let Some(local) = cfg.programs.remove(module) {
-        global.java_home = local.java_home.or(global.java_home);
-        global.profile = local.profile.or(global.profile);
-        global.env.extend(local.env);
+impl MavenSettings {
+    pub(crate) fn load() -> Result<Self> {
+        let config = crate::platform::config_dir()?.join("maven.toml");
+        let text = match fs::read_to_string(&config) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            result => result.with_context(|| config.display().to_string())?,
+        };
+        // TOML diagnostics may contain environment values.
+        toml::from_str(&text).map_err(|_| anyhow::anyhow!("无法解析 {}", config.display()))
     }
-    global.validate()?;
-    Ok(global)
+
+    pub(crate) fn runner(&self, module: &Path) -> Runner {
+        self.programs
+            .get(module)
+            .and_then(|p| p.runner)
+            .or(self.global.runner)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn has_java_home(&self, module: &Path) -> bool {
+        self.global.java_home.is_some()
+            || self
+                .programs
+                .get(module)
+                .is_some_and(|p| p.java_home.is_some())
+    }
+
+    pub(crate) fn required_tool(&self, module: &Path, root: &Path) -> Option<&'static str> {
+        match self.runner(module) {
+            Runner::Mvnd => Some("mvnd"),
+            Runner::Auto if wrapper(root).is_file() => None,
+            Runner::Auto => Some("maven"),
+        }
+    }
+
+    fn into_settings(mut self, module: &Path) -> Result<Settings> {
+        if let Some(local) = self.programs.remove(module) {
+            self.global.kotlin_incremental =
+                local.kotlin_incremental.or(self.global.kotlin_incremental);
+            self.global.kotlin_daemon = local.kotlin_daemon.or(self.global.kotlin_daemon);
+            self.global.java_home = local.java_home.or(self.global.java_home);
+            self.global.profile = local.profile.or(self.global.profile);
+            self.global.env.extend(local.env);
+        }
+        self.global.validate()?;
+        Ok(self.global)
+    }
 }
 
 impl Settings {
+    fn preferences(&self) -> BuildPreferences {
+        BuildPreferences {
+            runner: self.runner,
+            kotlin_incremental: self.kotlin_incremental,
+            kotlin_daemon: self.kotlin_daemon,
+            java_home: self.java_home.clone(),
+            profile: self.profile.clone(),
+            env_keys: self.env.keys().cloned().collect(),
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             !self.env.contains_key("JAVA_HOME"),
-            "请在 Quaker 的 maven.toml 中通过 java_home 设置 JDK"
+            "请使用 JDK 路径设置 JAVA_HOME"
         );
         ensure!(
             self.profile
@@ -247,6 +345,100 @@ impl Settings {
         );
         Ok(())
     }
+}
+
+impl MavenSettings {
+    pub(crate) fn view(&self, module: Option<&Path>) -> BuildPreferencesView {
+        BuildPreferencesView {
+            global: self.global.preferences(),
+            local: module
+                .and_then(|m| self.programs.get(m))
+                .map(Settings::preferences)
+                .unwrap_or_default(),
+        }
+    }
+}
+
+pub(crate) fn update_preferences(
+    module: Option<&Path>,
+    change: BuildChange,
+) -> Result<BuildPreferencesView> {
+    let dir = crate::platform::config_dir()?;
+    fs::create_dir_all(&dir)?;
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("maven.toml.lock"))?;
+    lock.lock()?;
+    let config = dir.join("maven.toml");
+    let original = match fs::read_to_string(&config) {
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        text => text?,
+    };
+    let mut document = original
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| anyhow::anyhow!("无法解析 {}", config.display()))?;
+    let create_table = || toml_edit::Item::Table(toml_edit::Table::new());
+    let table = match module {
+        Some(path) => document
+            .entry("programs")
+            .or_insert_with(create_table)
+            .as_table_like_mut()
+            .context("maven.toml 的 programs 应为表")?
+            .entry(utf8(path)?)
+            .or_insert_with(create_table),
+        None => document.entry("global").or_insert_with(create_table),
+    }
+    .as_table_like_mut()
+    .context("Maven 配置项应为表")?;
+    if let BuildChange::Env { key, value } = change {
+        ensure!(
+            !key.is_empty() && !key.contains(['=', '\0']),
+            "环境变量名不能为空或包含等号、空字符"
+        );
+        if let Some(value) = value {
+            ensure!(key != "JAVA_HOME", "请使用 JDK 路径设置 JAVA_HOME");
+            ensure!(!value.contains('\0'), "环境变量值不能包含空字符");
+            let env = table
+                .entry("env")
+                .or_insert_with(create_table)
+                .as_table_like_mut()
+                .context("env 应为表")?;
+            env.insert(&key, toml_edit::value(value));
+        } else if let Some(env) = table.get_mut("env") {
+            env.as_table_like_mut().context("env 应为表")?.remove(&key);
+        }
+    } else {
+        match &change {
+            BuildChange::JavaHome(Some(path)) => {
+                let java = if cfg!(windows) { "java.exe" } else { "java" };
+                ensure!(
+                    path.is_absolute() && path.join("bin").join(java).is_file(),
+                    "请选择包含 bin/java 的 JDK 绝对路径"
+                );
+            }
+            BuildChange::Profile(Some(profile)) => ensure!(
+                !profile.trim().is_empty() && !profile.contains(['\0', '\r', '\n']),
+                "无效的 Maven 应用 profile"
+            ),
+            _ => {}
+        }
+        let patch = serde_json::to_value(change)?;
+        let key = patch["setting"].as_str().context("缺少构建设置名称")?;
+        if let Some(value) = patch["value"].as_str() {
+            table.insert(key, toml_edit::value(value));
+        } else {
+            table.remove(key);
+        }
+    }
+    let text = document.to_string();
+    let settings: MavenSettings =
+        toml::from_str(&text).map_err(|_| anyhow::anyhow!("无法解析 {}", config.display()))?;
+    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+    temp.write_all(text.as_bytes())?;
+    temp.persist(&config)?;
+    Ok(settings.view(module))
 }
 
 pub fn validate_jvm_args(values: &[String]) -> Result<()> {
@@ -302,7 +494,11 @@ pub fn validate_jvm_args(values: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub fn build(cfg: &Config, logs: &Path) -> Result<Launch> {
+fn wrapper(root: &Path) -> PathBuf {
+    root.join(if cfg!(windows) { "mvnw.cmd" } else { "mvnw" })
+}
+
+pub fn build(cfg: &Config, logs: &Path, resolver: &EnvResolver) -> Result<Launch> {
     let root = Path::new(&cfg.root);
     let module = Path::new(&cfg.manifest)
         .parent()
@@ -313,7 +509,9 @@ pub fn build(cfg: &Config, logs: &Path) -> Result<Launch> {
             .any(|t| t.root == cfg.root && t.bin == cfg.bin && t.package == cfg.package),
         "Maven 模块或主类已变更，请重新导入"
     );
-    let mut opts = settings(module)?;
+    let settings = MavenSettings::load()?;
+    let tool = settings.required_tool(module, root);
+    let mut opts = settings.into_settings(module)?;
     let profile = cfg
         .args
         .iter()
@@ -321,6 +519,7 @@ pub fn build(cfg: &Config, logs: &Path) -> Result<Launch> {
         .find_map(|a| a.strip_prefix("--spring.profiles.active="))
         .or(opts.profile.as_deref())
         .unwrap_or("dev");
+    let mut path_prepends = Vec::new();
     let java_home = opts
         .java_home
         .or_else(|| env::var_os("JAVA_HOME").map(PathBuf::from));
@@ -332,9 +531,15 @@ pub fn build(cfg: &Config, logs: &Path) -> Result<Launch> {
             home.display()
         );
         opts.env.insert("JAVA_HOME".into(), utf8(&home)?.into());
+        path_prepends.push(home.join("bin"));
         home.join("bin").join(java_name)
     } else {
-        PathBuf::from("java")
+        let resolved = resolver.resolve("jdk")?;
+        opts.env.extend(resolved.env_vars);
+        if let Some(dir) = resolved.path_prepend {
+            path_prepends.push(dir);
+        }
+        resolved.executable
     };
     for (key, value) in &opts.env {
         ensure!(
@@ -342,12 +547,35 @@ pub fn build(cfg: &Config, logs: &Path) -> Result<Launch> {
             "无效的 Maven 环境变量"
         );
     }
-    let wrapper = root.join(if cfg!(windows) { "mvnw.cmd" } else { "mvnw" });
-    let mut mvn = Command::new(if wrapper.is_file() {
-        wrapper
+    let mvn_program = if let Some(tool) = tool {
+        let resolved = match (tool, opts.env.get("JAVA_HOME")) {
+            ("maven", Some(home)) => resolver.resolve_maven(Path::new(home))?,
+            _ => resolver.resolve(tool)?,
+        };
+        if let Some(dir) = resolved.path_prepend {
+            path_prepends.push(dir);
+        }
+        resolved.executable
     } else {
-        if cfg!(windows) { "mvn.cmd" } else { "mvn" }.into()
-    });
+        wrapper(root)
+    };
+    let mut mvn = Command::new(&mvn_program);
+    if tool == Some("mvnd") {
+        mvn.arg("-T1");
+    }
+    for (mode, property) in [
+        (opts.kotlin_incremental, "kotlin.compiler.incremental"),
+        (opts.kotlin_daemon, "kotlin.compiler.daemon"),
+    ] {
+        if let Some(arg) = mode.and_then(|mode| mode.argument(property)) {
+            mvn.arg(arg);
+        }
+    }
+    if !opts.env.contains_key("PATH")
+        && let Ok(merged) = resolver.merged_path(&path_prepends)
+    {
+        mvn.env("PATH", merged);
+    }
     let output = fs::File::create(logs.join("build"))?;
     mvn.current_dir(root)
         .envs(&opts.env)
@@ -376,7 +604,7 @@ pub fn build(cfg: &Config, logs: &Path) -> Result<Launch> {
             "-Dmdep.regenerateFile=true",
         ])
         .status()
-        .context("调用 Maven 或项目 mvnw")?;
+        .with_context(|| format!("调用 Maven 构建程序 {}", mvn_program.display()))?;
     ensure!(
         status.success(),
         "Maven 编译失败（{status}），请查看构建输出"

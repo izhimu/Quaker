@@ -1,6 +1,8 @@
 """Exercise Quaker IPC using isolated projects, state, and real build tools."""
 import json
 import os
+import shlex
+import shutil
 from pathlib import Path
 import socket
 import subprocess
@@ -35,12 +37,13 @@ class CargoIPC(unittest.TestCase):
         self.sock = self.runtime / "quaker/control.sock"
         self.launch_daemon()
 
-    def launch_daemon(self):
+    def launch_daemon(self, **overrides):
         env = dict(os.environ, XDG_RUNTIME_DIR=str(self.runtime), XDG_CONFIG_HOME=str(self.root / "config"),
                    XDG_STATE_HOME=str(self.root / "%n state"), CARGO_NET_OFFLINE="true")
         if "XDG_RUNTIME_DIR" in os.environ:
             env.setdefault("DBUS_SESSION_BUS_ADDRESS", "unix:path=" + os.environ["XDG_RUNTIME_DIR"] + "/bus")
         binary = os.getenv("QUAKER_TEST_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quakerd"
+        env.update(overrides)
         self.daemon = subprocess.Popen([binary, "--daemon"], env=env, stderr=subprocess.DEVNULL)
         self.addCleanup(self.end_daemon, self.daemon)
         for _ in range(100):
@@ -349,6 +352,160 @@ QUAKER_APP_ENV = "from module"
         self.assertEqual(failed["status"], "failed")
         self.assertIn("Shared.java", self.call("logs", run_id=failed["id"], stream="build")["text"])
 
+    def test_maven_runner_selection_and_missing_mvnd(self):
+        module = self.root / "runner project"
+        module.mkdir()
+        (module / "pom.xml").write_text(
+            "<project><artifactId>app</artifactId><properties>"
+            "<start-class>sample.Main</start-class></properties></project>"
+        )
+        tools = self.root / "runner-bin"
+        tools.mkdir()
+        jdk = self.root / "jdk"
+        (jdk / "bin").mkdir(parents=True)
+        (jdk / "bin/java").touch()
+        self.end_daemon(self.daemon)
+        self.launch_daemon(PATH=str(tools), JAVA_HOME=str(jdk))
+        self.call("env_configure", scan_user_managers=False, toggle_env=["mvnd", True])
+        cfg, = self.call("import", path=str(module))
+        wrapper = module / "mvnw"
+        daemon = tools / "mvnd"
+        for executable in (wrapper, daemon):
+            executable.write_text(
+                '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "mvnd 1.0.6"; exit 0; fi\n'
+                'echo "$0 $*"\nexit 1\n'
+            )
+            executable.chmod(0o755)
+        settings = self.root / "config/quaker/maven.toml"
+        for config, expected in [
+            ("", wrapper),
+            ('[global]\nrunner="mvnd"\n', daemon),
+            (f'[global]\nrunner="mvnd"\n[programs."{module}"]\nrunner="auto"\n', wrapper),
+        ]:
+            settings.write_text(config)
+            result = self.rpc("start", config_id=cfg["id"])
+            self.assertEqual(result["error"]["code"], "BUILD_FAILED")
+            run = self.call("runs", config_id=cfg["id"])[0]
+            log = self.call("logs", run_id=run["id"], stream="build")["text"]
+            self.assertIn(str(expected), log)
+            self.assertEqual("-T1" in log, expected == daemon)
+            self.assertIn("compile dependency:build-classpath", log)
+
+        settings.write_text(f'[programs."{module}"]\nrunner="mvnd"\n')
+        daemon.unlink()
+        result = self.rpc("start", config_id=cfg["id"])
+        self.assertEqual(result["error"]["code"], "TOOLCHAIN_MISSING")
+        self.assertIn("[mvnd]", result["error"]["message"])
+        snapshot = self.call("env_check", refresh=True)
+        by_id = {item["id"]: item for item in snapshot["environments"]}
+        self.assertEqual(by_id["mvnd"]["related_projects"], 1)
+        self.assertEqual(by_id["maven"]["related_projects"], 0)
+        issues = [i["env_id"] for i in snapshot["project_issues"]]
+        self.assertIn("mvnd", issues)
+        self.assertNotIn("maven", issues)
+
+    def test_maven_resolution_uses_project_java_home(self):
+        project = self.root / "local-jdk"
+        project.mkdir()
+        (project / "pom.xml").write_text(
+            "<project><artifactId>app</artifactId><properties>"
+            "<start-class>example.Main</start-class></properties></project>"
+        )
+        cfg, = self.call("import", path=str(project))
+        jdk = self.root / "configured jdk"
+        (jdk / "bin").mkdir(parents=True)
+        (jdk / "bin/java").touch()
+        self.call("maven_build_configure", project_id=cfg["project_id"],
+                  change={"setting": "java_home", "value": str(jdk)})
+        self.end_daemon(self.daemon)
+        tools = self.root / "mvn-bin"
+        tools.mkdir()
+        mvn = tools / "mvn"
+        mvn.write_text(
+            '#!/bin/sh\n'
+            f'[ "$JAVA_HOME" = {shlex.quote(str(jdk))} ] || exit 2\n'
+            'if [ "$1" = "-version" ]; then echo "Apache Maven 3.9.9"; exit 0; fi\n'
+            'echo "build with configured JDK"; exit 1\n'
+        )
+        mvn.chmod(0o755)
+        self.launch_daemon(PATH=str(tools), JAVA_HOME=str(self.root / "unconfigured"))
+        self.call("env_configure", scan_user_managers=False)
+        result = self.rpc("start", config_id=cfg["id"])
+        self.assertEqual(result["error"]["code"], "BUILD_FAILED")
+        run, = self.call("runs", config_id=cfg["id"])
+        self.assertIn("build with configured JDK", self.call("logs", run_id=run["id"], stream="build")["text"])
+
+    def test_graphical_maven_preferences_apply_to_build_and_preserve_existing_settings(self):
+        module = self.root / "module"
+        module.mkdir()
+        pom = '<project><artifactId>app</artifactId><properties><start-class>example.Main</start-class></properties></project>'
+        (module / "pom.xml").write_text(pom)
+        cfg, = self.call("import", path=str(module))
+        scope = {"project_id": cfg["project_id"]}
+        wrapper = module / "mvnw"
+        wrapper.write_text('#!/bin/sh\nprintf "%s\\n" "$@" "$MODULE_ENV" "$JAVA_HOME"\nexit 1\n')
+        wrapper.chmod(0o755)
+        config = self.root / "config/quaker/maven.toml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        jdk = self.root / "jdk"
+        (jdk / "bin").mkdir(parents=True)
+        (jdk / "bin/java").touch()
+        config.write_text(f'# existing settings\n[global]\nprofile="demo"\njava_home="{jdk}"\n[global.env]\nAPP_KEY="private-value"\n')
+
+        def change(setting, value, **target):
+            return self.call("maven_build_configure", change={"setting": setting, "value": value}, **target)
+
+        def build_log():
+            result = self.rpc("start", config_id=cfg["id"])
+            self.assertEqual(result["error"]["code"], "BUILD_FAILED")
+            run = self.call("runs", config_id=cfg["id"])[0]
+            return self.call("logs", run_id=run["id"], stream="build")["text"]
+
+        change("runner", "mvnd")
+        change("kotlin_incremental", "on")
+        change("kotlin_daemon", "off")
+        change("runner", "auto", **scope)
+        self.assertIn("-Dkotlin.compiler.incremental=true", build_log())
+        change("kotlin_incremental", "project", **scope)
+        change("kotlin_daemon", "on", **scope)
+        log = build_log()
+        self.assertNotIn("kotlin.compiler.incremental", log)
+        self.assertIn("-Dkotlin.compiler.daemon=true", log)
+        change("kotlin_daemon", None, **scope)
+        self.assertIn("-Dkotlin.compiler.daemon=false", build_log())
+        view = self.call("maven_build_settings", **scope)
+        self.assertEqual(view["global"]["runner"], "mvnd")
+        self.assertEqual(view["local"]["kotlin_incremental"], "project")
+        self.assertIsNone(view["local"]["kotlin_daemon"])
+        self.assertEqual(view["global"]["env_keys"], ["APP_KEY"])
+        self.assertEqual(view["global"]["java_home"], str(jdk))
+        self.assertEqual(view["global"]["profile"], "demo")
+        change("profile", "staging", **scope)
+        change("java_home", str(jdk), **scope)
+        change("env", {"key": "MODULE_ENV", "value": "global-env"})
+        change("env", {"key": "MODULE_ENV", "value": "module-env"}, **scope)
+        log = build_log()
+        self.assertIn("-Dprofiles.active=staging", log)
+        self.assertIn("module-env", log)
+        self.assertIn(str(jdk), log)
+        change("profile", None, **scope)
+        change("java_home", None, **scope)
+        change("env", {"key": "MODULE_ENV", "value": None}, **scope)
+        log = build_log()
+        self.assertIn("-Dprofiles.active=demo", log)
+        self.assertIn("global-env", log)
+        before = config.read_text()
+        for setting, value in [("env", {"key": "JAVA_HOME", "value": "secret"}),
+                               ("env", {"key": "A=B", "value": "secret"}),
+                               ("profile", " "), ("java_home", "relative")]:
+            result = self.rpc("maven_build_configure", change={"setting": setting, "value": value}, **scope)
+            self.assertIn("error", result)
+        self.assertEqual(config.read_text(), before)
+        self.assertNotIn("private-value", str(view))
+        self.assertIn('APP_KEY="private-value"', config.read_text())
+        self.assertIn("# existing settings", config.read_text())
+        self.assertEqual((module / "pom.xml").read_text(), pom)
+
     def test_settings_inheritance(self):
         (self.project / "src/bin").mkdir()
         (self.project / "src/bin/extra.rs").write_text("fn main() {}")
@@ -638,6 +795,44 @@ QUAKER_APP_ENV = "from module"
         self.assertEqual(output.strip(), subprocess.check_output(
             [repo / "target/debug/quakerd", "--version"], text=True).strip())
 
+    def test_restart_during_build_leaves_request_running(self):
+        from concurrent.futures import ThreadPoolExecutor
+        module = self.root / "module"
+        module.mkdir()
+        (module / "pom.xml").write_text(
+            '<project><artifactId>test</artifactId><properties><start-class>example.Main</start-class></properties></project>'
+        )
+        cfg, = self.call("import", path=str(module))
+        (module / "mvnw").write_text(
+            '#!/bin/sh\ntouch building\nwhile [ ! -f release ]; do sleep .05; done\nexit 1\n')
+        (module / "mvnw").chmod(0o755)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            build = executor.submit(self.rpc, "start", config_id=cfg["id"])
+            try:
+                for _ in range(100):
+                    if (module / "building").exists() or build.done():
+                        break
+                    time.sleep(.05)
+                self.assertTrue((module / "building").exists())
+                self.assertEqual(self.rpc("prepare_daemon_restart")["error"]["code"], "BUSY")
+                self.assertEqual(self.call("daemon_info")["pid"], self.daemon.pid)
+            finally:
+                (module / "release").touch()
+            self.assertEqual(build.result(timeout=5)["error"]["code"], "BUILD_FAILED")
+
+    def test_restart_releases_locks_for_new_daemon(self):
+        original_pid = self.daemon.pid
+        cfg, = self.call("import", path=str(self.project))
+        self.assertFalse(self.rpc("prepare_daemon_restart", extra=True)["ok"])
+        self.assertEqual(self.call("daemon_info")["pid"], original_pid)
+        self.assertEqual(self.call("prepare_daemon_restart")["pid"], original_pid)
+        old = self.daemon
+        self.launch_daemon()
+        self.assertEqual(old.wait(timeout=5), 0)
+        self.assertEqual(self.call("daemon_info")["pid"], self.daemon.pid)
+        self.assertNotEqual(original_pid, self.daemon.pid)
+        self.assertEqual(self.call("list")[0]["id"], cfg["id"])
+
     @unittest.skipUnless(os.getenv("QUAKER_TEST_SYSTEMD") == "1", "requires systemd user manager")
     def test_managed_service_survives_reconnect(self):
         cfg, = self.call("import", path=str(self.project))
@@ -654,7 +849,7 @@ QUAKER_APP_ENV = "from module"
             time.sleep(.04)
         self.assertEqual(text.splitlines(), args)
         self.assertIn("test service started", self.call("logs", run_id=run["id"], stream="stderr")["text"])
-        self.end_daemon(self.daemon)
+        self.assertEqual(self.call("prepare_daemon_restart")["pid"], self.daemon.pid)
         self.launch_daemon()
         saved, = self.call("list")
         self.assertEqual(saved["current_run"]["id"], run["id"])
@@ -737,6 +932,172 @@ QUAKER_APP_ENV = "from module"
             [cli, "delete-run", cfg["id"], run["id"]], env=cli_env, text=True
         ))
         self.assertFalse(deleted["cleanup_pending"])
+
+    def test_scan_reuses_cargo_resolution_for_success_and_failure(self):
+        group = self.root / "repos"
+        for name in ("first", "second", "third"):
+            shutil.copytree(self.project, group / name)
+        self.end_daemon(self.daemon)
+        tools = self.root / "tools"
+        tools.mkdir()
+        counter = self.root / "cargo-version-calls"
+        cargo = shutil.which("cargo")
+        self.assertIsNotNone(cargo)
+        wrapper = tools / "cargo"
+        wrapper.write_text(
+            '#!/bin/sh\nif [ "$1" = "--version" ]; then\n'
+            f'  echo called >> {shlex.quote(str(counter))}\nfi\n'
+            f'exec {shlex.quote(cargo)} "$@"\n'
+        )
+        wrapper.chmod(0o755)
+        (tools / "rustc").symlink_to(shutil.which("rustc"))
+        self.launch_daemon(PATH=str(tools))
+        self.call("env_configure", scan_user_managers=False)
+        self.assertEqual(len(self.call("scan_group", path=str(group))["projects"]), 3)
+        self.assertEqual(counter.read_text().splitlines(), ["called"])
+
+        # A subsequent scan must retry resolution, but only once for all three manifests.
+        wrapper.write_text(f'#!/bin/sh\necho failed >> {shlex.quote(str(counter))}\nexit 1\n')
+        self.assertFalse(self.rpc("scan_group", path=str(group))["ok"])
+        self.assertEqual(counter.read_text().splitlines(), ["called", "failed"])
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node for a managed Yarn launcher")
+    def test_cancel_package_install_preserves_registered_version(self):
+        self.end_daemon(self.daemon)
+        tools = self.root / "node tools"
+        tools.mkdir()
+        (tools / "node").symlink_to(shutil.which("node"))
+        data = self.root / "data"
+        original = data / "quaker/toolchains/yarn/1.22.22"
+        (original / "bin").mkdir(parents=True)
+        executable = original / "bin/yarn"
+        executable.write_text("#!/usr/bin/env node\nconsole.log('1.22.22')\n")
+        executable.chmod(0o755)
+        config = self.root / "config/quaker/toolchains.toml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        node_version = subprocess.check_output([tools / "node", "--version"], text=True).strip()
+        config.write_text(
+            'scan_user_managers=false\n[managed.yarn]\nversion="1.22.22"\n'
+            f'install_dir="{original}"\nexecutable="{executable}"\n'
+            f'[managed.node]\nversion="{node_version}"\ninstall_dir="{tools}"\n'
+            f'executable="{tools / "node"}"\n'
+        )
+        marker = self.root / "npm-pid"
+        npm = tools / "npm"
+        npm.write_text(f'#!/bin/sh\necho $$ > {shlex.quote(str(marker))}\nexec /bin/sleep 60\n')
+        npm.chmod(0o755)
+        empty_path = self.root / "empty-bin"
+        empty_path.mkdir()
+        self.launch_daemon(PATH=str(empty_path), XDG_DATA_HOME=str(data))
+        job = self.call("env_install", env_id="yarn")
+        for _ in range(100):
+            if marker.exists() and marker.read_text().strip():
+                break
+            time.sleep(0.025)
+        pid = int(marker.read_text())
+        self.call("env_cancel_install", job_id=job["job_id"])
+        for _ in range(100):
+            status, = self.call("env_install_status", job_id=job["job_id"])
+            if status["phase"] == "cancelled":
+                break
+            time.sleep(0.025)
+        self.assertEqual(status["phase"], "cancelled")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        self.assertTrue(executable.is_file())
+        self.assertEqual(self.call("env_configure")["managed"]["yarn"]["install_dir"], str(original))
+        self.assertEqual(list((original.parents[1] / ".staging").iterdir()), [])
+        npm.write_text("#!/bin/sh\nexit 1\n")
+        failed = self.call("env_install", env_id="yarn", version="unavailable")
+        for _ in range(100):
+            last, = self.call("env_install_status", job_id=failed["job_id"])
+            if last["phase"] == "failed":
+                break
+            time.sleep(0.025)
+        self.assertEqual(last["phase"], "failed")
+        yarn = next(e for e in self.call("env_check", refresh=True)["environments"] if e["id"] == "yarn")
+        self.assertEqual((yarn["status"], yarn["version"]), ("available", "1.22.22"))
+
+    def test_env_check_toggles_and_toolchain_missing(self):
+        snap = self.call("env_check", refresh=True)
+        env_ids = {item["id"]: item for item in snap["environments"]}
+        for expected in ("jdk", "maven", "node", "pnpm", "yarn", "rust"):
+            self.assertIn(expected, env_ids)
+        self.assertTrue(snap["host_checks"])
+        self.assertTrue(snap["auto_preflight_check"])
+
+        # Toggle an environment off and ensure env_check marks it disabled.
+        self.call("env_configure", toggle_env=["maven", False], policy="managed_first", mirror="cn")
+        updated = self.call("env_check", refresh=True)
+        self.assertEqual(updated["policy"], "managed_first")
+        self.assertEqual(updated["mirror"], "cn")
+        maven_item = next(i for i in updated["environments"] if i["id"] == "maven")
+        self.assertFalse(maven_item["enabled"])
+        self.assertEqual(maven_item["status"], "disabled")
+
+        # Re-enable via CLI and check CLI env check output.
+        cli = os.getenv("QUAKER_TEST_CLI_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quakerd"
+        cli_env = dict(
+            os.environ,
+            XDG_RUNTIME_DIR=str(self.runtime),
+            XDG_CONFIG_HOME=str(self.root / "config"),
+            XDG_STATE_HOME=str(self.root / "%n state"),
+        )
+        toggled = json.loads(subprocess.check_output(
+            [cli, "env", "toggle", "maven", "on"], env=cli_env, text=True
+        ))
+        self.assertTrue(toggled["enabled_envs"]["maven"])
+
+        # Import a Node project requiring pnpm while pnpm is absent from PATH -> TOOLCHAIN_MISSING.
+        pnpm_proj = self.node_project(self.root / "pnpm-web")
+        (pnpm_proj / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+        cfg, = self.call("import", path=str(pnpm_proj))
+
+        # Ensure an isolated daemon with a fake bin dir that has node/cargo/npm but NO pnpm.
+        self.end_daemon(self.daemon)
+        fake_bin = self.root / "fake-bin"
+        fake_bin.mkdir()
+        fake_node = fake_bin / "node"
+        fake_node.write_text("#!/bin/sh\necho v22.14.0\n")
+        fake_node.chmod(0o755)
+        isolated_env = dict(
+            PATH=str(fake_bin),
+            HOME=str(self.root / "empty-home"),
+            XDG_RUNTIME_DIR=str(self.runtime),
+            XDG_CONFIG_HOME=str(self.root / "config"),
+            XDG_STATE_HOME=str(self.root / "%n state"),
+        )
+        (self.root / "empty-home").mkdir(exist_ok=True)
+        if "XDG_RUNTIME_DIR" in os.environ:
+            isolated_env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + os.environ["XDG_RUNTIME_DIR"] + "/bus"
+        binary = os.getenv("QUAKER_TEST_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quakerd"
+        self.daemon = subprocess.Popen([binary, "--daemon"], env=isolated_env, stderr=subprocess.DEVNULL)
+        self.addCleanup(self.end_daemon, self.daemon)
+        for _ in range(100):
+            try:
+                self.rpc("list")
+                break
+            except (FileNotFoundError, ConnectionRefusedError):
+                time.sleep(0.025)
+        self.call("env_configure", toggle_env=["node", False], scan_user_managers=False)
+        calls = self.root / "node-version-calls"
+        fake_node.write_text(f'#!/bin/sh\necho called >> {shlex.quote(str(calls))}\necho v22.14.0\n')
+        self.call("env_configure", auto_preflight_check=False, toggle_env=["node", True])
+        self.assertIsNone(self.call("env_preflight")["snapshot"])
+        self.assertFalse(calls.exists())
+        manual = self.call("env_check", refresh=True)
+        self.assertFalse(manual["auto_preflight_check"])
+        self.assertTrue(calls.exists())
+        calls.unlink()
+        self.call("env_configure", auto_preflight_check=True, toggle_env=["node", False])
+        snapshot = self.call("env_preflight")["snapshot"]
+        self.assertFalse(calls.exists())
+        self.assertTrue(any("node_modules" in i["message"] for i in snapshot["project_issues"]))
+
+        err = self.rpc("start", config_id=cfg["id"])
+        self.assertFalse(err["ok"])
+        self.assertEqual(err["error"]["code"], "TOOLCHAIN_MISSING")
+        self.assertIn("[pnpm]", err["error"]["message"])
 
 
 if __name__ == "__main__":
