@@ -2,6 +2,7 @@ use super::{EnvSource, HostCheck};
 use regex::Regex;
 use std::{
     env, fs,
+    io::{Read, Seek},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::LazyLock,
@@ -146,6 +147,7 @@ pub fn search_directories(scan_user_managers: bool) -> Vec<(PathBuf, EnvSource)>
             push(local.join("pnpm"), EnvSource::UserManager);
         }
         if let Some(pf) = env::var_os("ProgramFiles").map(PathBuf::from) {
+            push(pf.join("nodejs"), EnvSource::SystemPath);
             for vendor in ["Eclipse Adoptium", "Java", "Microsoft"] {
                 if let Ok(entries) = fs::read_dir(pf.join(vendor)) {
                     for entry in entries.filter_map(Result::ok) {
@@ -165,11 +167,14 @@ pub fn run_probe_command(
     args: &[&str],
     extra_env: &[(&str, &Path)],
 ) -> Option<(bool, String)> {
+    // Some tools wait for their output to drain before exiting. A temporary
+    // file lets the deadline apply even when the output exceeds a pipe buffer.
+    let mut capture = tempfile::tempfile().ok()?;
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(capture.try_clone().ok()?)
+        .stderr(capture.try_clone().ok()?);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -180,9 +185,9 @@ pub fn run_probe_command(
     }
     let mut child = cmd.spawn().ok()?;
     let deadline = Instant::now() + PROBE_TIMEOUT;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
             _ => {
                 let _ = child.kill();
@@ -190,16 +195,11 @@ pub fn run_probe_command(
                 return None;
             }
         }
-    }
-    let output = child.wait_with_output().ok()?;
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    if !output.stderr.is_empty() {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&String::from_utf8_lossy(&output.stderr));
-    }
-    Some((output.status.success(), text))
+    };
+    capture.rewind().ok()?;
+    let mut output = Vec::new();
+    capture.take(64 * 1024).read_to_end(&mut output).ok()?;
+    Some((status.success(), String::from_utf8_lossy(&output).into_owned()))
 }
 
 static VERSION_RE: LazyLock<Regex> =
@@ -318,6 +318,20 @@ pub fn check_host_capabilities() -> Vec<HostCheck> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_can_finish_after_writing_more_than_a_pipe_buffer() {
+        #[cfg(unix)]
+        let (program, args) = ("head", vec!["-c", "1048576", "/dev/zero"]);
+        #[cfg(windows)]
+        let (program, args) = (
+            "powershell.exe",
+            vec!["-NoProfile", "-Command", "[Console]::Write('x' * 1048576)"],
+        );
+        let (success, output) = run_probe_command(Path::new(program), &args, &[]).unwrap();
+        assert!(success);
+        assert_eq!(output.len(), 64 * 1024);
+    }
 
     #[test]
     fn parses_versions_and_java_majors() {

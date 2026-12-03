@@ -131,6 +131,9 @@ def verify(binary, root):
 
 
 if __name__ == "__main__":
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
     if sys.platform not in {"darwin", "win32"}:
         raise SystemExit("This test needs a native macOS or Windows runner.")
     # Short private path fits the macOS sockaddr_un limit, including in CI.

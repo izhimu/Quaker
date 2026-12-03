@@ -129,6 +129,7 @@ fn resolve_standard(
     extra_env: &[(&str, &Path)],
 ) -> Result<ResolvedEnv> {
     let candidates = ordered_candidates(ctx, env_id, bin_names, Vec::new());
+    let first_path = candidates.first().map(|c| c.executable.clone());
     for cand in candidates {
         if let Some((ok, output)) = run_probe_command(&cand.executable, version_args, extra_env)
             && ok
@@ -143,6 +144,9 @@ fn resolve_standard(
                 path_prepend,
             });
         }
+    }
+    if let Some(path) = first_path {
+        anyhow::bail!("已找到 {}，但 {env_id} 版本检查未成功", path.display());
     }
     anyhow::bail!("未在 PATH、用户目录或 Quaker 托管目录找到 {env_id}");
 }
