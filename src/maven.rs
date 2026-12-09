@@ -498,7 +498,12 @@ fn wrapper(root: &Path) -> PathBuf {
     root.join(if cfg!(windows) { "mvnw.cmd" } else { "mvnw" })
 }
 
-pub fn build(cfg: &Config, logs: &Path, resolver: &EnvResolver) -> Result<Launch> {
+pub fn build(
+    cfg: &Config,
+    logs: &Path,
+    resolver: &EnvResolver,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<Launch> {
     let root = Path::new(&cfg.root);
     let module = Path::new(&cfg.manifest)
         .parent()
@@ -512,13 +517,28 @@ pub fn build(cfg: &Config, logs: &Path, resolver: &EnvResolver) -> Result<Launch
     let settings = MavenSettings::load()?;
     let tool = settings.required_tool(module, root);
     let mut opts = settings.into_settings(module)?;
-    let profile = cfg
-        .args
-        .iter()
-        .rev()
-        .find_map(|a| a.strip_prefix("--spring.profiles.active="))
+    let cfg_env = crate::store::env_entries_to_map(&cfg.env);
+    let profile = extra_env
+        .get("SPRING_PROFILES_ACTIVE")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            cfg.args
+                .iter()
+                .rev()
+                .find_map(|a| a.strip_prefix("--spring.profiles.active="))
+        })
+        .or_else(|| {
+            cfg_env
+                .get("SPRING_PROFILES_ACTIVE")
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
         .or(opts.profile.as_deref())
-        .unwrap_or("dev");
+        .unwrap_or("dev")
+        .to_owned();
+    opts.env.extend(cfg_env);
+    opts.env.extend(extra_env.clone());
     let mut path_prepends = Vec::new();
     let java_home = opts
         .java_home

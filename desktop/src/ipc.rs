@@ -5,7 +5,7 @@ use std::{
 };
 
 use quaker_backend::{
-    ArgumentKind,
+    ArgumentKind, Stack, StackActionReport, StackEnvVar, StackItemInput,
     env::{EnvCheckSnapshot, EnvConfig, EnvInstallJob},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -34,6 +34,10 @@ pub struct Config {
     pub jvm_args: Vec<String>,
     #[serde(default)]
     pub jvm_args_source: String,
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default)]
+    pub env_source: String,
     pub current_run: Option<Run>,
 }
 
@@ -42,12 +46,13 @@ impl Config {
         match kind {
             ArgumentKind::App => (&self.args, &self.args_source),
             ArgumentKind::Jvm => (&self.jvm_args, &self.jvm_args_source),
+            ArgumentKind::Env => (&self.env, &self.env_source),
         }
     }
 }
 
 fn argument_params(mut params: Value, kind: ArgumentKind) -> Value {
-    if kind == ArgumentKind::Jvm {
+    if kind != ArgumentKind::App {
         params["argument_kind"] = json!(kind);
     }
     params
@@ -109,6 +114,12 @@ pub struct Run {
     pub config_id: String,
     pub status: String,
     pub detail: String,
+    #[serde(default)]
+    pub stack_id: Option<String>,
+    #[serde(default)]
+    pub stack_name: Option<String>,
+    #[serde(default)]
+    pub env_fingerprint: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -189,6 +200,24 @@ impl IpcError {
                 && error.message.contains("unknown field `argument_kind`")
             {
                 Some(Self::JVM_UPDATE_MESSAGE)
+            } else if params["argument_kind"] == "env"
+                && (error.message.contains("unknown variant `env`")
+                    || error.message.contains("unknown field `argument_kind`"))
+            {
+                Some("当前后台版本不支持环境变量参数。请使用新版 Quaker 重启后台后重试。")
+            } else if matches!(
+                method,
+                "stacks"
+                    | "stack"
+                    | "create_stack"
+                    | "update_stack"
+                    | "delete_stack"
+                    | "start_stack"
+                    | "stop_stack"
+                    | "restart_stack"
+            ) && error.message == "未知方法"
+            {
+                Some("当前后台版本不支持编排组功能。请使用新版 Quaker 重启后台后重试。")
             } else if method == "type_configure"
                 && params["args"].is_null()
                 && error.message == "invalid type: null, expected a sequence"
@@ -198,6 +227,8 @@ impl IpcError {
                 Some("当前后台版本不支持删除运行记录。请使用新版 Quaker 重启后台后重试。")
             } else if method == "delete_runs" && error.message == "未知方法" {
                 Some("当前后台版本不支持批量删除运行记录。请使用新版 Quaker 重启后台后重试。")
+            } else if method == "delete_project" && error.message == "未知方法" {
+                Some("当前后台版本不支持删除项目。请使用新版 Quaker 重启后台后重试。")
             } else if method == "prepare_daemon_restart" && error.message == "未知方法" {
                 Some("当前后台版本不支持从设置重启。请先手动退出旧后台，再点击「重连并刷新项目」。")
             } else if method == "runtime_dashboard" && error.message == "未知方法" {
@@ -298,6 +329,13 @@ impl IpcClient {
 
     pub fn projects(&self) -> Result<Vec<Project>, IpcError> {
         self.call("projects", json!({}))
+    }
+
+    pub fn delete_project(
+        &self,
+        project_id: &str,
+    ) -> Result<quaker_backend::DeletedProject, IpcError> {
+        self.call("delete_project", json!({ "project_id": project_id }))
     }
 
     pub fn groups(&self) -> Result<Vec<Group>, IpcError> {
@@ -422,8 +460,79 @@ impl IpcClient {
         )
     }
 
-    pub fn start(&self, config_id: String) -> Result<Run, IpcError> {
-        self.call("start", json!({ "config_id": config_id }))
+    pub fn start_with_stack(
+        &self,
+        config_id: String,
+        stack_id: Option<String>,
+    ) -> Result<Run, IpcError> {
+        let mut params = json!({ "config_id": config_id });
+        if let Some(stack_id) = stack_id {
+            params["stack_id"] = json!(stack_id);
+        }
+        self.call("start", params)
+    }
+
+    pub fn stacks(&self) -> Result<Vec<Stack>, IpcError> {
+        self.call("stacks", json!({}))
+    }
+
+    pub fn create_stack(
+        &self,
+        name: String,
+        description: String,
+        items: Vec<StackItemInput>,
+        env: Vec<StackEnvVar>,
+    ) -> Result<Stack, IpcError> {
+        self.call(
+            "create_stack",
+            json!({
+                "name": name,
+                "description": description,
+                "items": items,
+                "env": env,
+            }),
+        )
+    }
+
+    pub fn update_stack(
+        &self,
+        stack_id: String,
+        name: Option<String>,
+        description: Option<String>,
+        items: Option<Vec<StackItemInput>>,
+        env: Option<Vec<StackEnvVar>>,
+    ) -> Result<Stack, IpcError> {
+        let mut params = json!({ "stack_id": stack_id });
+        if let Some(name) = name {
+            params["name"] = json!(name);
+        }
+        if let Some(description) = description {
+            params["description"] = json!(description);
+        }
+        if let Some(items) = items {
+            params["items"] = json!(items);
+        }
+        if let Some(env) = env {
+            params["env"] = json!(env);
+        }
+        self.call("update_stack", params)
+    }
+
+    pub fn delete_stack(&self, stack_id: &str) -> Result<(), IpcError> {
+        let _: Value = self.call("delete_stack", json!({ "stack_id": stack_id }))?;
+        Ok(())
+    }
+
+    pub fn start_stack(&self, stack_id: &str) -> Result<StackActionReport, IpcError> {
+        self.call("start_stack", json!({ "stack_id": stack_id }))
+    }
+
+    pub fn restart_stack(&self, stack_id: &str) -> Result<StackActionReport, IpcError> {
+        self.call("restart_stack", json!({ "stack_id": stack_id }))
+    }
+
+    pub fn stop_stack(&self, stack_id: &str) -> Result<StackActionReport, IpcError> {
+        self.call("stop_stack", json!({ "stack_id": stack_id }))
     }
 
     pub fn stop(&self, config_id: String, run_id: String) -> Result<Run, IpcError> {
@@ -593,5 +702,19 @@ mod tests {
         assert_eq!(explicit.into_override(), Some(vec![]));
         assert_eq!(inherited.into_override(), None);
         assert!(from_value::<TypeSettings>(json!({"configured": false})).is_err());
+    }
+
+    #[test]
+    fn delete_project_unknown_method_maps_to_backend_update_required() {
+        let err = super::IpcError::backend(
+            super::ResponseError {
+                code: "INVALID".into(),
+                message: "未知方法".into(),
+            },
+            "delete_project",
+            &json!({"project_id": "proj-1"}),
+        );
+        assert_eq!(err.code, super::IpcError::BACKEND_UPDATE_REQUIRED);
+        assert!(err.message.contains("删除项目"));
     }
 }

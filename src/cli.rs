@@ -31,21 +31,31 @@ pub const HELP: &str = concat!(
     "  delete-run <config-id> <run-id>\n",
     "                                Delete an exited or failed run and its logs\n",
     "  import <absolute-path>        Import a Maven, Cargo, or Node project directory\n",
+    "  delete-project <project-id>   Delete a registered project, its launch configs, and run history\n",
     "  scan-group <absolute-path>    Scan a parent directory and create/update a group\n",
     "  create-group <name> [id...]   Create a project group\n",
     "  add-to-group <group-id> <project-id>...\n",
     "                                Add projects to a group\n",
     "  remove-from-group <group-id> <project-id>...\n",
     "                                Remove projects from a group\n",
-    "  configure <config-id> [--jvm] (--inherit | --empty | -- [arg...])\n",
-    "                                Configure or reset target-level arguments\n",
-    "  project-settings <project-id> [--jvm]\n",
-    "                                Read project-level argument overrides\n",
-    "  project-configure <project-id> [--jvm] (--inherit | --empty | -- [arg...])\n",
-    "                                Configure or reset project-level arguments\n",
-    "  type-settings <kind> [--jvm]  Read type-level argument overrides (maven|cargo|node)\n",
-    "  type-configure <kind> [--jvm] (--inherit | --empty | -- [arg...])\n",
-    "                                Configure or reset type-level arguments\n",
+    "  stacks                        List all orchestration stacks\n",
+    "  stack <stack-id>              Show one orchestration stack\n",
+    "  create-stack <name> [--desc D] [--config C]... [--env K=V]...\n",
+    "                                Create an orchestration stack\n",
+    "  delete-stack <stack-id>       Delete an orchestration stack\n",
+    "  start-stack <stack-id>        Start all enabled targets in a stack\n",
+    "  stop-stack <stack-id>         Stop all running targets in a stack\n",
+    "  restart-stack <stack-id>      Restart all enabled targets in a stack\n",
+    "  configure <config-id> [--jvm|--env] (--inherit | --empty | -- [arg...])\n",
+    "                                Configure or reset target-level arguments or env\n",
+    "  project-settings <project-id> [--jvm|--env]\n",
+    "                                Read project-level argument or env overrides\n",
+    "  project-configure <project-id> [--jvm|--env] (--inherit | --empty | -- [arg...])\n",
+    "                                Configure or reset project-level arguments or env\n",
+    "  type-settings <kind> [--jvm|--env]\n",
+    "                                Read type-level argument or env overrides (maven|cargo|node)\n",
+    "  type-configure <kind> [--jvm|--env] (--inherit | --empty | -- [arg...])\n",
+    "                                Configure or reset type-level arguments or env\n",
     "  check                         Check the local backend connection\n",
     "  env <subcommand>              Check, toggle, and install runtime environments\n",
     "  skill [status|install|update] Print SKILL.md, or check/install/update ~/.agents/skills/quaker",
@@ -226,9 +236,12 @@ pub fn dispatch(args: &[OsString]) -> Option<Result<()>> {
     match command {
         "resolve-path" | "group-projects" | "groups" | "projects" | "list" | "dashboard"
         | "status" | "start" | "stop" | "restart" | "runs" | "logs" | "delete-run" | "import"
-        | "scan-group" | "create-group" | "add-to-group" | "remove-from-group" | "configure"
-        | "project-settings" | "project-configure" | "type-settings" | "type-configure"
-        | "check" | "env" | "skill" => Some(run(command, &args[1..])),
+        | "delete-project" | "scan-group" | "create-group" | "add-to-group"
+        | "remove-from-group" | "stacks" | "stack" | "create-stack" | "delete-stack"
+        | "start-stack" | "stop-stack" | "restart-stack" | "configure" | "project-settings"
+        | "project-configure" | "type-settings" | "type-configure" | "check" | "env" | "skill" => {
+            Some(run(command, &args[1..]))
+        }
         _ => None,
     }
 }
@@ -290,7 +303,17 @@ fn parse_settings_target(args: &[OsString], target_name: &str) -> Result<(String
     for arg in args {
         let s = arg.to_str().context("INVALID: 参数必须是有效的 UTF-8")?;
         if s == "--jvm" {
+            ensure!(
+                argument_kind == ArgumentKind::App,
+                "INVALID: --jvm 与 --env 不能同时指定"
+            );
             argument_kind = ArgumentKind::Jvm;
+        } else if s == "--env" {
+            ensure!(
+                argument_kind == ArgumentKind::App,
+                "INVALID: --jvm 与 --env 不能同时指定"
+            );
+            argument_kind = ArgumentKind::Env;
         } else if s.starts_with('-') {
             bail!("INVALID: 未知选项 {s}");
         } else if target.is_none() {
@@ -330,7 +353,17 @@ fn parse_configure_args(
             mode = Some(Some(collected));
             break;
         } else if s == "--jvm" {
+            ensure!(
+                argument_kind == ArgumentKind::App,
+                "INVALID: --jvm 与 --env 不能同时指定"
+            );
             argument_kind = ArgumentKind::Jvm;
+        } else if s == "--env" {
+            ensure!(
+                argument_kind == ArgumentKind::App,
+                "INVALID: --jvm 与 --env 不能同时指定"
+            );
+            argument_kind = ArgumentKind::Env;
         } else if s == "--inherit" {
             ensure!(mode.is_none(), "INVALID: 参数模式不能重复指定");
             mode = Some(None);
@@ -443,6 +476,10 @@ fn run(command: &str, args: &[OsString]) -> Result<()> {
             }),
         )?,
         ("import", [path]) => lookup("import", &json!({"path": absolute_utf8_path(path)?}))?,
+        ("delete-project", [project_id]) => lookup(
+            "delete_project",
+            &json!({"project_id": utf8_arg(project_id, "project_id")?}),
+        )?,
         ("scan-group", [path]) => {
             lookup("scan_group", &json!({"path": absolute_utf8_path(path)?}))?
         }
@@ -479,6 +516,66 @@ fn run(command: &str, args: &[OsString]) -> Result<()> {
                 &json!({"group_id": group_id, "project_ids": project_ids}),
             )?
         }
+        ("stacks", []) => lookup("stacks", &json!({}))?,
+        ("stack", [stack_id]) => {
+            lookup("stack", &json!({"stack_id": utf8_arg(stack_id, "stack_id")?}))?
+        }
+        ("create-stack", [name, rest @ ..]) => {
+            let name = utf8_arg(name, "编排组名称")?;
+            let mut description = String::new();
+            let mut items = Vec::new();
+            let mut env = Vec::new();
+            let mut idx = 0;
+            while idx < rest.len() {
+                let flag = rest[idx].to_str().context("INVALID: 参数必须是有效的 UTF-8")?;
+                match flag {
+                    "--desc" => {
+                        idx += 1;
+                        let val = rest.get(idx).context("INVALID: --desc 缺少参数值")?;
+                        description = val
+                            .to_str()
+                            .context("INVALID: 描述必须是有效的 UTF-8")?
+                            .to_owned();
+                    }
+                    "--config" => {
+                        idx += 1;
+                        let val = rest.get(idx).context("INVALID: --config 缺少 config_id")?;
+                        items.push(json!({"config_id": utf8_arg(val, "config_id")?, "enabled": true}));
+                    }
+                    "--env" => {
+                        idx += 1;
+                        let val = rest.get(idx).context("INVALID: --env 缺少 KEY=VALUE")?;
+                        let text = val.to_str().context("INVALID: 环境变量必须是有效的 UTF-8")?;
+                        let (k, v) = text
+                            .split_once('=')
+                            .context("INVALID: 环境变量格式应为 KEY=VALUE")?;
+                        env.push(json!({"key": k, "value": v, "enabled": true}));
+                    }
+                    _ => bail!("INVALID: 未知选项 {flag}"),
+                }
+                idx += 1;
+            }
+            lookup(
+                "create_stack",
+                &json!({"name": name, "description": description, "items": items, "env": env}),
+            )?
+        }
+        ("delete-stack", [stack_id]) => lookup(
+            "delete_stack",
+            &json!({"stack_id": utf8_arg(stack_id, "stack_id")?}),
+        )?,
+        ("start-stack", [stack_id]) => lookup(
+            "start_stack",
+            &json!({"stack_id": utf8_arg(stack_id, "stack_id")?}),
+        )?,
+        ("stop-stack", [stack_id]) => lookup(
+            "stop_stack",
+            &json!({"stack_id": utf8_arg(stack_id, "stack_id")?}),
+        )?,
+        ("restart-stack", [stack_id]) => lookup(
+            "restart_stack",
+            &json!({"stack_id": utf8_arg(stack_id, "stack_id")?}),
+        )?,
         ("configure", rest) => {
             let (config_id, argument_kind, values) = parse_configure_args(rest, "config_id")?;
             lookup(
@@ -542,8 +639,10 @@ fn run(command: &str, args: &[OsString]) -> Result<()> {
 
 fn timeout_for(method: &str) -> Duration {
     match method {
-        "start" => Duration::from_secs(300),
-        "stop" | "import" | "scan_group" | "env_check" | "env_uninstall" => Duration::from_secs(30),
+        "start" | "start_stack" | "restart_stack" => Duration::from_secs(300),
+        "stop" | "stop_stack" | "import" | "scan_group" | "env_check" | "env_uninstall" => {
+            Duration::from_secs(30)
+        }
         _ => Duration::from_secs(15),
     }
 }

@@ -12,7 +12,7 @@
 | runtime_dashboard | 无 | {instances, interfaces, disks, sampled_at}，包含托管实例、本机网络接口和磁盘的采样数据 |
 | import | path: string，用户选定的受信任目录（绝对路径） | 本次发现或复用的 Config 数组，每个主类、bin 或启动脚本一份；项目可独立存在 |
 | configure | config_id: string，args: string[] 或 null | 修改后的 Config，参数逐项传递到下一次启动 |
-| start | config_id: string | Run |
+| start | config_id: string，stack_id: string（可选） | Run；传入 stack_id 时叠加该编排组已启用的环境变量 |
 | stop | config_id: string，run_id: string（用户当时看到的活跃实例） | Run |
 | runs | config_id: string | Run 数组，新到旧 |
 | delete_run | config_id: string，run_id: string | {run_id, cleanup_pending}。删除该入口下已结束或失败的记录与日志。cleanup_pending 表示日志暂存目录待后台下次启动时清理 |
@@ -32,6 +32,7 @@
 | method | params 字段 | 成功时的 data |
 | --- | --- | --- |
 | projects | 无 | 全部 Project 数组，包括尚未分组的项目 |
+| delete_project | project_id: string | {project_id, deleted_configs, deleted_runs, cleanup_pending}。删除已登记项目、所属分组关联、启动配置与运行历史日志（保留磁盘源码文件）；项目下仍有活动实例或正在执行操作时返回 BUSY |
 | groups | 无 | Group 数组，各组含成员 |
 | group | group_id: string | Group |
 | scan_group | path: string，受信任目录 | Group；部分目录或清单读取失败时另含 warnings 数组，每项含 path、message |
@@ -40,6 +41,10 @@
 | resolve_path | path: string，已存在的绝对路径 | 含 projects 与 groups 两个数组，各组包含完整成员 |
 | type_settings / type_configure | kind: maven、cargo 或 node；写入时另传 args: string[] 或 null | {kind, args, configured}，args 始终为数组，configured 表示是否有保存的类型覆盖 |
 | project_settings / project_configure | project_id: string；写入时另传 args: string[] 或 null | {project_id, args} |
+| stacks / stack | stack 传 stack_id: string | Stack 数组或单个 Stack（含关联入口 items、组级 env 与 env_fingerprint） |
+| create_stack / update_stack | name、description、items（{config_id, enabled}[]）、env（{key, value, enabled}[]）；update 另传 stack_id | 创建或更新后的 Stack |
+| delete_stack | stack_id: string | {stack_id}；仅删除逻辑编排组，不删除关联项目与源码 |
+| start_stack / restart_stack / stop_stack | stack_id: string | {stack_id, results: [{config_id, action, run?, error?}]}；不同工作区并发执行，同工作区按序串行 |
 
 早期 v1 后台的类型参数响应只有 kind 和 args。桌面端兼容这个格式。旧后台的空数组无法区分默认空值与显式空列表，恢复类型默认值需要支持 configured 字段的后台。
 
@@ -51,7 +56,7 @@
 
 **按路径查找。** 从规范化的文件或目录向上取最近登记的项目，返回该项目及它所属每个组的成员。路径最近匹配到扫描组目录时，可直接返回该组，此时 projects 为空。独立项目的 groups 为空。存在但无匹配的路径返回 NOT_FOUND。
 
-**参数优先级。** 从高到低为启动入口、项目、类型和内置默认。同一分类的 args 按整组替换。显式传 [] 表示空列表。入口和项目传 null 恢复继承，类型传 null 移除类型覆盖。参数相关的读写方法支持可选字段 argument_kind，默认 app。对 Maven 传 jvm 可读写额外 JVM 参数。list 和 configure 返回的 args、jvm_args 分别是应用参数和额外 JVM 参数。args_source、jvm_args_source 分别标识 target、project、type 或 default。数据库升级保留已有入口、运行历史和应用参数。
+**参数优先级。** 从高到低为启动入口、项目、类型和内置默认。同一分类的 args 按整组替换。显式传 [] 表示空列表。入口和项目传 null 恢复继承，类型传 null 移除类型覆盖。参数相关的读写方法支持可选字段 argument_kind，默认 app；对 Maven 传 jvm 可读写额外 JVM 参数；对所有类型传 env 可读写环境变量（KEY=VALUE 列表），按 Key 逐层合并覆盖，通过编排组启动时编排组环境变量优先级最高。list 和 configure 返回的 args、jvm_args、env 分别是应用参数、额外 JVM 参数和生效环境变量。args_source、jvm_args_source、env_source 分别标识 target、project、type 或 default。数据库升级保留已有入口、运行历史和应用参数。
 
 ## 运行与日志
 

@@ -1201,6 +1201,9 @@ mod tests {
             config_id: config_id.into(),
             status: status.into(),
             detail: String::new(),
+            stack_id: None,
+            stack_name: None,
+            env_fingerprint: None,
         }
     }
 

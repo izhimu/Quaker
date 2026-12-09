@@ -4,10 +4,14 @@ use crate::{
     env::{EnvResolver, ProjectEnvIssue},
     maven, node,
     service::Launch,
-    store::{Config, ProjectPrereqs},
+    store::{self, Config, ProjectPrereqs},
 };
 use anyhow::Result;
-use std::{cell::LazyCell, collections::HashSet, path::Path};
+use std::{
+    cell::LazyCell,
+    collections::{BTreeMap, HashSet},
+    path::Path,
+};
 
 /// Metadata describing a registered language / project adapter.
 #[derive(Clone, Copy, Debug)]
@@ -41,7 +45,13 @@ pub trait ProjectAdapter: Send + Sync {
         cfg: &ProjectPrereqs,
         checks: &ProjectChecks<'_>,
     ) -> Vec<ProjectEnvIssue>;
-    fn prepare_launch(&self, cfg: &Config, logs: &Path, env: &EnvResolver) -> Result<Launch>;
+    fn prepare_launch(
+        &self,
+        cfg: &Config,
+        logs: &Path,
+        env: &EnvResolver,
+        extra_env: &BTreeMap<String, String>,
+    ) -> Result<Launch>;
 }
 
 pub struct MavenAdapter;
@@ -134,8 +144,14 @@ impl ProjectAdapter for MavenAdapter {
         issues
     }
 
-    fn prepare_launch(&self, cfg: &Config, logs: &Path, env: &EnvResolver) -> Result<Launch> {
-        maven::build(cfg, logs, env)
+    fn prepare_launch(
+        &self,
+        cfg: &Config,
+        logs: &Path,
+        env: &EnvResolver,
+        extra_env: &BTreeMap<String, String>,
+    ) -> Result<Launch> {
+        maven::build(cfg, logs, env, extra_env)
     }
 }
 
@@ -184,9 +200,18 @@ impl ProjectAdapter for CargoAdapter {
         issues
     }
 
-    fn prepare_launch(&self, cfg: &Config, logs: &Path, env: &EnvResolver) -> Result<Launch> {
+    fn prepare_launch(
+        &self,
+        cfg: &Config,
+        logs: &Path,
+        env: &EnvResolver,
+        extra_env: &BTreeMap<String, String>,
+    ) -> Result<Launch> {
         let exe = cargo::build(cfg, &logs.join("build"), env)?;
-        Launch::module(cfg, exe, Vec::new())
+        let mut plan = Launch::module(cfg, exe, Vec::new())?;
+        plan.env.extend(store::env_entries_to_map(&cfg.env));
+        plan.env.extend(extra_env.clone());
+        Ok(plan)
     }
 }
 
@@ -266,8 +291,14 @@ impl ProjectAdapter for NodeAdapter {
         issues
     }
 
-    fn prepare_launch(&self, cfg: &Config, _logs: &Path, env: &EnvResolver) -> Result<Launch> {
-        node::command(cfg, env)
+    fn prepare_launch(
+        &self,
+        cfg: &Config,
+        _logs: &Path,
+        env: &EnvResolver,
+        extra_env: &BTreeMap<String, String>,
+    ) -> Result<Launch> {
+        node::command(cfg, env, extra_env)
     }
 }
 

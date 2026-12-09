@@ -4,6 +4,7 @@ mod maven_build;
 mod run_history;
 mod runtime_dashboard;
 mod settings;
+mod stacks;
 mod window_tray;
 
 use std::{
@@ -22,6 +23,7 @@ use settings::{
     AppearanceInputs, SettingsTab, TerminalFontPicker, ThemeFilter, UpdateBadgeState,
     UpdateUiState,
 };
+use stacks::StacksUiState;
 #[cfg(target_os = "linux")]
 use std::sync::mpsc::Sender;
 use window_tray::ClosePrompt;
@@ -52,7 +54,7 @@ use crate::{
         is_keyboard_focus_visible, lerp_color, lerp_px, pulse_dot, rotating_chevron,
         set_keyboard_focus_visible, set_reduced, spinning_icon, with_focus_visible,
     },
-    state::{self, AppearancePreferences, UiState},
+    state::{self, AppearancePreferences, SidebarTab, UiState},
     theme::{
         BASE_REM_SIZE, is_active_status, kind_label, palette, project_color, project_initials,
         set_theme, status_indicator_color, status_label, ui_length, with_opacity,
@@ -178,6 +180,24 @@ enum TreeItem {
     Config(String),
 }
 
+struct ProjectDeletion {
+    project_id: String,
+    focus: FocusHandle,
+    previous_focus: Option<FocusHandle>,
+    pending: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+struct ProjectDeletionSnapshot {
+    project_name: String,
+    project_kind: String,
+    project_path: String,
+    target_count: usize,
+    has_active_run: bool,
+    error: Option<String>,
+}
+
 pub struct QuakerApp {
     #[cfg(target_os = "linux")]
     minimized_window: Sender<MinimizedWindow>,
@@ -187,6 +207,8 @@ pub struct QuakerApp {
     expand_project_after_refresh: Option<String>,
     projects: Vec<Project>,
     groups: Vec<Group>,
+    sidebar_tab: SidebarTab,
+    stacks_ui: StacksUiState,
     collapsed_groups: HashSet<String>,
     collapsed_projects: HashSet<String>,
     selected_project_id: Option<String>,
@@ -254,6 +276,7 @@ pub struct QuakerApp {
     smooth_scroll: bool,
     reduce_motion: bool,
     prefer_tray: bool,
+    skip_close_prompt: bool,
     auto_check_updates: bool,
     skipped_update_version: Option<String>,
     last_header_update_badge: std::cell::RefCell<Option<UpdateBadgeState>>,
@@ -263,7 +286,6 @@ pub struct QuakerApp {
     default_terminal_font: SharedString,
     theme_filter: ThemeFilter,
     close_prompt: Option<ClosePrompt>,
-    close_to_tray_without_prompt: bool,
     last_close_prompt_unavailable: std::cell::Cell<bool>,
     last_run_deletion: std::cell::RefCell<Option<RunDeletionSnapshot>>,
     last_running_count: std::cell::Cell<usize>,
@@ -283,6 +305,8 @@ pub struct QuakerApp {
     new_group_input: Entity<TextInput>,
     remove_confirmation: Option<(String, String)>,
     last_remove_confirmation: Option<(String, String)>,
+    project_deletion: Option<ProjectDeletion>,
+    last_project_deletion: std::cell::RefCell<Option<ProjectDeletionSnapshot>>,
     tree_focus: FocusHandle,
     tree_cursor: usize,
     tree_keyboard_active: bool,
@@ -324,6 +348,10 @@ impl QuakerApp {
             .and_then(|name| settings::matching_font(cx.text_system(), name));
         let terminal_font_picker = TerminalFontPicker::new(window, cx);
         let env_ui = EnvUiState::new(cx);
+        let stacks_ui = StacksUiState {
+            collapsed_stacks: ui_state.collapsed_stacks.into_iter().collect(),
+            ..Default::default()
+        };
         let mut app = Self {
             #[cfg(target_os = "linux")]
             minimized_window,
@@ -333,6 +361,8 @@ impl QuakerApp {
             expand_project_after_refresh: None,
             projects: Vec::new(),
             groups: Vec::new(),
+            sidebar_tab: ui_state.sidebar_tab,
+            stacks_ui,
             collapsed_groups: ui_state.collapsed_groups.into_iter().collect(),
             collapsed_projects: ui_state.collapsed_projects.into_iter().collect(),
             selected_project_id: None,
@@ -400,6 +430,7 @@ impl QuakerApp {
             smooth_scroll: ui_state.smooth_scroll,
             reduce_motion: ui_state.reduce_motion,
             prefer_tray: ui_state.prefer_tray,
+            skip_close_prompt: ui_state.skip_close_prompt,
             auto_check_updates: ui_state.auto_check_updates,
             skipped_update_version: ui_state.skipped_update_version,
             last_header_update_badge: std::cell::RefCell::new(None),
@@ -409,7 +440,6 @@ impl QuakerApp {
             default_terminal_font,
             theme_filter: ThemeFilter::All,
             close_prompt: None,
-            close_to_tray_without_prompt: false,
             last_close_prompt_unavailable: std::cell::Cell::new(false),
             last_run_deletion: std::cell::RefCell::new(None),
             last_running_count: std::cell::Cell::new(0),
@@ -429,6 +459,8 @@ impl QuakerApp {
             new_group_input,
             remove_confirmation: None,
             last_remove_confirmation: None,
+            project_deletion: None,
+            last_project_deletion: std::cell::RefCell::new(None),
             tree_focus,
             tree_cursor: 0,
             tree_keyboard_active: false,
@@ -782,7 +814,8 @@ impl QuakerApp {
             let configs = client.list()?;
             let projects = client.projects()?;
             let groups = client.groups()?;
-            Ok::<_, IpcError>((configs, projects, groups))
+            let stacks = client.stacks().unwrap_or_default();
+            Ok::<_, IpcError>((configs, projects, groups, stacks))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -792,7 +825,7 @@ impl QuakerApp {
                 }
                 this.list_loading = false;
                 match result {
-                    Ok((configs, projects, groups)) => {
+                    Ok((configs, projects, groups, stacks)) => {
                         let was_connected = this.connected;
                         this.connected = true;
                         if this.error.as_ref().is_some_and(|error| error.transport) {
@@ -802,6 +835,7 @@ impl QuakerApp {
                         this.groups = groups;
                         this.prune_tree_state();
                         this.replace_configs(configs, cx);
+                        this.sync_stacks_after_refresh(stacks, cx);
                         this.ensure_live_polling(cx);
                         if !was_connected {
                             this.runtime_dashboard.clear_samples();
@@ -931,14 +965,17 @@ impl QuakerApp {
 
     fn write_ui_state(&self) -> std::io::Result<()> {
         state::save(UiState {
+            sidebar_tab: self.sidebar_tab,
             collapsed_groups: self.collapsed_groups.iter().cloned().collect(),
             collapsed_projects: self.collapsed_projects.iter().cloned().collect(),
+            collapsed_stacks: self.stacks_ui.collapsed_stacks.iter().cloned().collect(),
             auto_poll_logs: self.auto_poll_logs,
             follow_log_output: self.follow_log_output,
             auto_switch_stdout: self.auto_switch_stdout,
             smooth_scroll: self.smooth_scroll,
             reduce_motion: self.reduce_motion,
             prefer_tray: self.prefer_tray,
+            skip_close_prompt: self.skip_close_prompt,
             auto_check_updates: self.auto_check_updates,
             skipped_update_version: self.skipped_update_version.clone(),
             sidebar_width: self
@@ -1006,6 +1043,7 @@ impl QuakerApp {
             self.toggle_member_project(id, cx);
             return;
         }
+        self.stacks_ui.active_stack_context_id = None;
         let config_ids = self
             .configs
             .iter()
@@ -1174,12 +1212,15 @@ impl QuakerApp {
         self.tree_keyboard_active && self.tree_items(&query).get(self.tree_cursor) == Some(item)
     }
 
-    fn on_tree_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_tree_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_open
             || self.params_modal_open
             || self.runtime_dashboard.is_open()
             || self.detail_info_open
             || self.remove_confirmation.is_some()
+            || self.project_deletion.is_some()
+            || self.stacks_ui.editor_modal.is_some()
+            || self.stacks_ui.delete_modal.is_some()
             || self.close_prompt.is_some()
             || self.run_deletion.is_some()
         {
@@ -1244,6 +1285,14 @@ impl QuakerApp {
                 TreeItem::Project(id) => self.select_project(id, cx),
                 TreeItem::Config(id) => self.select_config(id, cx),
             },
+            "delete" if !self.member_mode => {
+                if let TreeItem::Project(id) = items[self.tree_cursor].clone() {
+                    self.request_project_deletion(id, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                return;
+            }
             _ => return,
         }
         self.tree_keyboard_active = true;
@@ -1576,6 +1625,198 @@ impl QuakerApp {
         .detach();
     }
 
+    fn request_project_deletion(
+        &mut self,
+        project_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.project_deletion.is_some()
+            || !self.projects.iter().any(|project| project.id == project_id)
+        {
+            return;
+        }
+        self.close_overlays();
+        let focus = cx.focus_handle();
+        let previous_focus = window.focused(cx);
+        window.focus(&focus);
+        self.project_deletion = Some(ProjectDeletion {
+            project_id,
+            focus,
+            previous_focus,
+            pending: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn cancel_project_deletion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .project_deletion
+            .as_ref()
+            .is_some_and(|dialog| !dialog.pending)
+            && let Some(dialog) = self.project_deletion.take()
+        {
+            if self.close_prompt.is_none() {
+                window.focus(dialog.previous_focus.as_ref().unwrap_or(&self.tree_focus));
+            }
+            cx.notify();
+        }
+    }
+
+    fn cleanup_deleted_project_ui_state(&mut self, project_id: &str, config_ids: &[String]) {
+        for kind in [ArgumentKind::App, ArgumentKind::Jvm, ArgumentKind::Env] {
+            let key = argument_key("project", project_id, kind);
+            self.scope_settings.remove(&key);
+            self.drafts.remove(&key);
+            for config_id in config_ids {
+                let target_key = argument_key("target", config_id, kind);
+                self.scope_settings.remove(&target_key);
+                self.drafts.remove(&target_key);
+            }
+        }
+        self.member_selected.remove(project_id);
+        if self.collapsed_projects.remove(project_id) {
+            self.save_tree_state();
+        }
+        self.maven_build.clear_deleted_project(project_id);
+        if self
+            .toolchain_alert
+            .as_ref()
+            .and_then(|alert| alert.config_id.as_ref())
+            .is_some_and(|id| config_ids.contains(id))
+        {
+            self.toolchain_alert = None;
+        }
+        let deleting_selected_project = self.selected_project_id.as_deref() == Some(project_id)
+            || self
+                .selected_config_id
+                .as_ref()
+                .is_some_and(|id| config_ids.contains(id));
+        if deleting_selected_project {
+            self.selected_project_id = None;
+            self.selected_config_id = None;
+            self.params_modal_open = false;
+            self.detail_info_open = false;
+            self.runs.clear();
+            self.selected_run_id = None;
+            self.clear_run_history_selection();
+            self.clear_logs();
+            self.auto_follow_run = None;
+            self.locate_run_after_load = None;
+            self.runs_generation += 1;
+            self.logs_generation += 1;
+        }
+    }
+
+    fn confirm_project_deletion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            if let Some(dialog) = self.project_deletion.as_mut() {
+                dialog.error = Some("请先连接 Quaker 后台".into());
+                cx.notify();
+            }
+            return;
+        };
+        let Some(project_id) = self
+            .project_deletion
+            .as_ref()
+            .filter(|dialog| !dialog.pending)
+            .map(|dialog| dialog.project_id.clone())
+        else {
+            return;
+        };
+        let project_info = self
+            .projects
+            .iter()
+            .find(|project| project.id == project_id);
+        if project_info.is_some_and(|project| self.project_has_active_run(project)) {
+            if let Some(dialog) = self.project_deletion.as_mut() {
+                dialog.error =
+                    Some("该项目仍有正在运行或未结束的实例，请先停止后再删除".into());
+                cx.notify();
+            }
+            return;
+        }
+        let project_name = project_info
+            .map(|project| project.name.clone())
+            .unwrap_or_else(|| project_id.clone());
+        let config_ids: Vec<String> = project_info
+            .map(|project| {
+                project
+                    .targets
+                    .iter()
+                    .map(|target| target.config_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let Some(dialog) = self.project_deletion.as_mut() {
+            dialog.pending = true;
+            dialog.error = None;
+        }
+        cx.notify();
+
+        let task = cx.background_executor().spawn({
+            let project_id = project_id.clone();
+            async move { client.delete_project(&project_id) }
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = cx.update(|window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    match result {
+                        Ok(reply) => {
+                            if let Some(dialog) = this.project_deletion.take()
+                                && this.close_prompt.is_none()
+                            {
+                                window.focus(&this.tree_focus);
+                                let _ = dialog;
+                            }
+                            this.connected = true;
+                            this.cleanup_deleted_project_ui_state(&project_id, &config_ids);
+                            if reply.cleanup_pending {
+                                this.set_warning(
+                                    format!(
+                                        "已删除项目“{project_name}”。部分运行日志将在后台下次启动时清理。"
+                                    ),
+                                    cx,
+                                );
+                            } else {
+                                this.set_notice(format!("已删除项目“{project_name}”"), cx);
+                            }
+                            this.refresh(cx);
+                        }
+                        Err(error) if error.code == "NOT_FOUND" => {
+                            if let Some(dialog) = this.project_deletion.take()
+                                && this.close_prompt.is_none()
+                            {
+                                window.focus(&this.tree_focus);
+                                let _ = dialog;
+                            }
+                            this.cleanup_deleted_project_ui_state(&project_id, &config_ids);
+                            this.set_warning(format!("项目“{project_name}”已不存在。"), cx);
+                            this.refresh(cx);
+                        }
+                        Err(error) => {
+                            if error.transport {
+                                if let Some(dialog) = this.project_deletion.as_mut() {
+                                    dialog.pending = false;
+                                }
+                                this.cancel_project_deletion(window, cx);
+                                this.set_error(error, cx);
+                            } else if let Some(dialog) = this.project_deletion.as_mut() {
+                                dialog.pending = false;
+                                dialog.error = Some(error.message);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
     fn active_editor_key(&self) -> Option<String> {
         self.editor_key(self.editor_argument_kind)
     }
@@ -1595,10 +1836,10 @@ impl QuakerApp {
         value: &str,
         cx: &mut Context<Self>,
     ) -> Entity<TextInput> {
-        let placeholder = if argument_kind_from_key(key) == ArgumentKind::Jvm {
-            "例如 -Xmx2g"
-        } else {
-            "参数（可为空）"
+        let placeholder = match argument_kind_from_key(key) {
+            ArgumentKind::Jvm => "例如 -Xmx2g",
+            ArgumentKind::Env => "例如 SPRING_PROFILES_ACTIVE=dev",
+            ArgumentKind::App => "参数（可为空）",
         };
         let input = cx.new(|cx| TextInput::monospace(cx, value, placeholder));
         let key = key.to_string();
@@ -2076,9 +2317,10 @@ impl QuakerApp {
         ), cx);
         self.ensure_live_polling(cx);
         cx.notify();
+        let stack_id = self.stacks_ui.active_stack_context_id.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { client.start(config.id.clone()) });
+            .spawn(async move { client.start_with_stack(config.id.clone(), stack_id) });
         self.refresh_quiet(cx);
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -2878,6 +3120,9 @@ impl QuakerApp {
             && !self.detail_info_open
             && self.close_prompt.is_none()
             && self.remove_confirmation.is_none()
+            && self.project_deletion.is_none()
+            && self.stacks_ui.editor_modal.is_none()
+            && self.stacks_ui.delete_modal.is_none()
             && self.run_deletion.is_none();
         if let Some(prompt) = current_prompt.clone() {
             *self.update_ui.last_prompt_content.borrow_mut() = Some(prompt);
@@ -3729,6 +3974,8 @@ impl QuakerApp {
             .filter(|project| self.project_matches_filter(project, &query))
             .collect();
 
+        let is_stacks_tab = self.sidebar_tab == SidebarTab::Stacks;
+        let has_active_stack = self.any_stack_has_active_run();
         div()
             .w(width)
             .h_full()
@@ -3740,44 +3987,63 @@ impl QuakerApp {
             .border_color(rgb(c.border))
             .child(
                 div()
-                    .h(ui_length(38.))
-                    .px_3()
+                    .h(ui_length(40.))
+                    .px_2p5()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .border_b_1()
                     .border_color(rgb(c.border_subtle))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(c.text))
-                                    .whitespace_nowrap()
-                                    .child("项目"),
+                    .child(segmented_bar(
+                        "sidebar-mode-tabs",
+                        usize::from(is_stacks_tab),
+                        c.background,
+                        vec![
+                            segmented_tab(
+                                "sidebar-tab-projects",
+                                "项目",
+                                !is_stacks_tab,
+                                true,
+                                24.,
+                                cx.listener(|this, _, _, cx| {
+                                    this.set_sidebar_tab(SidebarTab::Projects, cx);
+                                }),
                             )
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(rgb(c.surface))
-                                    .text_xs()
-                                    .text_color(rgb(c.muted))
-                                    .child(format!("{}", self.projects.len())),
-                            ),
-                    )
+                            .into_any_element(),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(segmented_tab(
+                                    "sidebar-tab-stacks",
+                                    "编排",
+                                    is_stacks_tab,
+                                    true,
+                                    24.,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.set_sidebar_tab(SidebarTab::Stacks, cx);
+                                    }),
+                                ))
+                                .when(has_active_stack, |el| {
+                                    el.pr_1().child(pulse_dot(
+                                        "sidebar-stacks-tab-dot",
+                                        c.success_bright,
+                                        true,
+                                        5.,
+                                    ))
+                                })
+                                .into_any_element(),
+                        ],
+                    ))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_0p5()
                             .when(
-                                !self.projects.is_empty() || !self.groups.is_empty(),
+                                !is_stacks_tab
+                                    && (!self.projects.is_empty() || !self.groups.is_empty()),
                                 |row| {
                                     let has_expanded =
                                         self.groups.iter().any(|group| {
@@ -3811,12 +4077,46 @@ impl QuakerApp {
                                     ))
                                 },
                             )
+                            .when(is_stacks_tab && !self.stacks_ui.stacks.is_empty(), |row| {
+                                let has_expanded = self.stacks_ui.stacks.iter().any(|s| {
+                                    !self.stacks_ui.collapsed_stacks.contains(&s.id)
+                                });
+                                row.child(icon_button(
+                                    "toggle-expand-collapse-stacks",
+                                    if has_expanded {
+                                        "icons/collapse-all.svg"
+                                    } else {
+                                        "icons/expand-all.svg"
+                                    },
+                                    if has_expanded {
+                                        "全部折叠"
+                                    } else {
+                                        "全部展开"
+                                    },
+                                    query.is_empty(),
+                                    cx.listener(move |this, _, _, cx| {
+                                        if has_expanded {
+                                            this.collapse_all_stacks(cx);
+                                        } else {
+                                            this.expand_all_stacks(cx);
+                                        }
+                                    }),
+                                ))
+                            })
                             .child(icon_button(
                                 "project-actions",
                                 "icons/plus.svg",
-                                "添加项目",
-                                !importing,
-                                cx.listener(|this, event: &ClickEvent, _, cx| {
+                                if is_stacks_tab {
+                                    "新建编排组"
+                                } else {
+                                    "添加项目"
+                                },
+                                is_stacks_tab || !importing,
+                                cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                    if is_stacks_tab {
+                                        this.open_stack_editor(None, window, cx);
+                                        return;
+                                    }
                                     let was_open = this.add_menu_anchor.is_some();
                                     this.close_overlays();
                                     if !was_open {
@@ -3833,7 +4133,11 @@ impl QuakerApp {
             )
             .child(animated_collapse(
                 "sidebar-search-collapse",
-                !self.projects.is_empty() || !self.groups.is_empty(),
+                if is_stacks_tab {
+                    !self.stacks_ui.stacks.is_empty()
+                } else {
+                    !self.projects.is_empty() || !self.groups.is_empty()
+                },
                 DURATION_FAST,
                 div()
                     .px_2p5()
@@ -3916,99 +4220,108 @@ impl QuakerApp {
                 DURATION_FAST,
                 self.render_scan_warnings(cx),
             ))
-            .child(
-                div()
-                    .id("project-list")
-                    .track_focus(&self.tree_focus)
-                    .on_key_down(cx.listener(Self::on_tree_key))
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px_1p5()
-                    .py_2()
-                    .when(
-                        self.projects.is_empty() && self.groups.is_empty() && !self.list_loading,
-                        |container| {
-                            container.child(animated_enter(
-                                "sidebar-empty-projects",
-                                DURATION_STANDARD,
-                                ease_out_cubic,
-                                |delta| {
-                                    div()
-                                        .opacity(delta)
-                                        .mt(lerp_px(6., 0., delta))
-                                        .child(empty_state(
-                                            "icons/folder.svg",
-                                            "暂无项目",
-                                            "点击右侧「打开项目」或上方「＋」导入本地目录。",
-                                        ))
-                                        .into_any_element()
-                                },
-                            ))
-                        },
-                    )
-                    .when(
-                        self.projects.is_empty() && self.groups.is_empty() && self.list_loading,
-                        |container| {
-                            container.child(empty_state_loading(
-                                "sidebar-loading-projects",
-                                "正在读取项目",
-                                "正在连接 Quaker 后台读取本地工作区。",
-                            ))
-                        },
-                    )
-                    .when(
-                        !query.is_empty()
-                            && filtered_groups.is_empty()
-                            && filtered_ungrouped.is_empty(),
-                        |container| {
-                            container.child(animated_enter(
-                                "sidebar-empty-filter",
-                                DURATION_FAST,
-                                ease_out_cubic,
-                                |delta| {
-                                    div()
-                                        .opacity(delta)
-                                        .mt(lerp_px(4., 0., delta))
-                                        .child(empty_state(
-                                            "icons/search.svg",
-                                            "无匹配结果",
-                                            "尝试更改搜索词，或清空过滤条件。",
-                                        ))
-                                        .into_any_element()
-                                },
-                            ))
-                        },
-                    )
-                    .children(
-                        filtered_groups
-                            .iter()
-                            .map(|group| self.render_group(group, &query, cx)),
-                    )
-                    .when(has_groups && !filtered_ungrouped.is_empty(), |container| {
-                        container.child(
-                            div()
-                                .px_2()
-                                .pt_2p5()
-                                .pb_1()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(rgb(c.subtle_text))
-                                .child("独立项目"),
+            .when(is_stacks_tab, |col| {
+                col.child(self.render_stacks_sidebar_list(&query, cx))
+            })
+            .when(!is_stacks_tab, |col| {
+                col.child(
+                    div()
+                        .id("project-list")
+                        .track_focus(&self.tree_focus)
+                        .on_key_down(cx.listener(Self::on_tree_key))
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .px_1p5()
+                        .py_2()
+                        .when(
+                            self.projects.is_empty()
+                                && self.groups.is_empty()
+                                && !self.list_loading,
+                            |container| {
+                                container.child(animated_enter(
+                                    "sidebar-empty-projects",
+                                    DURATION_STANDARD,
+                                    ease_out_cubic,
+                                    |delta| {
+                                        div()
+                                            .opacity(delta)
+                                            .mt(lerp_px(6., 0., delta))
+                                            .child(empty_state(
+                                                "icons/folder.svg",
+                                                "暂无项目",
+                                                "点击右侧「打开项目」或上方「＋」导入本地目录。",
+                                            ))
+                                            .into_any_element()
+                                    },
+                                ))
+                            },
                         )
-                    })
-                    .children(
-                        filtered_ungrouped
-                            .into_iter()
-                            .map(|project| self.render_project(project, None, false, &query, cx)),
-                    ),
-            )
-            .child(animated_collapse(
-                "member-panel-collapse",
-                self.member_mode,
-                DURATION_STANDARD,
-                self.render_member_panel(cx),
-            ))
+                        .when(
+                            self.projects.is_empty()
+                                && self.groups.is_empty()
+                                && self.list_loading,
+                            |container| {
+                                container.child(empty_state_loading(
+                                    "sidebar-loading-projects",
+                                    "正在读取项目",
+                                    "正在连接 Quaker 后台读取本地工作区。",
+                                ))
+                            },
+                        )
+                        .when(
+                            !query.is_empty()
+                                && filtered_groups.is_empty()
+                                && filtered_ungrouped.is_empty(),
+                            |container| {
+                                container.child(animated_enter(
+                                    "sidebar-empty-filter",
+                                    DURATION_FAST,
+                                    ease_out_cubic,
+                                    |delta| {
+                                        div()
+                                            .opacity(delta)
+                                            .mt(lerp_px(4., 0., delta))
+                                            .child(empty_state(
+                                                "icons/search.svg",
+                                                "无匹配结果",
+                                                "尝试更改搜索词，或清空过滤条件。",
+                                            ))
+                                            .into_any_element()
+                                    },
+                                ))
+                            },
+                        )
+                        .children(
+                            filtered_groups
+                                .iter()
+                                .map(|group| self.render_group(group, &query, cx)),
+                        )
+                        .when(has_groups && !filtered_ungrouped.is_empty(), |container| {
+                            container.child(
+                                div()
+                                    .px_2()
+                                    .pt_2p5()
+                                    .pb_1()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(c.subtle_text))
+                                    .child("独立项目"),
+                            )
+                        })
+                        .children(
+                            filtered_ungrouped
+                                .into_iter()
+                                .map(|project| self.render_project(project, None, false, &query, cx)),
+                        ),
+                )
+                .child(animated_collapse(
+                    "member-panel-collapse",
+                    self.member_mode,
+                    DURATION_STANDARD,
+                    self.render_member_panel(cx),
+                ))
+            })
     }
 
     fn render_scan_warnings(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -4348,6 +4661,19 @@ impl QuakerApp {
             cx.stop_propagation();
             cx.notify();
         }));
+        let context_project_id = project.id.clone();
+        let context_group_id = group_id.cloned();
+        let on_context_project_menu =
+            Rc::new(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.close_overlays();
+                this.project_menu = Some((
+                    context_project_id.clone(),
+                    context_group_id.clone(),
+                    point(event.position.x + px(4.), event.position.y + px(4.)),
+                ));
+                cx.stop_propagation();
+                cx.notify();
+            }));
         let project_name = project.name.clone();
         let project_kind = project.kind.clone();
         let project_id_for_row = project.id.clone();
@@ -4367,6 +4693,7 @@ impl QuakerApp {
                     let on_select_project = Rc::clone(&on_select_project);
                     let on_toggle_project = Rc::clone(&on_toggle_project);
                     let on_open_project_menu = Rc::clone(&on_open_project_menu);
+                    let on_context_project_menu = Rc::clone(&on_context_project_menu);
                     let display_path = display_path.clone();
                     let project_name = project_name.clone();
                     let project_kind = project_kind.clone();
@@ -4389,6 +4716,11 @@ impl QuakerApp {
                         })
                         .active(|style| style.opacity(0.9))
                         .on_click(move |event, window, cx| on_select_project(event, window, cx))
+                        .when(!member_mode, |row| {
+                            row.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                                on_context_project_menu(event, window, cx);
+                            })
+                        })
                         .when(!member_mode, |row| {
                             row.child(
                                 div()
@@ -4574,6 +4906,7 @@ impl QuakerApp {
                         };
                         let on_select_config = Rc::new(cx.listener(move |this, _, _, cx| {
                             this.tree_keyboard_active = false;
+                            this.stacks_ui.active_stack_context_id = None;
                             this.select_config(id.clone(), cx);
                         }));
                         let target_bg = if selected {
@@ -4772,6 +5105,11 @@ impl QuakerApp {
                 cx.notify();
             }))
         });
+        let delete_project_id = project_id.clone();
+        let on_delete_project = Rc::new(cx.listener(move |this, _, window, cx| {
+            this.project_menu = None;
+            this.request_project_deletion(delete_project_id.clone(), window, cx);
+        }));
 
         anchored()
             .position(anchor)
@@ -4784,6 +5122,7 @@ impl QuakerApp {
                 move |progress, is_open| {
                     let on_copy_path = Rc::clone(&on_copy_path);
                     let on_remove_group = on_remove_group.clone();
+                    let on_delete_project = Rc::clone(&on_delete_project);
                     let project = project.clone();
                     div()
                         .id("project-menu")
@@ -4846,7 +5185,7 @@ impl QuakerApp {
                                 "remove-project-from-group",
                                 "icons/x.svg",
                                 "移出此项目组",
-                                true,
+                                false,
                                 move |event, window, cx| {
                                     if is_open {
                                         on_remove_group(event, window, cx);
@@ -4854,6 +5193,18 @@ impl QuakerApp {
                                 },
                             ))
                         })
+                        .child(div().h(px(1.)).my_0p5().bg(rgb(c.border_subtle)))
+                        .child(menu_item(
+                            "delete-project",
+                            "icons/trash.svg",
+                            "删除项目…",
+                            true,
+                            move |event, window, cx| {
+                                if is_open {
+                                    on_delete_project(event, window, cx);
+                                }
+                            },
+                        ))
                         .into_any_element()
                 },
             ))
@@ -4969,6 +5320,244 @@ impl QuakerApp {
                                         "confirm-remove-member",
                                         "移出此组".into(),
                                         is_open,
+                                        move |event, window, cx| on_confirm(event, window, cx),
+                                    )),
+                            ),
+                    )
+                    .into_any_element()
+            },
+        )
+        .into_any_element()
+    }
+
+    fn render_project_deletion(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.project_deletion.is_some();
+        let current_snapshot = self.project_deletion.as_ref().and_then(|dialog| {
+            let project = self
+                .projects
+                .iter()
+                .find(|project| project.id == dialog.project_id)?;
+            Some(ProjectDeletionSnapshot {
+                project_name: project.name.clone(),
+                project_kind: project.kind.clone(),
+                project_path: project.path.clone(),
+                target_count: project.targets.len(),
+                has_active_run: self.project_has_active_run(project),
+                error: dialog.error.clone(),
+            })
+        });
+        if let Some(snapshot) = current_snapshot.clone() {
+            *self.last_project_deletion.borrow_mut() = Some(snapshot);
+        }
+        let Some(snapshot) =
+            current_snapshot.or_else(|| self.last_project_deletion.borrow().clone())
+        else {
+            return div().into_any_element();
+        };
+        let pending = self
+            .project_deletion
+            .as_ref()
+            .is_some_and(|dialog| dialog.pending);
+        let focus = self
+            .project_deletion
+            .as_ref()
+            .map(|dialog| dialog.focus.clone());
+        let on_cancel_backdrop = Rc::new(cx.listener(|this, _, window, cx| {
+            this.cancel_project_deletion(window, cx);
+        }));
+        let on_cancel_btn = Rc::new(cx.listener(|this, _, window, cx| {
+            this.cancel_project_deletion(window, cx);
+        }));
+        let on_confirm = Rc::new(cx.listener(|this, _, window, cx| {
+            this.confirm_project_deletion(window, cx);
+        }));
+        let on_tab = Rc::new(cx.listener(|this, _: &Tab, window, cx| {
+            if let Some(dialog) = &this.project_deletion {
+                navigate_modal(&dialog.focus, window, cx, false);
+            }
+        }));
+        let on_tab_prev = Rc::new(cx.listener(|this, _: &TabPrev, window, cx| {
+            if let Some(dialog) = &this.project_deletion {
+                navigate_modal(&dialog.focus, window, cx, true);
+            }
+        }));
+
+        let c = palette();
+        animated_presence(
+            "delete-project-modal-presence",
+            open,
+            DURATION_STANDARD,
+            DURATION_FAST,
+            move |progress, is_open| {
+                let on_cancel_backdrop = Rc::clone(&on_cancel_backdrop);
+                let on_cancel_btn = Rc::clone(&on_cancel_btn);
+                let on_confirm = Rc::clone(&on_confirm);
+                let on_tab = Rc::clone(&on_tab);
+                let on_tab_prev = Rc::clone(&on_tab_prev);
+                let focus = focus.clone();
+                let snapshot = snapshot.clone();
+                let err_text = snapshot.error.clone().unwrap_or_default();
+                let can_confirm = is_open && !pending && !snapshot.has_active_run;
+
+                div()
+                    .id("delete-project-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .p_5()
+                    .bg(Hsla::from(rgba(0x00000077)).opacity(progress))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(is_open, |backdrop| {
+                        backdrop.occlude().on_mouse_down(
+                            MouseButton::Left,
+                            move |event, window, cx| {
+                                if !pending {
+                                    on_cancel_backdrop(event, window, cx);
+                                }
+                            },
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("delete-project-dialog")
+                            .when_some(focus, |el, focus| el.track_focus(&focus))
+                            .tab_group()
+                            .tab_stop(false)
+                            .opacity(progress)
+                            .mt(lerp_px(12., 0., progress))
+                            .when(is_open, |card| {
+                                card.on_action(move |action, window, cx| {
+                                    on_tab(action, window, cx)
+                                })
+                                .on_action(move |action, window, cx| {
+                                    on_tab_prev(action, window, cx)
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                            })
+                            .w(ui_length(420.))
+                            .max_w_full()
+                            .p_5()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(c.border))
+                            .bg(rgb(c.panel))
+                            .shadow_lg()
+                            .flex()
+                            .flex_col()
+                            .gap_3p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(svg_icon("icons/trash.svg", 16., c.danger))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(c.text))
+                                            .child("删除已导入项目"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .p_2p5()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(c.border_subtle))
+                                    .bg(rgb(c.surface))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(c.text))
+                                                    .truncate()
+                                                    .child(snapshot.project_name.clone()),
+                                            )
+                                            .child(kind_badge(&snapshot.project_kind)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("monospace")
+                                            .text_xs()
+                                            .text_color(rgb(c.muted))
+                                            .truncate()
+                                            .child(snapshot.project_path),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(c.muted))
+                                    .child(format!(
+                                        "确认从 Quaker 删除“{}”吗？该项目下的 {} 个启动入口、项目参数配置、所属分组关联以及全部历史运行记录与日志将被一并移除。磁盘上的源码文件不会被删除。",
+                                        snapshot.project_name, snapshot.target_count
+                                    )),
+                            )
+                            .when(snapshot.has_active_run, |card| {
+                                card.child(
+                                    div()
+                                        .px_2p5()
+                                        .py_2()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(with_opacity(c.warning, 0.45))
+                                        .bg(with_opacity(c.warning, 0.12))
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(svg_icon("icons/alert.svg", 13., c.warning))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .text_xs()
+                                                .text_color(rgb(c.warning))
+                                                .child("该项目当前仍有正在运行或未结束的实例，请先停止后再删除。"),
+                                        ),
+                                )
+                            })
+                            .child(animated_collapse(
+                                "delete-project-error-collapse",
+                                snapshot.error.is_some(),
+                                DURATION_FAST,
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(c.danger))
+                                    .child(err_text),
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(secondary_button(
+                                        "cancel-project-delete",
+                                        None,
+                                        "取消".into(),
+                                        is_open && !pending,
+                                        move |event, window, cx| on_cancel_btn(event, window, cx),
+                                    ))
+                                    .child(danger_button(
+                                        "confirm-project-delete",
+                                        if pending {
+                                            "正在删除…"
+                                        } else {
+                                            "删除项目"
+                                        }
+                                        .into(),
+                                        can_confirm,
                                         move |event, window, cx| on_confirm(event, window, cx),
                                     )),
                             ),
@@ -5472,9 +6061,18 @@ impl QuakerApp {
 
     fn render_detail(&self, cx: &mut Context<Self>, compact: bool) -> gpui::Div {
         let c = palette();
+        if self.sidebar_tab == SidebarTab::Stacks && self.selected_config_id.is_none() {
+            return self.render_stack_overview(cx);
+        }
         let Some(config) = self.selected_config().cloned() else {
             return self.render_empty_workspace(cx);
         };
+        let stack_context = self
+            .stacks_ui
+            .active_stack_context_id
+            .as_deref()
+            .and_then(|sid| self.stacks_ui.stacks.iter().find(|s| s.id == sid))
+            .map(|s| (s.id.clone(), s.name.clone()));
         let starting = self.is_pending("start", &config.id);
         let stopping = self.is_pending("stop", &config.id);
         let editor_key = self.active_editor_key();
@@ -5528,6 +6126,17 @@ impl QuakerApp {
                                 .when(compact, |row| row.w_full().flex_wrap())
                                 .items_center()
                                 .gap_2p5()
+                                .when_some(stack_context, |row, (sid, sname)| {
+                                    row.child(secondary_button(
+                                        "back-to-stack-overview",
+                                        Some("icons/layers.svg"),
+                                        format!("{sname} ↩").into(),
+                                        true,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.select_stack(sid.clone(), cx);
+                                        }),
+                                    ))
+                                })
                                 .child(kind_badge(&config.kind))
                                 .child(
                                     div()
@@ -5865,18 +6474,17 @@ impl QuakerApp {
                                     .items_center()
                                     .gap_2()
                                     .min_w_0()
-                                    .when(self.editor_supports_jvm(), |row| {
-                                        row.child(argument_kind_bar(
-                                            "editor-argument-kind-bar",
-                                            self.editor_argument_kind,
-                                            |this, kind, cx| {
-                                                this.editor_argument_kind = kind;
-                                                this.ensure_active_editor(cx);
-                                                cx.notify();
-                                            },
-                                            cx,
-                                        ))
-                                    })
+                                    .child(argument_kind_bar(
+                                        "editor-argument-kind-bar",
+                                        self.editor_supports_jvm(),
+                                        self.editor_argument_kind,
+                                        |this, kind, cx| {
+                                            this.editor_argument_kind = kind;
+                                            this.ensure_active_editor(cx);
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
                                     .when(self.editor_scope == EditorScope::Type, |row| {
                                         let kinds = ["maven", "cargo", "node"];
                                         let selected_idx = kinds
@@ -7191,6 +7799,15 @@ impl Render for QuakerApp {
                     } else if this.run_deletion.is_some() {
                         this.cancel_run_deletion(window, cx);
                         cx.stop_propagation();
+                    } else if this.project_deletion.is_some() {
+                        this.cancel_project_deletion(window, cx);
+                        cx.stop_propagation();
+                    } else if this.stacks_ui.delete_modal.is_some() {
+                        this.cancel_stack_deletion(window, cx);
+                        cx.stop_propagation();
+                    } else if this.stacks_ui.editor_modal.is_some() {
+                        this.cancel_stack_editor(window, cx);
+                        cx.stop_propagation();
                     } else if this.runtime_dashboard.is_open() {
                         this.close_runtime_dashboard(window, cx);
                         cx.stop_propagation();
@@ -7333,6 +7950,9 @@ impl Render for QuakerApp {
             .child(self.render_settings_modal(cx))
             .child(self.render_env_uninstall_confirmation(cx))
             .child(self.render_runtime_dashboard(cx))
+            .child(self.render_stack_editor_modal(cx))
+            .child(self.render_stack_delete_modal(cx))
+            .child(self.render_project_deletion(cx))
             .child(self.render_run_deletion(cx))
             .child(self.render_close_prompt(cx))
             .when(!self.visible_toasts.is_empty(), |root| {
@@ -7490,12 +8110,15 @@ fn argument_key(scope: &str, id: &str, kind: ArgumentKind) -> String {
     match kind {
         ArgumentKind::App => format!("{scope}:{id}"),
         ArgumentKind::Jvm => format!("{scope}:{id}:jvm"),
+        ArgumentKind::Env => format!("{scope}:{id}:env"),
     }
 }
 
 fn argument_kind_from_key(key: &str) -> ArgumentKind {
     if key.ends_with(":jvm") {
         ArgumentKind::Jvm
+    } else if key.ends_with(":env") {
+        ArgumentKind::Env
     } else {
         ArgumentKind::App
     }
@@ -7503,31 +8126,45 @@ fn argument_kind_from_key(key: &str) -> ArgumentKind {
 
 fn argument_kind_bar(
     id: &'static str,
+    supports_jvm: bool,
     selected: ArgumentKind,
     select: impl Fn(&mut QuakerApp, ArgumentKind, &mut Context<QuakerApp>) + Copy + 'static,
     cx: &mut Context<QuakerApp>,
 ) -> impl IntoElement {
-    segmented_bar(
-        id,
-        usize::from(selected == ArgumentKind::Jvm),
-        palette().background,
-        [
+    let items: Vec<(&'static str, &'static str, ArgumentKind)> = if supports_jvm {
+        vec![
             ("app", "应用参数", ArgumentKind::App),
             ("jvm", "JVM 参数", ArgumentKind::Jvm),
+            ("env", "环境变量", ArgumentKind::Env),
         ]
-        .into_iter()
-        .map(|(id, label, kind)| {
-            segmented_tab(
-                id,
-                label,
-                selected == kind,
-                true,
-                24.,
-                cx.listener(move |this, _, _, cx| select(this, kind, cx)),
-            )
-            .into_any_element()
-        })
-        .collect(),
+    } else {
+        vec![
+            ("app", "应用参数", ArgumentKind::App),
+            ("env", "环境变量", ArgumentKind::Env),
+        ]
+    };
+    let selected_idx = items
+        .iter()
+        .position(|(_, _, kind)| *kind == selected)
+        .unwrap_or(0);
+    segmented_bar(
+        id,
+        selected_idx,
+        palette().background,
+        items
+            .into_iter()
+            .map(|(tab_id, label, kind)| {
+                segmented_tab(
+                    tab_id,
+                    label,
+                    selected == kind,
+                    true,
+                    24.,
+                    cx.listener(move |this, _, _, cx| select(this, kind, cx)),
+                )
+                .into_any_element()
+            })
+            .collect(),
     )
 }
 

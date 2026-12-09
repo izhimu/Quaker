@@ -63,12 +63,24 @@ fn clamp(value: u16, range: std::ops::RangeInclusive<u16>) -> u16 {
     value.clamp(*range.start(), *range.end())
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarTab {
+    #[default]
+    Projects,
+    Stacks,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct UiState {
+    #[serde(default)]
+    pub sidebar_tab: SidebarTab,
     #[serde(default)]
     pub collapsed_groups: Vec<String>,
     #[serde(default)]
     pub collapsed_projects: Vec<String>,
+    #[serde(default)]
+    pub collapsed_stacks: Vec<String>,
     #[serde(default = "default_true")]
     pub auto_poll_logs: bool,
     #[serde(default = "default_true")]
@@ -81,6 +93,8 @@ pub struct UiState {
     pub reduce_motion: bool,
     #[serde(default = "default_true", rename = "close_to_tray")]
     pub prefer_tray: bool,
+    #[serde(default)]
+    pub skip_close_prompt: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default)]
@@ -96,14 +110,17 @@ pub struct UiState {
 impl Default for UiState {
     fn default() -> Self {
         Self {
+            sidebar_tab: SidebarTab::default(),
             collapsed_groups: Vec::new(),
             collapsed_projects: Vec::new(),
+            collapsed_stacks: Vec::new(),
             auto_poll_logs: true,
             follow_log_output: true,
             auto_switch_stdout: true,
             smooth_scroll: true,
             reduce_motion: false,
             prefer_tray: true,
+            skip_close_prompt: false,
             auto_check_updates: true,
             skipped_update_version: None,
             sidebar_width: default_sidebar_width(),
@@ -163,6 +180,7 @@ fn save_to(path: &Path, mut state: UiState) -> io::Result<()> {
 
     state.collapsed_groups.sort();
     state.collapsed_projects.sort();
+    state.collapsed_stacks.sort();
     let payload = serde_json::to_vec_pretty(&state).map_err(io::Error::other)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     std::io::Write::write_all(&mut temporary, &payload)?;
@@ -202,14 +220,17 @@ mod tests {
         save_to(
             &path,
             UiState {
+                sidebar_tab: SidebarTab::Stacks,
                 collapsed_groups: vec!["g-2".into(), "g-1".into()],
                 collapsed_projects: vec!["p-b".into(), "p-a".into()],
+                collapsed_stacks: vec!["s-2".into(), "s-1".into()],
                 auto_poll_logs: false,
                 follow_log_output: false,
                 auto_switch_stdout: true,
                 smooth_scroll: false,
                 reduce_motion: true,
                 prefer_tray: false,
+                skip_close_prompt: true,
                 auto_check_updates: false,
                 skipped_update_version: Some("0.9.0".into()),
                 sidebar_width: 340,
@@ -220,14 +241,17 @@ mod tests {
         .unwrap();
         let loaded = load_from(&path);
 
+        assert_eq!(loaded.sidebar_tab, SidebarTab::Stacks);
         assert_eq!(loaded.collapsed_groups, vec!["g-1", "g-2"]);
         assert_eq!(loaded.collapsed_projects, vec!["p-a", "p-b"]);
+        assert_eq!(loaded.collapsed_stacks, vec!["s-1", "s-2"]);
         assert!(!loaded.auto_poll_logs);
         assert!(!loaded.follow_log_output);
         assert!(loaded.auto_switch_stdout);
         assert!(!loaded.smooth_scroll);
         assert!(loaded.reduce_motion);
         assert!(!loaded.prefer_tray);
+        assert!(loaded.skip_close_prompt);
         assert!(!loaded.auto_check_updates);
         assert_eq!(loaded.skipped_update_version.as_deref(), Some("0.9.0"));
         assert_eq!(loaded.sidebar_width, 340);
@@ -242,17 +266,20 @@ mod tests {
         let path = dir.path().join("desktop-state.json");
         fs::write(&path, r#"{"auto_poll_logs":false,"sidebar_width":340}"#).unwrap();
         let loaded = load_from(&path);
+        assert_eq!(loaded.sidebar_tab, SidebarTab::Projects);
         assert!(!loaded.auto_poll_logs);
         assert!(loaded.follow_log_output);
         assert!(loaded.smooth_scroll);
+        assert!(!loaded.skip_close_prompt);
         assert!(loaded.auto_check_updates);
         assert_eq!(loaded.skipped_update_version, None);
         assert_eq!(loaded.sidebar_width, 340);
         assert_eq!(loaded.appearance, AppearancePreferences::default());
 
-        fs::write(&path, r#"{"close_to_tray":false,"skipped_update_version":"  ","appearance":{"theme":"unknown-theme-id","zoom_percent":999,"ui_font_size":1,"terminal_font_family":"  "}}"#).unwrap();
+        fs::write(&path, r#"{"close_to_tray":false,"skip_close_prompt":true,"skipped_update_version":"  ","appearance":{"theme":"unknown-theme-id","zoom_percent":999,"ui_font_size":1,"terminal_font_family":"  "}}"#).unwrap();
         let loaded = load_from(&path);
         assert!(!loaded.prefer_tray);
+        assert!(loaded.skip_close_prompt);
         assert_eq!(loaded.skipped_update_version, None);
         assert_eq!(loaded.appearance.theme, ThemeId::DefaultDark);
         assert_eq!(loaded.appearance.zoom_percent, 150);

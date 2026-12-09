@@ -35,6 +35,17 @@ pub(super) struct BuildSettingsUi {
     editor: Option<BuildEditor>,
 }
 
+impl BuildSettingsUi {
+    pub(super) fn clear_deleted_project(&mut self, project_id: &str) {
+        if self.project_id.as_deref() == Some(project_id) {
+            self.project_id = None;
+            self.editor = None;
+            self.view = None;
+            self.picker_open = false;
+        }
+    }
+}
+
 impl QuakerApp {
     pub(super) fn load_maven_build_settings(&mut self, cx: &mut Context<Self>) {
         if self.maven_build.busy {

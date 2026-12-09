@@ -1,8 +1,13 @@
-use std::{path::Path, sync::Mutex};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+    sync::Mutex,
+};
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
@@ -11,12 +16,162 @@ use crate::{
     invalid,
 };
 
-#[derive(Clone, Serialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StackEnvVar {
+    pub key: String,
+    pub value: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StackItemInput {
+    pub config_id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct StackItem {
+    pub project_id: String,
+    pub project_name: String,
+    pub project_path: String,
+    pub kind: String,
+    pub config_id: String,
+    pub target_name: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Stack {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub env: Vec<StackEnvVar>,
+    pub env_fingerprint: String,
+    pub items: Vec<StackItem>,
+}
+
+pub fn validate_env_key(key: &str) -> Result<&str> {
+    let trimmed = key.trim();
+    anyhow::ensure!(
+        !trimmed.is_empty()
+            && !trimmed.contains(['=', '\0', '\r', '\n'])
+            && !trimmed.chars().any(char::is_whitespace),
+        invalid(format!("无效的环境变量名：{key}"))
+    );
+    Ok(trimmed)
+}
+
+pub fn validate_env_entry(entry: &str) -> Result<(&str, &str)> {
+    let (key, value) = entry
+        .split_once('=')
+        .ok_or_else(|| invalid(format!("环境变量格式应为 KEY=VALUE：{entry}")))?;
+    let key = validate_env_key(key)?;
+    anyhow::ensure!(!value.contains('\0'), invalid("环境变量值包含 NUL"));
+    Ok((key, value))
+}
+
+pub fn validate_stack_env(entries: &[StackEnvVar]) -> Result<Vec<StackEnvVar>> {
+    let mut normalized = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let key = validate_env_key(&entry.key)?.to_owned();
+        anyhow::ensure!(!entry.value.contains('\0'), invalid("环境变量值包含 NUL"));
+        normalized.push(StackEnvVar {
+            key,
+            value: entry.value.clone(),
+            enabled: entry.enabled,
+        });
+    }
+    Ok(normalized)
+}
+
+pub fn stack_env_fingerprint(entries: &[StackEnvVar]) -> String {
+    let mut active = BTreeMap::new();
+    for entry in entries {
+        if entry.enabled {
+            let key = entry.key.trim();
+            if !key.is_empty() {
+                active.insert(key, entry.value.as_str());
+            }
+        }
+    }
+    let mut hasher = Sha256::new();
+    for (k, v) in active {
+        hasher.update(k.as_bytes());
+        hasher.update(b"=");
+        hasher.update(v.as_bytes());
+        hasher.update(b"\0");
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+pub fn env_entries_to_map(entries: &[String]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for entry in entries {
+        if let Some((key, value)) = entry.split_once('=') {
+            let key = key.trim();
+            if !key.is_empty() {
+                map.insert(key.to_owned(), value.to_owned());
+            }
+        }
+    }
+    map
+}
+
+pub fn stack_env_to_map(entries: &[StackEnvVar]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for entry in entries {
+        if entry.enabled {
+            let key = entry.key.trim();
+            if !key.is_empty() {
+                map.insert(key.to_owned(), entry.value.clone());
+            }
+        }
+    }
+    map
+}
+
+fn merge_env_layers(layers: &[Option<&str>]) -> Result<Vec<String>> {
+    let mut order: Vec<String> = Vec::new();
+    let mut values: BTreeMap<String, String> = BTreeMap::new();
+    for raw in layers.iter().flatten() {
+        let entries: Vec<String> = serde_json::from_str(raw)?;
+        for entry in entries {
+            if let Some((key, value)) = entry.split_once('=') {
+                let key = key.trim().to_owned();
+                if !key.is_empty() {
+                    if !values.contains_key(&key) {
+                        order.push(key.clone());
+                    }
+                    values.insert(key, value.to_owned());
+                }
+            }
+        }
+    }
+    Ok(order
+        .into_iter()
+        .filter_map(|key| values.remove(&key).map(|value| format!("{key}={value}")))
+        .collect())
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Run {
     pub id: String,
     pub config_id: String,
     pub status: String,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_fingerprint: Option<String>,
     #[serde(skip)]
     pub invocation: Option<String>,
 }
@@ -34,6 +189,8 @@ pub struct Config {
     pub args: Vec<String>,
     pub jvm_args: Vec<String>,
     pub jvm_args_source: String,
+    pub env: Vec<String>,
+    pub env_source: String,
     pub current_run: Option<Run>,
     #[serde(skip)]
     pub manifest: String,
@@ -60,6 +217,7 @@ impl ArgumentKind {
         match self {
             Self::App => "args",
             Self::Jvm => "jvm_args",
+            Self::Env => "env",
         }
     }
 }
@@ -75,6 +233,9 @@ fn read_run(row: &Row<'_>) -> rusqlite::Result<Run> {
         status: row.get(2)?,
         detail: row.get(3)?,
         invocation: row.get(4)?,
+        stack_id: row.get(5)?,
+        stack_name: row.get(6)?,
+        env_fingerprint: row.get(7)?,
     })
 }
 
@@ -84,7 +245,7 @@ impl Store {
         db.execute_batch("PRAGMA foreign_keys=ON")?;
         let tx = db.transaction()?;
         let version: u32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        anyhow::ensure!(version <= 2, "数据库版本 {version} 超出当前程序支持范围");
+        anyhow::ensure!(version <= 3, "数据库版本 {version} 超出当前程序支持范围");
         if version == 0 {
             let existing: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='configs')",
@@ -134,6 +295,34 @@ impl Store {
                 "ALTER TABLE projects ADD COLUMN jvm_args TEXT;
                  ALTER TABLE configs ADD COLUMN jvm_args TEXT;
                  PRAGMA user_version=2",
+            )?;
+        }
+        if version < 3 {
+            tx.execute_batch(
+                "ALTER TABLE projects ADD COLUMN env TEXT;
+                 ALTER TABLE configs ADD COLUMN env TEXT;
+                 ALTER TABLE runs ADD COLUMN stack_id TEXT;
+                 ALTER TABLE runs ADD COLUMN stack_name TEXT;
+                 ALTER TABLE runs ADD COLUMN env_fingerprint TEXT;
+                 CREATE TABLE stacks (
+                     id TEXT PRIMARY KEY,
+                     name TEXT NOT NULL,
+                     description TEXT NOT NULL DEFAULT '',
+                     env TEXT NOT NULL DEFAULT '[]',
+                     sort_order INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE stack_items (
+                     id TEXT PRIMARY KEY,
+                     stack_id TEXT NOT NULL REFERENCES stacks(id),
+                     project_id TEXT NOT NULL REFERENCES projects(id),
+                     config_id TEXT NOT NULL REFERENCES configs(id),
+                     enabled INTEGER NOT NULL DEFAULT 1,
+                     sort_order INTEGER NOT NULL DEFAULT 0,
+                     UNIQUE(stack_id, config_id)
+                 );
+                 CREATE INDEX idx_stack_items_stack ON stack_items(stack_id, sort_order);
+                 CREATE INDEX idx_stack_items_project ON stack_items(project_id);
+                 PRAGMA user_version=3",
             )?;
         }
         tx.execute("UPDATE runs SET status='failed',detail='后台在构建期间退出，未启动应用' WHERE status='building'", [])?;
@@ -217,26 +406,86 @@ impl Store {
 
     pub fn config(&self, id: &str) -> Result<Config> {
         let db = self.0.lock().unwrap();
-        let (root, package, bin, manifest, project_id, kind, args, args_source, jvm_args, jvm_args_source) = db
+        let (
+            root,
+            package,
+            bin,
+            manifest,
+            project_id,
+            kind,
+            args,
+            args_source,
+            jvm_args,
+            jvm_args_source,
+            type_env,
+            project_env,
+            target_env,
+        ): (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = db
             .query_row(
                 "SELECT c.root,c.package,c.bin,c.manifest,p.id,p.kind,COALESCE(c.args,p.args,d.args,'[]'),
                     CASE WHEN c.args IS NOT NULL THEN 'target' WHEN p.args IS NOT NULL THEN 'project'
                          WHEN d.args IS NOT NULL THEN 'type' ELSE 'default' END,
                     COALESCE(c.jvm_args,p.jvm_args,j.args,'[]'),
                     CASE WHEN c.jvm_args IS NOT NULL THEN 'target' WHEN p.jvm_args IS NOT NULL THEN 'project'
-                         WHEN j.args IS NOT NULL THEN 'type' ELSE 'default' END
+                         WHEN j.args IS NOT NULL THEN 'type' ELSE 'default' END,
+                    e.args, p.env, c.env
                  FROM configs c JOIN projects p ON p.id=c.project_id
                  LEFT JOIN defaults d ON d.kind=p.kind
-                 LEFT JOIN defaults j ON p.kind='maven' AND j.kind='maven:jvm' WHERE c.id=?",
+                 LEFT JOIN defaults j ON p.kind='maven' AND j.kind='maven:jvm'
+                 LEFT JOIN defaults e ON e.kind=(p.kind || ':env') WHERE c.id=?",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
-                    r.get::<_, String>(6)?, r.get(7)?, r.get::<_, String>(8)?, r.get(9)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                    ))
+                },
             )
             .optional()?
             .ok_or(Fault("NOT_FOUND", "配置不存在".into()))?;
+        let env_source = if target_env.is_some() {
+            "target"
+        } else if project_env.is_some() {
+            "project"
+        } else if type_env.is_some() {
+            "type"
+        } else {
+            "default"
+        }
+        .to_owned();
+        let env = merge_env_layers(&[
+            type_env.as_deref(),
+            project_env.as_deref(),
+            target_env.as_deref(),
+        ])?;
         let current_run = db
             .query_row(
-                "SELECT id,config_id,status,detail,invocation FROM runs
+                "SELECT id,config_id,status,detail,invocation,stack_id,stack_name,env_fingerprint FROM runs
             WHERE config_id=? AND status NOT IN ('exited','failed')",
                 [id],
                 read_run,
@@ -255,6 +504,8 @@ impl Store {
             args: serde_json::from_str(&args)?,
             jvm_args_source,
             jvm_args: serde_json::from_str(&jvm_args)?,
+            env,
+            env_source,
             current_run,
         })
     }
@@ -282,17 +533,26 @@ impl Store {
         Ok(())
     }
 
-    pub fn create_run(&self, config_id: &str) -> Result<Run> {
+    pub fn create_run(
+        &self,
+        config_id: &str,
+        stack_id: Option<&str>,
+        stack_name: Option<&str>,
+        env_fingerprint: Option<&str>,
+    ) -> Result<Run> {
         let run = Run {
             id: id(),
             config_id: config_id.into(),
             status: "building".into(),
             detail: String::new(),
+            stack_id: stack_id.map(str::to_owned),
+            stack_name: stack_name.map(str::to_owned),
+            env_fingerprint: env_fingerprint.map(str::to_owned),
             invocation: None,
         };
         self.0.lock().unwrap().execute(
-            "INSERT INTO runs(id,config_id,status) VALUES(?,?,'building')",
-            params![run.id, run.config_id],
+            "INSERT INTO runs(id,config_id,status,stack_id,stack_name,env_fingerprint) VALUES(?,?,'building',?,?,?)",
+            params![run.id, run.config_id, run.stack_id, run.stack_name, run.env_fingerprint],
         )?;
         Ok(run)
     }
@@ -325,7 +585,7 @@ impl Store {
             .lock()
             .unwrap()
             .query_row(
-                "SELECT id,config_id,status,detail,invocation FROM runs WHERE id=?",
+                "SELECT id,config_id,status,detail,invocation,stack_id,stack_name,env_fingerprint FROM runs WHERE id=?",
                 [id],
                 read_run,
             )
@@ -383,7 +643,7 @@ impl Store {
     pub fn history(&self, config_id: &str) -> Result<Vec<Run>> {
         let db = self.0.lock().unwrap();
         let mut q = db.prepare(
-            "SELECT id,config_id,status,detail,invocation FROM runs WHERE config_id=? ORDER BY rowid DESC",
+            "SELECT id,config_id,status,detail,invocation,stack_id,stack_name,env_fingerprint FROM runs WHERE config_id=? ORDER BY rowid DESC",
         )?;
         Ok(q.query_map([config_id], read_run)?
             .collect::<rusqlite::Result<_>>()?)
@@ -476,6 +736,84 @@ fn group(db: &Connection, id: &str) -> Result<Group> {
 impl Store {
     pub fn projects(&self) -> Result<Vec<Project>> {
         projects(&self.0.lock().unwrap(), None, None)
+    }
+
+    pub fn project_config_ids(&self, project_id: &str) -> Result<Vec<String>> {
+        let db = self.0.lock().unwrap();
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)",
+            [project_id],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(exists, Fault("NOT_FOUND", "项目不存在".into()));
+        let mut q = db.prepare("SELECT id FROM configs WHERE project_id=? ORDER BY id")?;
+        Ok(q.query_map([project_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn delete_project(
+        &self,
+        project_id: &str,
+        expected_config_ids: &[String],
+        stage_logs: impl FnOnce(&[String]) -> Result<()>,
+    ) -> Result<(usize, Vec<String>)> {
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)",
+            [project_id],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(exists, Fault("NOT_FOUND", "项目不存在".into()));
+        let current_configs: Vec<String> = {
+            let mut q = tx.prepare("SELECT id FROM configs WHERE project_id=? ORDER BY id")?;
+            let rows = q.query_map([project_id], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        anyhow::ensure!(
+            current_configs == expected_config_ids,
+            Fault("BUSY", "项目启动入口已变更，请刷新后重试".into())
+        );
+        let has_active_run: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM runs r JOIN configs c ON c.id=r.config_id
+                WHERE c.project_id=? AND r.status NOT IN ('exited','failed')
+            )",
+            [project_id],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(
+            !has_active_run,
+            Fault("BUSY", "该项目仍有正在运行或未结束的实例，请先停止后再删除".into())
+        );
+        let run_ids: Vec<String> = {
+            let mut q = tx.prepare(
+                "SELECT r.id FROM runs r JOIN configs c ON c.id=r.config_id
+                 WHERE c.project_id=? ORDER BY r.rowid",
+            )?;
+            let rows = q.query_map([project_id], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let deleted_runs = tx.execute(
+            "DELETE FROM runs WHERE config_id IN (SELECT id FROM configs WHERE project_id=?)",
+            [project_id],
+        )?;
+        anyhow::ensure!(
+            deleted_runs == run_ids.len(),
+            Fault("STALE_RUN", "运行记录已变更，请刷新后重试".into())
+        );
+        tx.execute("DELETE FROM stack_items WHERE project_id=?", [project_id])?;
+        let deleted_configs =
+            tx.execute("DELETE FROM configs WHERE project_id=?", [project_id])?;
+        tx.execute("DELETE FROM members WHERE project_id=?", [project_id])?;
+        let deleted_projects = tx.execute("DELETE FROM projects WHERE id=?", [project_id])?;
+        anyhow::ensure!(
+            deleted_projects == 1,
+            Fault("NOT_FOUND", "项目不存在".into())
+        );
+        stage_logs(&run_ids)?;
+        tx.commit()?;
+        Ok((deleted_configs, run_ids))
     }
 
     pub fn groups(&self) -> Result<Vec<Group>> {
@@ -628,4 +966,174 @@ impl Store {
         };
         Ok(())
     }
+
+    pub fn stacks(&self) -> Result<Vec<Stack>> {
+        let db = self.0.lock().unwrap();
+        let mut q = db.prepare("SELECT id FROM stacks ORDER BY sort_order, name, id")?;
+        q.query_map([], |r| r.get::<_, String>(0))?
+            .map(|row| read_stack(&db, &row?))
+            .collect()
+    }
+
+    pub fn stack(&self, id: &str) -> Result<Stack> {
+        read_stack(&self.0.lock().unwrap(), id)
+    }
+
+    pub fn create_stack(
+        &self,
+        name: &str,
+        description: &str,
+        items: &[StackItemInput],
+        env: &[StackEnvVar],
+    ) -> Result<Stack> {
+        let name = name.trim();
+        anyhow::ensure!(!name.is_empty(), invalid("编排组名称不能为空"));
+        let env = validate_stack_env(env)?;
+        let env_json = serde_json::to_string(&env)?;
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stack_id = id();
+        let sort_order: i64 =
+            tx.query_row("SELECT COALESCE(MAX(sort_order) + 1, 0) FROM stacks", [], |r| r.get(0))?;
+        tx.execute(
+            "INSERT INTO stacks(id,name,description,env,sort_order) VALUES(?,?,?,?,?)",
+            params![stack_id, name, description.trim(), env_json, sort_order],
+        )?;
+        replace_stack_items(&tx, &stack_id, items)?;
+        let result = read_stack(&tx, &stack_id)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub fn update_stack(
+        &self,
+        stack_id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        items: Option<&[StackItemInput]>,
+        env: Option<&[StackEnvVar]>,
+    ) -> Result<Stack> {
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM stacks WHERE id=?)",
+            [stack_id],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(exists, Fault("NOT_FOUND", "编排组不存在".into()));
+        if let Some(name) = name {
+            let name = name.trim();
+            anyhow::ensure!(!name.is_empty(), invalid("编排组名称不能为空"));
+            tx.execute("UPDATE stacks SET name=? WHERE id=?", params![name, stack_id])?;
+        }
+        if let Some(description) = description {
+            tx.execute(
+                "UPDATE stacks SET description=? WHERE id=?",
+                params![description.trim(), stack_id],
+            )?;
+        }
+        if let Some(env) = env {
+            let env = validate_stack_env(env)?;
+            tx.execute(
+                "UPDATE stacks SET env=? WHERE id=?",
+                params![serde_json::to_string(&env)?, stack_id],
+            )?;
+        }
+        if let Some(items) = items {
+            replace_stack_items(&tx, stack_id, items)?;
+        }
+        let result = read_stack(&tx, stack_id)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub fn delete_stack(&self, stack_id: &str) -> Result<()> {
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM stacks WHERE id=?)",
+            [stack_id],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(exists, Fault("NOT_FOUND", "编排组不存在".into()));
+        tx.execute("UPDATE runs SET stack_id=NULL WHERE stack_id=?", [stack_id])?;
+        tx.execute("DELETE FROM stack_items WHERE stack_id=?", [stack_id])?;
+        tx.execute("DELETE FROM stacks WHERE id=?", [stack_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn replace_stack_items(tx: &Connection, stack_id: &str, items: &[StackItemInput]) -> Result<()> {
+    tx.execute("DELETE FROM stack_items WHERE stack_id=?", [stack_id])?;
+    let mut seen = HashSet::new();
+    let mut order: i64 = 0;
+    for item in items {
+        if !seen.insert(item.config_id.as_str()) {
+            continue;
+        }
+        let project_id: String = tx
+            .query_row(
+                "SELECT project_id FROM configs WHERE id=?",
+                [&item.config_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Fault("NOT_FOUND", "配置不存在".into()))?;
+        tx.execute(
+            "INSERT INTO stack_items(id,stack_id,project_id,config_id,enabled,sort_order) VALUES(?,?,?,?,?,?)",
+            params![
+                id(),
+                stack_id,
+                project_id,
+                item.config_id,
+                i32::from(item.enabled),
+                order,
+            ],
+        )?;
+        order += 1;
+    }
+    Ok(())
+}
+
+fn read_stack(db: &Connection, stack_id: &str) -> Result<Stack> {
+    let (name, description, env_json): (String, String, String) = db
+        .query_row(
+            "SELECT name,description,env FROM stacks WHERE id=?",
+            [stack_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| Fault("NOT_FOUND", "编排组不存在".into()))?;
+    let env: Vec<StackEnvVar> = serde_json::from_str(&env_json)?;
+    let env_fingerprint = stack_env_fingerprint(&env);
+    let mut q = db.prepare(
+        "SELECT p.id, p.name, p.path, p.kind, c.id, c.bin, si.enabled
+         FROM stack_items si
+         JOIN configs c ON c.id = si.config_id
+         JOIN projects p ON p.id = c.project_id
+         WHERE si.stack_id = ?
+         ORDER BY si.sort_order, si.rowid",
+    )?;
+    let items = q
+        .query_map([stack_id], |r| {
+            Ok(StackItem {
+                project_id: r.get(0)?,
+                project_name: r.get(1)?,
+                project_path: r.get(2)?,
+                kind: r.get(3)?,
+                config_id: r.get(4)?,
+                target_name: r.get(5)?,
+                enabled: r.get::<_, i32>(6)? != 0,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Stack {
+        id: stack_id.to_owned(),
+        name,
+        description,
+        env,
+        env_fingerprint,
+        items,
+    })
 }

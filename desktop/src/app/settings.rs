@@ -1547,17 +1547,93 @@ impl QuakerApp {
             ))
             .child(self.render_theme_preferences(cx))
             .child(self.render_display_preferences(cx))
-            .child(settings_card("窗口行为").child(settings_toggle_row(
-                "toggle-prefer-tray",
-                if cfg!(target_os = "linux") { "关闭弹窗中优先显示「收起到托盘」" } else { "关闭弹窗中优先显示「最小化窗口」" },
-                "关闭此选项后，突出显示「退出 Quaker」。",
-                self.prefer_tray,
-                true,
-                cx.listener(|this, _, _, cx| {
-                    this.prefer_tray = !this.prefer_tray;
-                    this.save_preferences(cx);
-                }),
-            )))
+            .child(
+                settings_card("窗口行为")
+                    .child(settings_toggle_row(
+                        "toggle-confirm-on-close",
+                        "关闭窗口时弹出确认提醒",
+                        "点击窗口关闭按钮时询问操作；在关闭弹窗中勾选「不再提醒」后可在此重新开启。",
+                        !self.skip_close_prompt,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.skip_close_prompt = !this.skip_close_prompt;
+                            this.save_preferences(cx);
+                        }),
+                    ))
+                    .child(div().h(px(1.)).bg(rgb(c.border_subtle)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .py_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(ui_length(13.))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(c.text))
+                                            .child("关闭窗口默认动作"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(c.muted))
+                                            .child(if self.skip_close_prompt {
+                                                "已设置不再提醒：点击关闭按钮时将直接执行此动作。"
+                                            } else {
+                                                "关闭确认弹窗中默认高亮的操作按钮。"
+                                            }),
+                                    ),
+                            )
+                            .child(segmented_bar(
+                                "settings-close-action-bar",
+                                if self.prefer_tray { 0 } else { 1 },
+                                c.background,
+                                vec![
+                                    segmented_tab(
+                                        "settings-close-action-tray",
+                                        if cfg!(target_os = "linux") {
+                                            "收起到托盘"
+                                        } else {
+                                            "最小化窗口"
+                                        },
+                                        self.prefer_tray,
+                                        true,
+                                        26.,
+                                        cx.listener(|this, _, _, cx| {
+                                            if !this.prefer_tray {
+                                                this.prefer_tray = true;
+                                                this.save_preferences(cx);
+                                            }
+                                        }),
+                                    )
+                                    .into_any_element(),
+                                    segmented_tab(
+                                        "settings-close-action-quit",
+                                        "退出 Quaker",
+                                        !self.prefer_tray,
+                                        true,
+                                        26.,
+                                        cx.listener(|this, _, _, cx| {
+                                            if this.prefer_tray {
+                                                this.prefer_tray = false;
+                                                this.save_preferences(cx);
+                                            }
+                                        }),
+                                    )
+                                    .into_any_element(),
+                                ],
+                            )),
+                    ),
+            )
             .child(
                 settings_card("动画与无障碍")
                     .when(forced_motion, |card| {
@@ -1797,19 +1873,18 @@ impl QuakerApp {
                                         .collect(),
                                 )
                             })
-                            .when(kind == "maven", |row| {
-                                row.child(argument_kind_bar(
-                                    "settings-argument-kind-bar",
-                                    self.settings_argument_kind,
-                                    |this, kind, cx| {
-                                        this.settings_argument_kind = kind;
-                                        this.settings_feedback = None;
-                                        this.ensure_settings_type_editor(cx);
-                                        cx.notify();
-                                    },
-                                    cx,
-                                ))
-                            })
+                            .child(argument_kind_bar(
+                                "settings-argument-kind-bar",
+                                kind == "maven",
+                                self.settings_argument_kind,
+                                |this, kind, cx| {
+                                    this.settings_argument_kind = kind;
+                                    this.settings_feedback = None;
+                                    this.ensure_settings_type_editor(cx);
+                                    cx.notify();
+                                },
+                                cx,
+                            ))
                             .child(
                                 div()
                                     .flex()

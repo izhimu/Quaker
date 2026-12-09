@@ -92,7 +92,11 @@ pub fn has_node_modules(dir: &Path) -> bool {
     false
 }
 
-pub fn command(cfg: &crate::store::Config, resolver: &EnvResolver) -> Result<Launch> {
+pub fn command(
+    cfg: &crate::store::Config,
+    resolver: &EnvResolver,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<Launch> {
     let dir = Path::new(&cfg.root);
     ensure!(
         node(dir)?.iter().any(|t| t.bin == cfg.bin),
@@ -132,6 +136,8 @@ pub fn command(cfg: &crate::store::Config, resolver: &EnvResolver) -> Result<Lau
         .map_err(|_| anyhow::anyhow!("PATH 需要有效的 UTF-8"))?;
     let mut plan = Launch::module(cfg, executable, args)?;
     plan.env.insert("PATH".into(), path);
+    plan.env.extend(crate::store::env_entries_to_map(&cfg.env));
+    plan.env.extend(extra_env.clone());
     Ok(plan)
 }
 

@@ -12,6 +12,7 @@ pub mod platform;
 pub mod runtime;
 mod service;
 mod store;
+pub use store::{Stack, StackEnvVar, StackItem, StackItemInput};
 
 use anyhow::{Context, Result, ensure};
 use platform::{UnixListener, UnixStream};
@@ -20,7 +21,7 @@ use serde_json::{Value, json};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     fs::{self, File},
     io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write},
@@ -67,6 +68,13 @@ struct Import {
 struct ByConfig {
     config_id: String,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartParams {
+    config_id: String,
+    #[serde(default)]
+    stack_id: Option<String>,
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -74,6 +82,7 @@ pub enum ArgumentKind {
     #[default]
     App,
     Jvm,
+    Env,
 }
 
 impl ArgumentKind {
@@ -88,12 +97,13 @@ impl ArgumentKind {
         Ok(())
     }
 
-    fn settings_key(self, kind: &str) -> Result<&str> {
+    fn settings_key(self, kind: &str) -> Result<String> {
         validate_kind(kind)?;
         self.check_project_kind(kind)?;
         Ok(match self {
-            Self::App => kind,
-            Self::Jvm => "maven:jvm",
+            Self::App => kind.to_owned(),
+            Self::Jvm => "maven:jvm".to_owned(),
+            Self::Env => format!("{kind}:env"),
         })
     }
 }
@@ -119,10 +129,69 @@ struct ByRuns {
     run_ids: Vec<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct DeletedRuns {
     pub deleted_count: usize,
     pub cleanup_pending: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DeletedProject {
+    pub project_id: String,
+    pub deleted_configs: usize,
+    pub deleted_runs: usize,
+    pub cleanup_pending: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteProjectParams {
+    project_id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ByStack {
+    stack_id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateStackParams {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    items: Vec<StackItemInput>,
+    #[serde(default)]
+    env: Vec<StackEnvVar>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateStackParams {
+    stack_id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    items: Option<Vec<StackItemInput>>,
+    #[serde(default)]
+    env: Option<Vec<StackEnvVar>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct StackActionItem {
+    pub config_id: String,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<Run>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct StackActionReport {
+    pub stack_id: String,
+    pub results: Vec<StackActionItem>,
 }
 
 #[derive(Deserialize)]
@@ -232,8 +301,14 @@ fn override_args(value: Value, argument_kind: ArgumentKind) -> Result<Option<Vec
     let args: Option<Vec<String>> = decode(value)?;
     let values = args.as_deref().unwrap_or_default();
     valid_args(values)?;
-    if argument_kind == ArgumentKind::Jvm {
-        maven::validate_jvm_args(values).map_err(invalid)?;
+    match argument_kind {
+        ArgumentKind::Jvm => maven::validate_jvm_args(values).map_err(invalid)?,
+        ArgumentKind::Env => {
+            for entry in values {
+                store::validate_env_entry(entry)?;
+            }
+        }
+        ArgumentKind::App => {}
     }
     Ok(args)
 }
@@ -349,7 +424,8 @@ impl Backend {
         Ok(snapshot)
     }
 
-    fn start(&self, id: &str) -> Result<Run> {
+    fn start(&self, id: &str, stack_id: Option<&str>) -> Result<Run> {
+        let stack = stack_id.map(|sid| self.db.stack(sid)).transpose()?;
         let _guard = self.reserve(id)?;
         let cfg = self.refresh(id)?;
         if let Some(run) = cfg.current_run {
@@ -361,7 +437,16 @@ impl Backend {
         // Serialize builds and the handoff to the process manager for shared workspace outputs.
         let workspace_key = format!("workspace:{}", cfg.root);
         let _workspace_guard = self.reserve(&workspace_key)?;
-        let run = self.db.create_run(id)?;
+        let extra_env = stack
+            .as_ref()
+            .map(|s| store::stack_env_to_map(&s.env))
+            .unwrap_or_default();
+        let run = self.db.create_run(
+            id,
+            stack.as_ref().map(|s| s.id.as_str()),
+            stack.as_ref().map(|s| s.name.as_str()),
+            stack.as_ref().map(|s| s.env_fingerprint.as_str()),
+        )?;
         let dir = self.runs.join(&run.id);
         let prepared = (|| -> Result<_> {
             #[cfg(unix)]
@@ -376,7 +461,7 @@ impl Backend {
                 .get(&cfg.kind)
                 .ok_or_else(|| invalid(format!("未知启动类型 {}", cfg.kind)))?;
             let resolver = env::EnvResolver::load()?;
-            let result = adapter.prepare_launch(&cfg, &dir, &resolver);
+            let result = adapter.prepare_launch(&cfg, &dir, &resolver, &extra_env);
             result.map_err(|e| {
                 if e.is::<Fault>() {
                     e
@@ -409,6 +494,162 @@ impl Backend {
         self.db.run(&run.id)
     }
 
+    fn start_stack(&self, stack_id: &str, restart_running: bool) -> Result<StackActionReport> {
+        let stack = self.db.stack(stack_id)?;
+        let mut results: Vec<Option<StackActionItem>> = vec![None; stack.items.len()];
+        let mut buckets: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
+        for (idx, item) in stack.items.iter().enumerate() {
+            if !item.enabled {
+                results[idx] = Some(StackActionItem {
+                    config_id: item.config_id.clone(),
+                    action: "skipped".into(),
+                    run: None,
+                    error: None,
+                });
+                continue;
+            }
+            match self.db.config(&item.config_id) {
+                Ok(cfg) => {
+                    buckets
+                        .entry(cfg.root)
+                        .or_default()
+                        .push((idx, item.config_id.clone()));
+                }
+                Err(error) => {
+                    results[idx] = Some(StackActionItem {
+                        config_id: item.config_id.clone(),
+                        action: "failed".into(),
+                        run: None,
+                        error: Some(error.to_string()),
+                    });
+                }
+            }
+        }
+        let collected: Mutex<HashMap<usize, StackActionItem>> = Mutex::default();
+        std::thread::scope(|scope| {
+            for (_, bucket) in buckets {
+                let collected = &collected;
+                scope.spawn(move || {
+                    for (idx, config_id) in bucket {
+                        let outcome = self.start_stack_member(&config_id, stack_id, restart_running);
+                        collected.lock().unwrap().insert(idx, outcome);
+                    }
+                });
+            }
+        });
+        for (idx, item) in collected.into_inner().unwrap() {
+            results[idx] = Some(item);
+        }
+        Ok(StackActionReport {
+            stack_id: stack.id,
+            results: results.into_iter().flatten().collect(),
+        })
+    }
+
+    fn start_stack_member(
+        &self,
+        config_id: &str,
+        stack_id: &str,
+        restart_running: bool,
+    ) -> StackActionItem {
+        let existing = match self.view(config_id) {
+            Ok(cfg) => cfg.current_run,
+            Err(error) => {
+                return StackActionItem {
+                    config_id: config_id.to_owned(),
+                    action: "failed".into(),
+                    run: None,
+                    error: Some(error.to_string()),
+                };
+            }
+        };
+        if let Some(active) = existing {
+            if restart_running {
+                if let Err(error) = self.stop(config_id, &active.id) {
+                    return StackActionItem {
+                        config_id: config_id.to_owned(),
+                        action: "failed".into(),
+                        run: None,
+                        error: Some(error.to_string()),
+                    };
+                }
+            } else if active.status == "running" {
+                return StackActionItem {
+                    config_id: config_id.to_owned(),
+                    action: "already_running".into(),
+                    run: Some(active),
+                    error: None,
+                };
+            }
+        }
+        match self.start(config_id, Some(stack_id)) {
+            Ok(run) => StackActionItem {
+                config_id: config_id.to_owned(),
+                action: "started".into(),
+                run: Some(run),
+                error: None,
+            },
+            Err(error) => StackActionItem {
+                config_id: config_id.to_owned(),
+                action: "failed".into(),
+                run: None,
+                error: Some(error.to_string()),
+            },
+        }
+    }
+
+    fn stop_stack(&self, stack_id: &str) -> Result<StackActionReport> {
+        let stack = self.db.stack(stack_id)?;
+        let collected: Mutex<HashMap<usize, StackActionItem>> = Mutex::default();
+        std::thread::scope(|scope| {
+            for (idx, item) in stack.items.iter().enumerate() {
+                let collected = &collected;
+                let config_id = item.config_id.clone();
+                scope.spawn(move || {
+                    let outcome = match self.view(&config_id) {
+                        Ok(cfg) => match cfg.current_run {
+                            Some(active) => match self.stop(&config_id, &active.id) {
+                                Ok(run) => StackActionItem {
+                                    config_id,
+                                    action: "stopped".into(),
+                                    run: Some(run),
+                                    error: None,
+                                },
+                                Err(error) => StackActionItem {
+                                    config_id,
+                                    action: "failed".into(),
+                                    run: None,
+                                    error: Some(error.to_string()),
+                                },
+                            },
+                            None => StackActionItem {
+                                config_id,
+                                action: "not_running".into(),
+                                run: None,
+                                error: None,
+                            },
+                        },
+                        Err(error) => StackActionItem {
+                            config_id,
+                            action: "failed".into(),
+                            run: None,
+                            error: Some(error.to_string()),
+                        },
+                    };
+                    collected.lock().unwrap().insert(idx, outcome);
+                });
+            }
+        });
+        let mut map = collected.into_inner().unwrap();
+        let results = (0..stack.items.len())
+            .filter_map(|idx| map.remove(&idx))
+            .collect();
+        Ok(StackActionReport {
+            stack_id: stack.id,
+            results,
+        })
+    }
+
     fn stop(&self, id: &str, expected: &str) -> Result<Run> {
         let _guard = self.reserve(id)?;
         let cfg = self.refresh(id)?;
@@ -426,6 +667,35 @@ impl Backend {
         let run = self.db.run(expected)?;
         ensure_stopped(&run)?;
         Ok(run)
+    }
+
+    fn stage_run_logs(&self, ids: &[String], moved: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
+        for id in ids {
+            let live = self.runs.join(id);
+            let staged = self.pending_log_deletions.join(id);
+            match fs::rename(&live, &staged) {
+                Ok(()) => moved.push((staged, live)),
+                Err(error) if error.kind() == ErrorKind::NotFound && !live.try_exists()? => {}
+                Err(error) => return Err(system(format!("移出运行日志失败：{error}")).into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_staged_logs(moved: Vec<(PathBuf, PathBuf)>) {
+        for (staged, live) in moved {
+            if let Err(error) = fs::rename(&staged, &live) {
+                eprintln!("恢复运行日志 {} 失败：{error}", live.display());
+            }
+        }
+    }
+
+    fn cleanup_staged_logs(&self, ids: &[String]) -> bool {
+        let mut cleanup_pending = false;
+        for id in ids {
+            cleanup_pending |= !remove_staged_logs(&self.pending_log_deletions.join(id));
+        }
+        cleanup_pending
     }
 
     fn delete_runs(&self, config_id: &str, run_ids: &[String]) -> Result<DeletedRuns> {
@@ -446,31 +716,62 @@ impl Backend {
         }
         let _guard = self.reserve(config_id)?;
         let mut moved = Vec::new();
-        let result = self.db.delete_runs(config_id, run_ids, |ids| {
-            for id in ids {
-                let live = self.runs.join(id);
-                let staged = self.pending_log_deletions.join(id);
-                match fs::rename(&live, &staged) {
-                    Ok(()) => moved.push((staged, live)),
-                    Err(error) if error.kind() == ErrorKind::NotFound && !live.try_exists()? => {}
-                    Err(error) => return Err(system(format!("移出运行日志失败：{error}")).into()),
-                }
+        let result = self
+            .db
+            .delete_runs(config_id, run_ids, |ids| self.stage_run_logs(ids, &mut moved));
+        let deleted = match result {
+            Ok(deleted) => deleted,
+            Err(error) => {
+                Self::restore_staged_logs(moved);
+                return Err(error);
             }
-            Ok(())
-        });
-        let deleted = result.inspect_err(|_| {
-            for (staged, live) in moved {
-                if let Err(error) = fs::rename(&staged, &live) {
-                    eprintln!("恢复运行日志 {} 失败：{error}", live.display());
-                }
-            }
-        })?;
-        let mut cleanup_pending = false;
-        for id in &deleted {
-            cleanup_pending |= !remove_staged_logs(&self.pending_log_deletions.join(id));
-        }
+        };
+        let cleanup_pending = self.cleanup_staged_logs(&deleted);
         Ok(DeletedRuns {
             deleted_count: deleted.len(),
+            cleanup_pending,
+        })
+    }
+
+    fn delete_project(&self, project_id: &str) -> Result<DeletedProject> {
+        ensure!(!project_id.trim().is_empty(), invalid("项目 ID 不能为空"));
+        let project_key = format!("project:{project_id}");
+        let _project_guard = self
+            .reserve(&project_key)
+            .map_err(|_| Fault("BUSY", "该项目有操作正在执行".into()))?;
+        let config_ids = self.db.project_config_ids(project_id)?;
+        let mut config_guards = Vec::with_capacity(config_ids.len());
+        for config_id in &config_ids {
+            let guard = self
+                .reserve(config_id)
+                .map_err(|_| Fault("BUSY", "该项目有操作正在执行".into()))?;
+            config_guards.push(guard);
+        }
+        for config_id in &config_ids {
+            if self.refresh(config_id)?.current_run.is_some() {
+                return Err(
+                    Fault("BUSY", "该项目仍有正在运行或未结束的实例，请先停止后再删除".into())
+                        .into(),
+                );
+            }
+        }
+        let mut moved = Vec::new();
+        let result = self
+            .db
+            .delete_project(project_id, &config_ids, |ids| self.stage_run_logs(ids, &mut moved));
+        let (deleted_configs, deleted_runs) = match result {
+            Ok(deleted) => deleted,
+            Err(error) => {
+                Self::restore_staged_logs(moved);
+                return Err(error);
+            }
+        };
+        let cleanup_pending = self.cleanup_staged_logs(&deleted_runs);
+        self.env_mgr.invalidate_cache();
+        Ok(DeletedProject {
+            project_id: project_id.to_owned(),
+            deleted_configs,
+            deleted_runs: deleted_runs.len(),
             cleanup_pending,
         })
     }
@@ -533,6 +834,7 @@ impl Backend {
                 let (ids, group) = self
                     .db
                     .import(&found.targets, recursive.then_some(root.as_path()))?;
+                self.env_mgr.invalidate_cache();
                 if let Some(id) = group {
                     let mut result = json!(self.db.group(&id)?);
                     if !found.warnings.is_empty() {
@@ -550,6 +852,10 @@ impl Backend {
             "projects" => {
                 let _: Empty = decode(p)?;
                 json!(self.db.projects()?)
+            }
+            "delete_project" => {
+                let input: DeleteProjectParams = decode(p)?;
+                json!(self.delete_project(&input.project_id)?)
             }
             "groups" => {
                 let _: Empty = decode(p)?;
@@ -601,15 +907,59 @@ impl Backend {
                 let input: TypeArgs = decode(p)?;
                 let key = input.argument_kind.settings_key(&input.kind)?;
                 let args = override_args(input.args, input.argument_kind)?;
-                self.db.set_type_args(key, args.as_deref())?;
+                self.db.set_type_args(&key, args.as_deref())?;
                 type_settings(&input.kind, args)
             }
             "type_settings" => {
                 let input: ByType = decode(p)?;
                 let key = input.argument_kind.settings_key(&input.kind)?;
-                type_settings(&input.kind, self.db.type_args(key)?)
+                type_settings(&input.kind, self.db.type_args(&key)?)
             }
-            "start" => json!(self.start(&decode::<ByConfig>(p)?.config_id)?),
+            "stacks" => {
+                let _: Empty = decode(p)?;
+                json!(self.db.stacks()?)
+            }
+            "stack" => json!(self.db.stack(&decode::<ByStack>(p)?.stack_id)?),
+            "create_stack" => {
+                let input: CreateStackParams = decode(p)?;
+                json!(self.db.create_stack(
+                    &input.name,
+                    &input.description,
+                    &input.items,
+                    &input.env,
+                )?)
+            }
+            "update_stack" => {
+                let input: UpdateStackParams = decode(p)?;
+                json!(self.db.update_stack(
+                    &input.stack_id,
+                    input.name.as_deref(),
+                    input.description.as_deref(),
+                    input.items.as_deref(),
+                    input.env.as_deref(),
+                )?)
+            }
+            "delete_stack" => {
+                let input: ByStack = decode(p)?;
+                self.db.delete_stack(&input.stack_id)?;
+                json!({ "stack_id": input.stack_id })
+            }
+            "start_stack" => {
+                let input: ByStack = decode(p)?;
+                json!(self.start_stack(&input.stack_id, false)?)
+            }
+            "restart_stack" => {
+                let input: ByStack = decode(p)?;
+                json!(self.start_stack(&input.stack_id, true)?)
+            }
+            "stop_stack" => {
+                let input: ByStack = decode(p)?;
+                json!(self.stop_stack(&input.stack_id)?)
+            }
+            "start" => {
+                let input: StartParams = decode(p)?;
+                json!(self.start(&input.config_id, input.stack_id.as_deref())?)
+            }
             "stop" => {
                 let input: ByRun = decode(p)?;
                 json!(self.stop(&input.config_id, &input.run_id)?)

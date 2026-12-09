@@ -780,6 +780,224 @@ QUAKER_APP_ENV = "from module"
         self.assertEqual((remaining["id"], remaining["status"]), (active["id"], "running"))
         self.assertIn("test service started", self.call("logs", run_id=active["id"], stream="stderr")["text"])
 
+    def test_delete_project_cleans_configs_groups_runs_and_preserves_sources(self):
+        import sqlite3
+
+        failure = 'compile_error!("delete project history test");'
+        (self.project / "src/main.rs").write_text(failure)
+        (self.project / "src/bin").mkdir()
+        (self.project / "src/bin/worker.rs").write_text(failure)
+        web = self.node_project(self.root / "web-keep")
+
+        cfg_a, cfg_b = self.call("import", path=str(self.project))
+        web_cfg, = self.call("import", path=str(web))
+        pid = cfg_a["project_id"]
+        self.assertEqual(pid, cfg_b["project_id"])
+
+        group = self.call("create_group", name="全栈组", project_ids=[pid, web_cfg["project_id"]])
+        self.call("project_configure", project_id=pid, args=["--proj-arg"])
+        self.call("configure", config_id=cfg_a["id"], args=["--target-arg"])
+
+        for cid in (cfg_a["id"], cfg_b["id"]):
+            self.assertEqual(self.rpc("start", config_id=cid)["error"]["code"], "BUILD_FAILED")
+        run_a, = self.call("runs", config_id=cfg_a["id"])
+        run_b, = self.call("runs", config_id=cfg_b["id"])
+
+        self.assertEqual(self.rpc("delete_project", project_id="  ")["error"]["code"], "INVALID")
+        self.assertEqual(
+            self.rpc("delete_project", project_id=pid, extra=True)["error"]["code"],
+            "INVALID",
+        )
+        self.assertEqual(
+            self.rpc("delete_project", project_id="missing-project")["error"]["code"],
+            "NOT_FOUND",
+        )
+
+        state = self.root / "%n state/quaker"
+        staged = state / "pending-run-deletions"
+        with sqlite3.connect(state / "state.db") as db:
+            db.execute("CREATE TABLE test_hold_proj (id TEXT REFERENCES projects(id) DEFERRABLE INITIALLY DEFERRED)")
+            db.execute("INSERT INTO test_hold_proj VALUES (?)", (pid,))
+        self.assertEqual(self.rpc("delete_project", project_id=pid)["error"]["code"], "INTERNAL")
+        with sqlite3.connect(state / "state.db") as db:
+            db.execute("DROP TABLE test_hold_proj")
+        self.assertEqual(list(staged.iterdir()), [])
+        for run in (run_a, run_b):
+            self.assertTrue((state / "runs" / run["id"] / "build").is_file())
+
+        cli = os.getenv("QUAKER_TEST_CLI_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quakerd"
+        cli_env = dict(os.environ, XDG_RUNTIME_DIR=str(self.runtime))
+        deleted = json.loads(
+            subprocess.check_output([cli, "delete-project", pid], env=cli_env, text=True)
+        )
+        self.assertEqual(
+            deleted,
+            {
+                "project_id": pid,
+                "deleted_configs": 2,
+                "deleted_runs": 2,
+                "cleanup_pending": False,
+            },
+        )
+        self.assertEqual(self.rpc("delete_project", project_id=pid)["error"]["code"], "NOT_FOUND")
+        self.assertEqual([p["id"] for p in self.call("projects")], [web_cfg["project_id"]])
+        self.assertEqual([c["id"] for c in self.call("list")], [web_cfg["id"]])
+        self.assertEqual(
+            [p["id"] for p in self.call("group", group_id=group["id"])["projects"]],
+            [web_cfg["project_id"]],
+        )
+        self.assertEqual(self.rpc("resolve_path", path=str(self.project))["error"]["code"], "NOT_FOUND")
+        for run in (run_a, run_b):
+            self.assertFalse((state / "runs" / run["id"]).exists())
+            self.assertEqual(
+                self.rpc("logs", run_id=run["id"], stream="build")["error"]["code"],
+                "NOT_FOUND",
+            )
+        # Disk source files must remain untouched.
+        self.assertTrue((self.project / "Cargo.toml").is_file())
+        self.assertTrue((self.project / "src/main.rs").is_file())
+
+        self.end_daemon(self.daemon)
+        self.launch_daemon()
+        self.assertEqual([p["id"] for p in self.call("projects")], [web_cfg["project_id"]])
+        reimported_a, _ = self.call("import", path=str(self.project))
+        self.assertEqual(reimported_a["args"], [])
+        self.assertEqual(reimported_a["args_source"], "default")
+
+    @unittest.skipUnless(os.getenv("QUAKER_TEST_SYSTEMD") == "1", "requires systemd user manager")
+    def test_delete_project_rejects_active_instance(self):
+        cfg, = self.call("import", path=str(self.project))
+        pid = cfg["project_id"]
+        active = self.call("start", config_id=cfg["id"])
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", f"quaker-{active['id']}.service"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        reply = self.rpc("delete_project", project_id=pid)
+        self.assertEqual(reply["error"]["code"], "BUSY")
+        self.assertEqual([p["id"] for p in self.call("projects")], [pid])
+        self.assertEqual(self.call("list")[0]["current_run"]["id"], active["id"])
+
+        self.call("stop", config_id=cfg["id"], run_id=active["id"])
+        deleted = self.call("delete_project", project_id=pid)
+        self.assertEqual((deleted["deleted_configs"], deleted["deleted_runs"]), (1, 1))
+        self.assertEqual(self.call("projects"), [])
+        self.assertEqual(self.call("list"), [])
+
+    def test_stacks_crud_env_merge_and_project_delete_cleanup(self):
+        web = self.node_project(self.root / "stack-web")
+        api, = self.call("import", path=str(self.project))
+        frontend, = self.call("import", path=str(web))
+
+        # Key-level env merge across type -> project -> target
+        self.call("type_configure", kind="cargo", argument_kind="env", args=["A=type", "B=type"])
+        self.call("project_configure", project_id=api["project_id"], argument_kind="env", args=["B=project", "C=project"])
+        updated_api = self.call("configure", config_id=api["id"], argument_kind="env", args=["C=target"])
+        self.assertEqual(updated_api["env"], ["A=type", "B=project", "C=target"])
+        self.assertEqual(updated_api["env_source"], "target")
+        self.assertEqual(
+            self.rpc("configure", config_id=api["id"], argument_kind="env", args=["INVALID_NO_EQ"])["error"]["code"],
+            "INVALID",
+        )
+
+        # Create stack via CLI & verify CRUD + persistence
+        cli = os.getenv("QUAKER_TEST_CLI_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quakerd"
+        cli_env = dict(os.environ, XDG_RUNTIME_DIR=str(self.runtime))
+        created = json.loads(subprocess.check_output(
+            [cli, "create-stack", "全栈编排", "--desc", "前后端联调", "--config", api["id"], "--config", frontend["id"], "--env", "B=stack", "--env", "EXTRA=1"],
+            env=cli_env, text=True,
+        ))
+        self.assertEqual(created["name"], "全栈编排")
+        self.assertEqual([i["config_id"] for i in created["items"]], [api["id"], frontend["id"]])
+        self.assertEqual(len(created["env"]), 2)
+
+        updated = self.call(
+            "update_stack",
+            stack_id=created["id"],
+            items=[{"config_id": frontend["id"], "enabled": True}, {"config_id": api["id"], "enabled": False}],
+            env=[{"key": "B", "value": "stack-v2", "enabled": True}],
+        )
+        self.assertEqual([i["config_id"] for i in updated["items"]], [frontend["id"], api["id"]])
+        self.assertFalse(updated["items"][1]["enabled"])
+        self.assertNotEqual(updated["env_fingerprint"], created["env_fingerprint"])
+
+        self.end_daemon(self.daemon)
+        self.launch_daemon()
+        reloaded, = self.call("stacks")
+        self.assertEqual(reloaded["id"], created["id"])
+        self.assertEqual(reloaded["env_fingerprint"], updated["env_fingerprint"])
+
+        # Deleting a project cleans its stack_items cleanly
+        self.call("delete_project", project_id=frontend["project_id"])
+        after_proj_del = self.call("stack", stack_id=created["id"])
+        self.assertEqual([i["config_id"] for i in after_proj_del["items"]], [api["id"]])
+
+        # Deleting the stack preserves the remaining project
+        self.call("delete_stack", stack_id=created["id"])
+        self.assertEqual(self.call("stacks"), [])
+        self.assertEqual([p["id"] for p in self.call("projects")], [api["project_id"]])
+
+    @unittest.skipUnless(os.getenv("QUAKER_TEST_SYSTEMD") == "1", "requires systemd user manager")
+    def test_stack_one_click_start_env_override_restart_and_stop(self):
+        (self.project / "src/main.rs").write_text(
+            'fn main() {'
+            ' println!("VAR={} KEEP={}", std::env::var("QUAKER_TEST_VAR").unwrap_or_default(), std::env::var("QUAKER_KEEP_VAR").unwrap_or_default());'
+            ' std::thread::sleep(std::time::Duration::from_secs(90)); }'
+        )
+        web = self.node_project(self.root / "stack-web-live")
+        (web / "server.js").write_text(
+            'console.log("WEB_VAR=" + (process.env.QUAKER_TEST_VAR || "")); setInterval(() => {}, 1000);'
+        )
+        api, = self.call("import", path=str(self.project))
+        frontend, = self.call("import", path=str(web))
+
+        self.call("project_configure", project_id=api["project_id"], argument_kind="env",
+                  args=["QUAKER_TEST_VAR=from-project", "QUAKER_KEEP_VAR=kept"])
+        self.call("project_configure", project_id=frontend["project_id"], argument_kind="env",
+                  args=["QUAKER_TEST_VAR=from-web-project"])
+
+        stack = self.call(
+            "create_stack",
+            name="一键联调",
+            items=[{"config_id": api["id"], "enabled": True}, {"config_id": frontend["id"], "enabled": True}],
+            env=[{"key": "QUAKER_TEST_VAR", "value": "from-stack", "enabled": True}],
+        )
+        report = self.call("start_stack", stack_id=stack["id"])
+        for entry in report["results"]:
+            self.assertEqual(entry["action"], "started", entry)
+            self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", f"quaker-{entry['run']['id']}.service"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.assertEqual(entry["run"]["stack_id"], stack["id"])
+            self.assertEqual(entry["run"]["stack_name"], "一键联调")
+
+        api_run_id = report["results"][0]["run"]["id"]
+        web_run_id = report["results"][1]["run"]["id"]
+        for _ in range(80):
+            api_out = self.call("logs", run_id=api_run_id, stream="stdout")["text"]
+            web_out = self.call("logs", run_id=web_run_id, stream="stdout")["text"]
+            if "VAR=from-stack KEEP=kept" in api_out and "WEB_VAR=from-stack" in web_out:
+                break
+            time.sleep(0.05)
+        self.assertIn("VAR=from-stack KEEP=kept", api_out)
+        self.assertIn("WEB_VAR=from-stack", web_out)
+
+        # Update stack env and one-click restart
+        self.call("update_stack", stack_id=stack["id"],
+                  env=[{"key": "QUAKER_TEST_VAR", "value": "from-stack-v2", "enabled": True}])
+        restarted = self.call("restart_stack", stack_id=stack["id"])
+        for entry in restarted["results"]:
+            self.assertEqual(entry["action"], "started", entry)
+            self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", f"quaker-{entry['run']['id']}.service"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        api_run_2 = restarted["results"][0]["run"]["id"]
+        for _ in range(80):
+            api_out_2 = self.call("logs", run_id=api_run_2, stream="stdout")["text"]
+            if "VAR=from-stack-v2 KEEP=kept" in api_out_2:
+                break
+            time.sleep(0.05)
+        self.assertIn("VAR=from-stack-v2 KEEP=kept", api_out_2)
+
+        stopped = self.call("stop_stack", stack_id=stack["id"])
+        self.assertEqual([r["action"] for r in stopped["results"]], ["stopped", "stopped"])
+
     @unittest.skipUnless(os.getenv("QUAKER_TEST_SYSTEMD") == "1", "requires systemd user manager")
     def test_launch_quaker_from_its_own_manifest(self):
         repo = Path(__file__).resolve().parents[1]

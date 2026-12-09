@@ -44,7 +44,8 @@ pub struct WindowResume {
     pub bounds: WindowBounds,
     selected_config: Option<String>,
     drafts: Vec<ArgumentDraftSnapshot>,
-    close_to_tray_without_prompt: bool,
+    prefer_tray: bool,
+    skip_close_prompt: bool,
     update: Option<UpdateResumeSnapshot>,
 }
 
@@ -59,7 +60,8 @@ impl QuakerApp {
     #[cfg(target_os = "linux")]
     pub(super) fn restore_window(&mut self, resume: WindowResume, cx: &mut Context<Self>) {
         self.open_config_after_refresh = resume.selected_config;
-        self.close_to_tray_without_prompt = resume.close_to_tray_without_prompt;
+        self.prefer_tray = resume.prefer_tray;
+        self.skip_close_prompt = resume.skip_close_prompt;
         for snapshot in resume.drafts {
             self.create_draft(snapshot.key.clone(), Some(snapshot.args), cx);
             if let Some(draft) = self.drafts.get_mut(&snapshot.key) {
@@ -90,7 +92,11 @@ impl QuakerApp {
         if self.close_prompt.is_some() {
             return;
         }
-        let skip_prompt = self.close_to_tray_without_prompt;
+        if self.skip_close_prompt && !self.prefer_tray {
+            self.quit_desktop(window, cx);
+            return;
+        }
+        let skip_prompt = self.skip_close_prompt;
         let prompt = ClosePrompt {
             focus: cx.focus_handle(),
             previous_focus: window.focused(cx),
@@ -111,7 +117,15 @@ impl QuakerApp {
     }
 
     pub(super) fn quit_desktop(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
-        self.close_prompt = None;
+        let remember = self
+            .close_prompt
+            .take()
+            .is_some_and(|prompt| prompt.remember_choice);
+        if remember {
+            self.skip_close_prompt = true;
+            self.prefer_tray = false;
+            self.save_tree_state();
+        }
         window.remove_window();
         #[cfg(not(target_os = "linux"))]
         _cx.quit();
@@ -148,7 +162,11 @@ impl QuakerApp {
                         return;
                     };
                     if let Some(session) = session {
-                        view.close_to_tray_without_prompt = prompt.remember_choice;
+                        if prompt.remember_choice {
+                            view.skip_close_prompt = true;
+                            view.prefer_tray = true;
+                            view.save_tree_state();
+                        }
                         view.send_to_tray(session, window, cx);
                         window.remove_window();
                     } else {
@@ -156,6 +174,7 @@ impl QuakerApp {
                         prompt.tray_unavailable = true;
                         if !prompt.visible {
                             prompt.visible = true;
+                            prompt.remember_choice = false;
                             prompt.previous_focus = window.focused(cx);
                             window.focus(&prompt.focus);
                         }
@@ -169,10 +188,15 @@ impl QuakerApp {
 
     #[cfg(not(target_os = "linux"))]
     fn close_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_to_tray_without_prompt = self
+        if self
             .close_prompt
             .as_ref()
-            .is_some_and(|prompt| prompt.remember_choice);
+            .is_some_and(|prompt| prompt.remember_choice)
+        {
+            self.skip_close_prompt = true;
+            self.prefer_tray = true;
+            self.save_tree_state();
+        }
         self.cancel_close_prompt(window, cx);
         window.minimize_window();
     }
@@ -365,7 +389,8 @@ impl QuakerApp {
                 bounds: window.window_bounds(),
                 selected_config: self.selected_config_id.clone(),
                 drafts,
-                close_to_tray_without_prompt: self.close_to_tray_without_prompt,
+                prefer_tray: self.prefer_tray,
+                skip_close_prompt: self.skip_close_prompt,
                 update: self.update_ui.snapshot_for_resume(),
             },
         });
@@ -417,7 +442,7 @@ fn remember_close_checkbox(
                             .child(svg_icon("icons/check.svg", 10., c.white))
                     }),
             )
-            .child("本次不再提醒")
+            .child("不再提醒")
             .into_any_element()
     })
 }
