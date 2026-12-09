@@ -1,0 +1,2271 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Quaker — 多仓库本地前后端服务工作台</title>
+  <meta name="description" content="Quaker 基于 Rust 与 GPUI 构建，集中启停分散在不同仓库的 Java / Kotlin（Spring Boot）、Rust 与 Vue / React 前端服务，提供分流日志、实时运行看板及 AI JSON CLI + Skill。">
+  <link rel="canonical" href="https://quaker.izhimu.cn/">
+  <link rel="icon" type="image/svg+xml" href="icon.svg">
+  <link rel="icon" type="image/png" href="icon.png">
+  <style>
+    :root {
+      color-scheme: light dark;
+
+      /* Raw palette tokens */
+      --paper-light: #f4f2ec;
+      --paper-dark: #0e1015;
+      --surface-light: #fbfaf7;
+      --surface-dark: #14171f;
+      --surface-alt-light: #eae6dc;
+      --surface-alt-dark: #1a1e29;
+      --ink-light: #12151c;
+      --ink-dark: #f1f4f9;
+      --ink-soft-light: #3b4252;
+      --ink-soft-dark: #b8c2d4;
+      --ink-muted-light: #646d7e;
+      --ink-muted-dark: #7d879b;
+      --rule-light: rgba(18, 21, 28, 0.14);
+      --rule-dark: rgba(241, 244, 249, 0.13);
+      --rule-strong-light: rgba(18, 21, 28, 0.28);
+      --rule-strong-dark: rgba(241, 244, 249, 0.24);
+      --cobalt-light: #2563eb;
+      --cobalt-dark: #5b93ff;
+      --cobalt-bg-light: rgba(37, 99, 235, 0.1);
+      --cobalt-bg-dark: rgba(91, 147, 255, 0.16);
+      --emerald-light: #047857;
+      --emerald-dark: #34d399;
+      --emerald-bg-light: rgba(4, 120, 87, 0.1);
+      --emerald-bg-dark: rgba(52, 211, 153, 0.14);
+      --rust-light: #c2410c;
+      --rust-dark: #fb923c;
+      --rust-bg-light: rgba(194, 65, 12, 0.1);
+      --rust-bg-dark: rgba(251, 146, 60, 0.15);
+      --btn-bg-light: #12151c;
+      --btn-bg-dark: #f1f4f9;
+      --btn-ink-light: #fbfaf7;
+      --btn-ink-dark: #0e1015;
+      --scroll-track-light: #e7e3d9;
+      --scroll-track-dark: #0e1015;
+      --scroll-thumb-light: #9aa0ad;
+      --scroll-thumb-dark: #3a4254;
+
+      /* Fallback defaults (light) */
+      --paper: var(--paper-light);
+      --surface: var(--surface-light);
+      --surface-alt: var(--surface-alt-light);
+      --ink: var(--ink-light);
+      --ink-soft: var(--ink-soft-light);
+      --ink-muted: var(--ink-muted-light);
+      --rule: var(--rule-light);
+      --rule-strong: var(--rule-strong-light);
+      --cobalt: var(--cobalt-light);
+      --cobalt-bg: var(--cobalt-bg-light);
+      --emerald: var(--emerald-light);
+      --emerald-bg: var(--emerald-bg-light);
+      --rust: var(--rust-light);
+      --rust-bg: var(--rust-bg-light);
+      --btn-bg: var(--btn-bg-light);
+      --btn-ink: var(--btn-ink-light);
+      --scroll-track: var(--scroll-track-light);
+      --scroll-thumb: var(--scroll-thumb-light);
+
+      /* Fixed hardware viewport tokens (Quaker desktop UI is dark) */
+      --bezel: #11141c;
+      --bezel-bar: #171b26;
+      --bezel-border: rgba(255, 255, 255, 0.12);
+      --bezel-text: #e6ecf7;
+      --bezel-muted: #8b95ab;
+
+      --mono: ui-monospace, "JetBrains Mono", "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+
+      scrollbar-color: var(--scroll-thumb) var(--scroll-track);
+      accent-color: var(--cobalt);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --paper: var(--paper-dark);
+        --surface: var(--surface-dark);
+        --surface-alt: var(--surface-alt-dark);
+        --ink: var(--ink-dark);
+        --ink-soft: var(--ink-soft-dark);
+        --ink-muted: var(--ink-muted-dark);
+        --rule: var(--rule-dark);
+        --rule-strong: var(--rule-strong-dark);
+        --cobalt: var(--cobalt-dark);
+        --cobalt-bg: var(--cobalt-bg-dark);
+        --emerald: var(--emerald-dark);
+        --emerald-bg: var(--emerald-bg-dark);
+        --rust: var(--rust-dark);
+        --rust-bg: var(--rust-bg-dark);
+        --btn-bg: var(--btn-bg-dark);
+        --btn-ink: var(--btn-ink-dark);
+        --scroll-track: var(--scroll-track-dark);
+        --scroll-thumb: var(--scroll-thumb-dark);
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --paper: light-dark(var(--paper-light), var(--paper-dark));
+        --surface: light-dark(var(--surface-light), var(--surface-dark));
+        --surface-alt: light-dark(var(--surface-alt-light), var(--surface-alt-dark));
+        --ink: light-dark(var(--ink-light), var(--ink-dark));
+        --ink-soft: light-dark(var(--ink-soft-light), var(--ink-soft-dark));
+        --ink-muted: light-dark(var(--ink-muted-light), var(--ink-muted-dark));
+        --rule: light-dark(var(--rule-light), var(--rule-dark));
+        --rule-strong: light-dark(var(--rule-strong-light), var(--rule-strong-dark));
+        --cobalt: light-dark(var(--cobalt-light), var(--cobalt-dark));
+        --cobalt-bg: light-dark(var(--cobalt-bg-light), var(--cobalt-bg-dark));
+        --emerald: light-dark(var(--emerald-light), var(--emerald-dark));
+        --emerald-bg: light-dark(var(--emerald-bg-light), var(--emerald-bg-dark));
+        --rust: light-dark(var(--rust-light), var(--rust-dark));
+        --rust-bg: light-dark(var(--rust-bg-light), var(--rust-bg-dark));
+        --btn-bg: light-dark(var(--btn-bg-light), var(--btn-bg-dark));
+        --btn-ink: light-dark(var(--btn-ink-light), var(--btn-ink-dark));
+        --scroll-track: light-dark(var(--scroll-track-light), var(--scroll-track-dark));
+        --scroll-thumb: light-dark(var(--scroll-thumb-light), var(--scroll-thumb-dark));
+      }
+    }
+
+    @supports not (scrollbar-color: auto) {
+      :root {
+        scrollbar-width: auto;
+      }
+      ::-webkit-scrollbar {
+        width: 10px;
+        height: 10px;
+      }
+      ::-webkit-scrollbar-track {
+        background: var(--scroll-track);
+      }
+      ::-webkit-scrollbar-thumb {
+        background: var(--scroll-thumb);
+      }
+    }
+
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
+    section[id] {
+      scroll-margin-top: 58px;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html {
+        scroll-behavior: auto;
+      }
+    }
+
+    body {
+      font-family: var(--sans);
+      background: var(--paper);
+      color: var(--ink);
+      line-height: 1.6;
+      overflow-x: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    ::selection {
+      background: var(--cobalt);
+      color: #fff;
+    }
+
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    a:focus-visible,
+    button:focus-visible,
+    pre[tabindex]:focus-visible {
+      outline: 2px solid var(--cobalt);
+      outline-offset: 2px;
+    }
+
+    code {
+      font-family: var(--mono);
+      font-size: 0.9em;
+    }
+
+    .frame {
+      max-width: 1280px;
+      margin: 0 auto;
+      border-left: 1px solid var(--rule);
+      border-right: 1px solid var(--rule);
+      background: var(--paper);
+    }
+
+    /* ---------- Top Status Rail ---------- */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: var(--paper);
+      border-bottom: 1px solid var(--rule-strong);
+    }
+
+    .topbar {
+      max-width: 1280px;
+      margin: 0 auto;
+      border-left: 1px solid var(--rule);
+      border-right: 1px solid var(--rule);
+      display: grid;
+      grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+      align-items: stretch;
+      min-height: 58px;
+    }
+
+    .topbar-left {
+      display: flex;
+      align-items: stretch;
+      min-width: 0;
+      border-right: 1px solid var(--rule);
+    }
+
+    .brand-cell {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 0 22px;
+      border-right: 1px solid var(--rule);
+      font-weight: 800;
+      font-size: 15px;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      flex-shrink: 0;
+    }
+
+    .brand-cell img {
+      width: 26px;
+      height: 26px;
+      border-radius: 6px;
+      display: block;
+    }
+
+    .spec-strip {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 0 20px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      overflow: hidden;
+      white-space: nowrap;
+      min-width: 0;
+    }
+
+    .spec-strip span:last-child {
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--emerald);
+      flex-shrink: 0;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      .status-dot {
+        animation: beacon 2.6s ease-in-out infinite;
+      }
+    }
+
+    @keyframes beacon {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.82); }
+    }
+
+    .nav-rail {
+      display: flex;
+      align-items: stretch;
+      min-width: 0;
+    }
+
+    .nav-rail ul {
+      list-style: none;
+      display: flex;
+      align-items: stretch;
+      width: 100%;
+    }
+
+    .nav-rail li {
+      display: flex;
+      align-items: stretch;
+    }
+
+    .nav-rail li:last-child {
+      margin-left: auto;
+    }
+
+    .nav-rail a {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 100%;
+      padding: 0 12px;
+      font-size: 13px;
+      font-weight: 550;
+      color: var(--ink-soft);
+      white-space: nowrap;
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+
+    .nav-rail a:hover {
+      background: var(--surface-alt);
+      color: var(--ink);
+    }
+
+    .nav-rail .idx {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--ink-muted);
+    }
+
+    @media (max-width: 1200px) {
+      .nav-rail .idx {
+        display: none;
+      }
+    }
+
+    .nav-rail a.gh-link {
+      background: var(--btn-bg);
+      color: var(--btn-ink);
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 0 18px;
+    }
+
+    .nav-rail a.gh-link:hover {
+      opacity: 0.88;
+    }
+
+    /* ---------- Masthead Hero ---------- */
+    .masthead {
+      display: grid;
+      grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+      border-bottom: 1px solid var(--rule-strong);
+    }
+
+    .masthead-left {
+      padding: 56px 40px 48px;
+      border-right: 1px solid var(--rule);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 28px;
+    }
+
+    .kicker {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--mono);
+      font-size: 12px;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--cobalt);
+    }
+
+    .kicker::before {
+      content: "";
+      width: 24px;
+      height: 2px;
+      background: var(--cobalt);
+    }
+
+    h1 {
+      font-size: clamp(36px, 4.6vw, 62px);
+      font-weight: 860;
+      letter-spacing: -0.04em;
+      line-height: 1.07;
+    }
+
+    .headline-mark {
+      color: var(--cobalt);
+    }
+
+    .masthead-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .chip {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 5px 10px;
+      border: 1px solid var(--rule-strong);
+      background: var(--surface);
+      color: var(--ink-soft);
+    }
+
+    .chip-maven { border-color: var(--cobalt); color: var(--cobalt); background: var(--cobalt-bg); }
+    .chip-cargo { border-color: var(--rust); color: var(--rust); background: var(--rust-bg); }
+    .chip-node  { border-color: var(--emerald); color: var(--emerald); background: var(--emerald-bg); }
+
+    .masthead-right {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    .masthead-copy {
+      padding: 40px 36px 32px;
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .masthead-copy p {
+      font-size: 15.5px;
+      color: var(--ink-soft);
+      line-height: 1.72;
+    }
+
+    .masthead-copy strong {
+      color: var(--ink);
+      font-weight: 680;
+    }
+
+    .action-strip {
+      margin-top: 26px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 12px 20px;
+      font-size: 14px;
+      font-weight: 650;
+      border: 1px solid var(--rule-strong);
+      cursor: pointer;
+      transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    }
+
+    .btn-ink {
+      background: var(--btn-bg);
+      color: var(--btn-ink);
+      border-color: var(--btn-bg);
+    }
+
+    .btn-ink:hover {
+      background: var(--cobalt);
+      border-color: var(--cobalt);
+      color: #fff;
+    }
+
+    .btn-outline {
+      background: var(--surface);
+      color: var(--ink);
+    }
+
+    .btn-outline:hover {
+      background: var(--surface-alt);
+      border-color: var(--ink);
+    }
+
+    .spec-ledger {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      flex: 1;
+    }
+
+    .spec-cell {
+      padding: 18px 22px;
+      border-right: 1px solid var(--rule);
+      border-bottom: 1px solid var(--rule);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .spec-cell:nth-child(2n) {
+      border-right: 0;
+    }
+
+    .spec-cell:nth-last-child(-n+2) {
+      border-bottom: 0;
+    }
+
+    .spec-cell dt {
+      font-family: var(--mono);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--ink-muted);
+    }
+
+    .spec-cell dd {
+      font-size: 13.5px;
+      font-weight: 620;
+      color: var(--ink);
+    }
+
+    /* ---------- Full-Width Interactive Stage ---------- */
+    .stage-section {
+      border-bottom: 1px solid var(--rule-strong);
+    }
+
+    .stage-grid {
+      display: grid;
+      grid-template-columns: 290px minmax(0, 1fr);
+    }
+
+    .stage-rail {
+      border-right: 1px solid var(--rule);
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .stage-rail-list {
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+    }
+
+    .rail-header {
+      padding: 15px 20px;
+      border-bottom: 1px solid var(--rule);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    .stage-tab {
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      border: 0;
+      border-bottom: 1px solid var(--rule);
+      padding: 13px 20px;
+      cursor: pointer;
+      color: var(--ink-soft);
+      font-family: inherit;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      position: relative;
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+
+    .stage-tab:last-child {
+      border-bottom: 0;
+    }
+
+    .stage-tab:hover {
+      background: var(--surface-alt);
+      color: var(--ink);
+    }
+
+    .stage-tab[aria-selected="true"] {
+      background: var(--paper);
+      color: var(--ink);
+    }
+
+    .stage-tab[aria-selected="true"]::before {
+      content: "";
+      position: absolute;
+      inset: 0 auto 0 0;
+      border-left: 4px solid var(--cobalt);
+    }
+
+    .stage-tab-num {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--cobalt);
+      font-weight: 700;
+      letter-spacing: 0.04em;
+    }
+
+    .stage-tab strong {
+      font-size: 14.5px;
+      font-weight: 720;
+    }
+
+    .stage-tab span:last-child {
+      font-size: 12.2px;
+      color: var(--ink-muted);
+      line-height: 1.45;
+    }
+
+    .stage-viewport {
+      background: var(--bezel);
+      color: var(--bezel-text);
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .viewport-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 20px;
+      background: var(--bezel-bar);
+      border-bottom: 1px solid var(--bezel-border);
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--bezel-muted);
+    }
+
+    .zoom-btn {
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      color: #f3f6fc;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      padding: 5px 12px;
+      cursor: pointer;
+      transition: background 0.14s ease;
+    }
+
+    .zoom-btn:hover {
+      background: rgba(53, 116, 240, 0.45);
+    }
+
+    .viewport-canvas {
+      padding: 20px;
+      flex: 1;
+      aspect-ratio: 1280 / 900;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .viewport-panel {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .viewport-panel[hidden] {
+      display: none;
+    }
+
+    .viewport-panel img {
+      display: block;
+      max-width: 100%;
+      max-height: 100%;
+      width: auto;
+      height: auto;
+      object-fit: contain;
+      border: 1px solid var(--bezel-border);
+      cursor: zoom-in;
+    }
+
+    .viewport-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 14px 20px;
+      background: var(--bezel-bar);
+      border-top: 1px solid var(--bezel-border);
+      font-size: 13px;
+      color: #c7d1e3;
+    }
+
+    .viewport-foot code {
+      color: #7dd3fc;
+      font-size: 11.5px;
+    }
+
+    /* ---------- Section Band Header ---------- */
+    .band-head {
+      display: grid;
+      grid-template-columns: 290px minmax(0, 1fr);
+      border-bottom: 1px solid var(--rule);
+      background: var(--surface);
+    }
+
+    .band-index {
+      padding: 28px 24px;
+      border-right: 1px solid var(--rule);
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--cobalt);
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      display: flex;
+      align-items: center;
+    }
+
+    .band-title {
+      padding: 28px 36px;
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    .band-title h2 {
+      font-size: clamp(22px, 2.8vw, 32px);
+      font-weight: 820;
+      letter-spacing: -0.03em;
+    }
+
+    .band-title p {
+      font-size: 14px;
+      color: var(--ink-muted);
+      max-width: 500px;
+    }
+
+    /* ---------- Architectural Bento Grid ---------- */
+    .bento-row-top {
+      display: grid;
+      grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .bento-cell {
+      padding: 34px 36px;
+      border-right: 1px solid var(--rule);
+    }
+
+    .bento-cell:last-child {
+      border-right: 0;
+    }
+
+    .cell-eyebrow {
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--ink-muted);
+      margin-bottom: 10px;
+    }
+
+    .bento-cell h3 {
+      font-size: 20px;
+      font-weight: 760;
+      letter-spacing: -0.02em;
+    }
+
+    .bento-cell > p {
+      margin-top: 8px;
+      font-size: 14px;
+      color: var(--ink-soft);
+      line-height: 1.66;
+    }
+
+    /* Interactive 3-layer param cascade */
+    .cascade-controls {
+      margin-top: 20px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .cascade-btn {
+      background: var(--surface);
+      border: 1px solid var(--rule-strong);
+      color: var(--ink-soft);
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 7px 12px;
+      cursor: pointer;
+      transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    }
+
+    .cascade-btn:hover {
+      background: var(--surface-alt);
+      color: var(--ink);
+    }
+
+    .cascade-btn[aria-pressed="true"] {
+      background: var(--cobalt);
+      border-color: var(--cobalt);
+      color: #fff;
+    }
+
+    .cascade-board {
+      margin-top: 16px;
+      border: 1px solid var(--rule-strong);
+      background: var(--surface);
+    }
+
+    .cascade-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--rule);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--ink-muted);
+    }
+
+    .cascade-source {
+      color: var(--cobalt);
+      font-weight: 700;
+    }
+
+    .cascade-pre {
+      padding: 14px 16px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.75;
+      color: var(--ink);
+      overflow-x: auto;
+    }
+
+    /* Daemon table */
+    .daemon-list {
+      margin-top: 20px;
+      border-top: 1px solid var(--rule);
+    }
+
+    .daemon-row {
+      display: grid;
+      grid-template-columns: 92px 1fr;
+      gap: 12px;
+      padding: 13px 0;
+      border-bottom: 1px solid var(--rule);
+      font-size: 13.5px;
+      align-items: baseline;
+    }
+
+    .daemon-row strong {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: var(--ink);
+    }
+
+    .daemon-row span {
+      color: var(--ink-soft);
+    }
+
+    .daemon-row code {
+      color: var(--cobalt);
+      font-size: 12px;
+    }
+
+    /* 3-col stack row */
+    .bento-row-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .stack-marker {
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      padding: 3px 8px;
+      margin-bottom: 12px;
+    }
+
+    .stack-marker.maven { background: var(--cobalt-bg); color: var(--cobalt); }
+    .stack-marker.cargo { background: var(--rust-bg); color: var(--rust); }
+    .stack-marker.node  { background: var(--emerald-bg); color: var(--emerald); }
+
+    .bento-row-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      border-bottom: 1px solid var(--rule-strong);
+    }
+
+    /* ---------- Section 03: AI Control Plane ---------- */
+    .ai-deck {
+      display: grid;
+      grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+      border-bottom: 1px solid var(--rule-strong);
+    }
+
+    .ai-sidebar {
+      border-right: 1px solid var(--rule);
+      display: flex;
+      flex-direction: column;
+    }
+
+    .ai-intro {
+      padding: 32px 32px 24px;
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .ai-intro h3 {
+      font-size: 20px;
+      font-weight: 760;
+    }
+
+    .ai-intro p {
+      margin-top: 8px;
+      font-size: 14px;
+      color: var(--ink-soft);
+      line-height: 1.68;
+    }
+
+    .cmd-list {
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+    }
+
+    .cmd-btn {
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      border: 0;
+      border-bottom: 1px solid var(--rule);
+      padding: 15px 32px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: var(--ink-soft);
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+
+    .cmd-btn:last-child {
+      border-bottom: 0;
+    }
+
+    .cmd-btn:hover {
+      background: var(--surface-alt);
+      color: var(--ink);
+    }
+
+    .cmd-btn[aria-selected="true"] {
+      background: var(--cobalt-bg);
+      color: var(--cobalt);
+      font-weight: 700;
+    }
+
+    .cmd-btn span:last-child {
+      font-family: var(--sans);
+      font-size: 12px;
+      color: var(--ink-muted);
+      font-weight: 400;
+    }
+
+    .ai-terminal {
+      background: var(--bezel);
+      color: var(--bezel-text);
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .term-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 13px 22px;
+      background: var(--bezel-bar);
+      border-bottom: 1px solid var(--bezel-border);
+      font-family: var(--mono);
+      font-size: 12px;
+      color: #93c5fd;
+    }
+
+    .term-pre {
+      padding: 24px 24px;
+      font-family: var(--mono);
+      font-size: 12.8px;
+      line-height: 1.75;
+      color: #dbe4f3;
+      overflow-x: auto;
+      flex: 1;
+      min-height: 290px;
+    }
+
+    .term-foot {
+      padding: 14px 22px;
+      background: var(--bezel-bar);
+      border-top: 1px solid var(--bezel-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--bezel-muted);
+    }
+
+    /* ---------- Section 04: Release Matrix ---------- */
+    .release-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 8fr) minmax(0, 4fr);
+      border-bottom: 1px solid var(--rule-strong);
+    }
+
+    .os-pane {
+      border-right: 1px solid var(--rule);
+      display: flex;
+      flex-direction: column;
+    }
+
+    .os-tabs {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      border-bottom: 1px solid var(--rule);
+      background: var(--surface);
+    }
+
+    .os-tab {
+      border: 0;
+      border-right: 1px solid var(--rule);
+      background: transparent;
+      padding: 16px 20px;
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 650;
+      color: var(--ink-muted);
+      cursor: pointer;
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+
+    .os-tab:last-child {
+      border-right: 0;
+    }
+
+    .os-tab:hover {
+      background: var(--surface-alt);
+      color: var(--ink);
+    }
+
+    .os-tab[aria-selected="true"] {
+      background: var(--paper);
+      color: var(--cobalt);
+      box-shadow: inset 0 -3px 0 var(--cobalt);
+    }
+
+    .os-content {
+      padding: 32px 36px;
+      flex: 1;
+    }
+
+    .os-content h3 {
+      font-size: 19px;
+      font-weight: 760;
+    }
+
+    .os-content p {
+      margin-top: 8px;
+      font-size: 14.5px;
+      color: var(--ink-soft);
+      line-height: 1.7;
+    }
+
+    .os-formats {
+      margin-top: 18px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .pkg-btn {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 6px 11px;
+      border: 1px solid var(--rule-strong);
+      background: var(--surface);
+      color: var(--ink-soft);
+      cursor: pointer;
+      transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    }
+
+    .pkg-btn:hover {
+      background: var(--surface-alt);
+      color: var(--ink);
+    }
+
+    .pkg-btn[aria-pressed="true"] {
+      background: var(--cobalt);
+      border-color: var(--cobalt);
+      color: #fff;
+    }
+
+    .release-pkg-meta {
+      padding: 10px 12px;
+      background: var(--paper);
+      border: 1px solid var(--rule);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--ink-soft);
+      word-break: break-all;
+    }
+
+    .release-pkg-meta strong {
+      display: block;
+      font-size: 10.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--ink-muted);
+      margin-bottom: 3px;
+    }
+
+    .os-cmd {
+      margin-top: 18px;
+      padding: 14px 16px;
+      background: var(--surface);
+      border: 1px solid var(--rule-strong);
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: var(--ink);
+      overflow-x: auto;
+    }
+
+    .release-cta-box {
+      padding: 34px 32px;
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 20px;
+    }
+
+    .release-ver {
+      font-family: var(--mono);
+      font-size: 40px;
+      font-weight: 800;
+      letter-spacing: -0.04em;
+      line-height: 1;
+      color: var(--cobalt);
+    }
+
+    .release-cta-box p {
+      font-size: 13.8px;
+      color: var(--ink-soft);
+      line-height: 1.65;
+    }
+
+    /* ---------- Section 05: Editorial Sponsor Ledger ---------- */
+    .sponsor-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 6fr) minmax(0, 6fr);
+      border-bottom: 1px solid var(--rule-strong);
+    }
+
+    .sponsor-copy {
+      padding: 44px 40px;
+      border-right: 1px solid var(--rule);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 24px;
+    }
+
+    .sponsor-copy h3 {
+      font-size: 26px;
+      font-weight: 800;
+      letter-spacing: -0.03em;
+    }
+
+    .sponsor-copy p {
+      margin-top: 10px;
+      font-size: 15px;
+      color: var(--ink-soft);
+      line-height: 1.72;
+      max-width: 500px;
+    }
+
+    .sponsor-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+    }
+
+    .btn-afdian {
+      background: #7c3aed;
+      border-color: #7c3aed;
+      color: #fff;
+    }
+
+    .btn-afdian:hover {
+      background: #6d28d9;
+      border-color: #6d28d9;
+      color: #fff;
+    }
+
+    .sponsor-qrs {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      background: var(--surface);
+    }
+
+    .qr-ticket {
+      padding: 32px 24px;
+      border-right: 1px solid var(--rule);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+    }
+
+    .qr-ticket:last-child {
+      border-right: 0;
+    }
+
+    .qr-head {
+      width: 100%;
+      max-width: 176px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--ink-muted);
+    }
+
+    .qr-tag-wx { color: var(--emerald); font-weight: 700; }
+    .qr-tag-ali { color: var(--cobalt); font-weight: 700; }
+
+    .qr-frame {
+      width: 176px;
+      height: 176px;
+      padding: 10px;
+      background: #ffffff;
+      border: 1px solid var(--rule-strong);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .qr-frame img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
+
+    .qr-caption {
+      font-size: 12.5px;
+      color: var(--ink-muted);
+    }
+
+    /* ---------- Footer Colophon ---------- */
+    footer {
+      padding: 28px 36px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 16px;
+      font-size: 13px;
+      color: var(--ink-muted);
+    }
+
+    .colophon-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+
+    .colophon-left img {
+      width: 22px;
+      height: 22px;
+      border-radius: 5px;
+    }
+
+    .colophon-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+
+    .colophon-links a:hover {
+      color: var(--cobalt);
+    }
+
+    /* ---------- Native Lightbox Dialog ---------- */
+    dialog.lightbox {
+      margin: auto;
+      padding: 0;
+      border: 1px solid var(--bezel-border);
+      background: var(--bezel);
+      color: var(--bezel-text);
+      max-width: min(1280px, 94vw);
+      max-height: 92vh;
+      overflow: hidden;
+    }
+
+    dialog.lightbox::backdrop {
+      background: rgba(8, 10, 15, 0.84);
+    }
+
+    .lightbox-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 12px 18px;
+      background: var(--bezel-bar);
+      border-bottom: 1px solid var(--bezel-border);
+      font-family: var(--mono);
+      font-size: 12.5px;
+    }
+
+    .lightbox-close {
+      background: rgba(255, 255, 255, 0.1);
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      color: #fff;
+      width: 30px;
+      height: 30px;
+      cursor: pointer;
+      font-size: 17px;
+      line-height: 1;
+    }
+
+    .lightbox-body {
+      padding: 14px;
+      overflow: auto;
+      max-height: calc(92vh - 56px);
+    }
+
+    .lightbox-body img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    /* ---------- Responsive ---------- */
+    @media (max-width: 1040px) {
+      .spec-strip {
+        display: none;
+      }
+
+      .topbar {
+        grid-template-columns: auto 1fr;
+      }
+
+      .topbar-left {
+        border-right: 0;
+      }
+
+      .nav-rail ul {
+        justify-content: flex-end;
+      }
+
+      .nav-rail li:last-child {
+        margin-left: 8px;
+      }
+
+      .masthead,
+      .stage-grid,
+      .band-head,
+      .bento-row-top,
+      .ai-deck,
+      .release-grid,
+      .sponsor-grid {
+        grid-template-columns: 1fr;
+      }
+
+      .masthead-left,
+      .stage-rail,
+      .band-index,
+      .bento-cell,
+      .ai-sidebar,
+      .os-pane,
+      .sponsor-copy {
+        border-right: 0;
+      }
+
+      .masthead-left,
+      .stage-rail,
+      .band-index,
+      .ai-sidebar,
+      .os-pane,
+      .sponsor-copy {
+        border-bottom: 1px solid var(--rule);
+      }
+
+      .stage-rail-list {
+        flex-direction: row;
+        overflow-x: auto;
+        scroll-snap-type: inline proximity;
+        scrollbar-width: thin;
+      }
+
+      .stage-tab {
+        flex: 0 0 220px;
+        border-right: 1px solid var(--rule);
+        border-bottom: 0;
+        scroll-snap-align: start;
+      }
+
+      .stage-tab:last-child {
+        border-right: 0;
+      }
+
+      .stage-tab[aria-selected="true"]::before {
+        inset: auto 0 0;
+        border-left: 0;
+        border-bottom: 3px solid var(--cobalt);
+      }
+
+      .bento-row-3 {
+        grid-template-columns: 1fr;
+      }
+
+      .bento-row-3 .bento-cell,
+      .bento-row-top .bento-cell,
+      .bento-row-2 .bento-cell {
+        border-bottom: 1px solid var(--rule);
+      }
+
+      .bento-row-2 {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media (max-width: 680px) {
+      .nav-rail li:not(:last-child) {
+        display: none;
+      }
+
+      .masthead-left,
+      .masthead-copy,
+      .band-title,
+      .bento-cell,
+      .ai-intro,
+      .os-content,
+      .release-cta-box,
+      .sponsor-copy {
+        padding: 26px 20px;
+      }
+
+      .cmd-btn {
+        padding: 14px 20px;
+      }
+
+      .sponsor-qrs {
+        grid-template-columns: 1fr;
+      }
+
+      .viewport-canvas {
+        padding: 12px;
+      }
+
+      .qr-ticket {
+        border-right: 0;
+        border-bottom: 1px solid var(--rule);
+      }
+
+      .qr-ticket:last-child {
+        border-bottom: 0;
+      }
+
+      .os-tabs {
+        grid-template-columns: 1fr;
+      }
+
+      .os-tab {
+        border-right: 0;
+        border-bottom: 1px solid var(--rule);
+        text-align: left;
+      }
+
+      footer {
+        padding: 24px 20px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="topbar">
+      <div class="topbar-left">
+        <a class="brand-cell" href="#">
+          <img src="icon.svg" alt="Quaker 图标" width="26" height="26">
+          <span>Quaker</span>
+        </a>
+        <div class="spec-strip">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span>v0.1.4 · RUST + GPUI · SINGLE-BINARY DESKTOP + CLI + DAEMON</span>
+        </div>
+      </div>
+      <nav class="nav-rail" aria-label="主导航">
+        <ul>
+          <li><a href="#stage"><span class="idx">01</span>工作台</a></li>
+          <li><a href="#architecture"><span class="idx">02</span>核心机制</a></li>
+          <li><a href="#ai"><span class="idx">03</span>AI CLI</a></li>
+          <li><a href="#download"><span class="idx">04</span>发行包</a></li>
+          <li><a href="#sponsor"><span class="idx">05</span>赞助</a></li>
+          <li><a class="gh-link" href="https://github.com/izhimu/Quaker" target="_blank" rel="noopener">GitHub ↗</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <div class="frame">
+    <main>
+      <!-- Masthead -->
+      <section class="masthead" aria-labelledby="hero-title">
+        <div class="masthead-left">
+          <div>
+            <div class="kicker">Local Multi-Repo Service Control Plane</div>
+            <h1 id="hero-title">多仓库前后端服务，<br><span class="headline-mark">同一工作台</span>集中掌控。</h1>
+          </div>
+          <div class="masthead-tags">
+            <span class="chip chip-maven">Java / Kotlin · Maven / Spring Boot</span>
+            <span class="chip chip-cargo">Rust · Cargo Bin</span>
+            <span class="chip chip-node">Vue / React · npm / Yarn / pnpm</span>
+            <span class="chip">Linux · macOS · Windows</span>
+          </div>
+        </div>
+
+        <div class="masthead-right">
+          <div class="masthead-copy">
+            <p>
+              <strong>Quaker</strong> 使用 <strong>Rust 与 GPUI</strong> 原生打造，将分散在不同代码仓库的前后端服务按项目组集中管理。一次导入即可编译、启停、查看 <code>build / stdout / stderr</code> 分流日志与端口监控，并通过同一单文件 CLI 与 <strong>Agent Skill</strong> 让 AI 助手直接协同排查本地服务。
+            </p>
+            <div class="action-strip">
+              <a class="btn btn-ink" href="#download">下载最新版 v0.1.4</a>
+              <a class="btn btn-outline" href="#ai">查看 AI CLI 接入</a>
+              <a class="btn btn-outline" href="#sponsor">赞助支持</a>
+            </div>
+          </div>
+
+          <dl class="spec-ledger">
+            <div class="spec-cell">
+              <dt>守护架构</dt>
+              <dd>systemd / launchd / Job Object</dd>
+            </div>
+            <div class="spec-cell">
+              <dt>参数作用域</dt>
+              <dd>类型默认 → 项目 → 启动入口</dd>
+            </div>
+            <div class="spec-cell">
+              <dt>运行监控</dt>
+              <dd>2s 采样 CPU / 内存 / I/O / 端口</dd>
+            </div>
+            <div class="spec-cell">
+              <dt>AI 协议</dt>
+              <dd>JSON CLI + SKILL.md + MCP</dd>
+            </div>
+          </dl>
+        </div>
+      </section>
+
+      <!-- 01 Interactive Full-Width Stage -->
+      <section id="stage" class="stage-section" aria-label="Quaker 桌面实拍交互展台">
+        <div class="stage-grid">
+          <div class="stage-rail">
+            <div class="rail-header">01 // v0.1.4 真实桌面界面</div>
+
+            <div class="stage-rail-list" role="tablist" aria-label="界面视图切换" aria-orientation="vertical">
+              <button class="stage-tab" id="tab-workspace" type="button" role="tab" aria-selected="true" tabindex="0" data-stage="workspace">
+                <span class="stage-tab-num">VIEW 01</span>
+                <strong>桌面主工作台</strong>
+                <span>项目组树 + 按次运行历史 + build / stdout / stderr 分流日志</span>
+              </button>
+
+              <button class="stage-tab" id="tab-dashboard" type="button" role="tab" aria-selected="false" tabindex="-1" data-stage="dashboard">
+                <span class="stage-tab-num">VIEW 02</span>
+                <strong>实时运行看板</strong>
+                <span>每 2 秒采样 CPU、常驻内存、磁盘 I/O 与全部实例监听端口</span>
+              </button>
+
+              <button class="stage-tab" id="tab-params" type="button" role="tab" aria-selected="false" tabindex="-1" data-stage="params">
+                <span class="stage-tab-num">VIEW 03</span>
+                <strong>分层启动参数</strong>
+                <span>三层作用域继承与覆盖，JVM 参数批量粘贴与显式 []</span>
+              </button>
+
+              <button class="stage-tab" id="tab-env-build" type="button" role="tab" aria-selected="false" tabindex="-1" data-stage="env-build">
+                <span class="stage-tab-num">VIEW 04</span>
+                <strong>Maven 与 Kotlin 加速</strong>
+                <span>切换 Wrapper / mvnd、Kotlin 增量编译与编译守护进程</span>
+              </button>
+
+              <button class="stage-tab" id="tab-toolchains" type="button" role="tab" aria-selected="false" tabindex="-1" data-stage="toolchains">
+                <span class="stage-tab-num">VIEW 05</span>
+                <strong>工具链探测与镜像托管</strong>
+                <span>自动发现多语言环境，支持官方源 / 国内镜像及 SHA 校验</span>
+              </button>
+
+              <button class="stage-tab" id="tab-themes" type="button" role="tab" aria-selected="false" tabindex="-1" data-stage="themes">
+                <span class="stage-tab-num">VIEW 06</span>
+                <strong>10 款工作台主题</strong>
+                <span>深浅双色体系，内置 IDEA / VS Code / GitHub 等主题与缩放</span>
+              </button>
+
+              <button class="stage-tab" id="tab-ai" type="button" role="tab" aria-selected="false" tabindex="-1" data-stage="ai">
+                <span class="stage-tab-num">VIEW 07</span>
+                <strong>AI 接入与 Skill</strong>
+                <span>检查 CLI 连通性，一键部署 ~/.agents/skills/quaker/SKILL.md</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="stage-viewport">
+            <div class="viewport-bar">
+              <span id="stage-bar-label">quaker // workspace.png · 2560 × 1640</span>
+              <button class="zoom-btn" type="button" id="stage-zoom">放大查看 ⤢</button>
+            </div>
+
+            <div class="viewport-canvas">
+              <div class="viewport-panel" id="panel-workspace" role="tabpanel" aria-labelledby="tab-workspace" tabindex="0">
+                <img src="screenshots/workspace.png" alt="Quaker 桌面主工作台" width="2560" height="1640" fetchpriority="high" data-zoom-img>
+              </div>
+              <div class="viewport-panel" id="panel-dashboard" role="tabpanel" aria-labelledby="tab-dashboard" hidden>
+                <img src="screenshots/dashboard.png" alt="Quaker 实时运行看板" width="2560" height="1640" fetchpriority="low" loading="lazy" data-zoom-img>
+              </div>
+              <div class="viewport-panel" id="panel-params" role="tabpanel" aria-labelledby="tab-params" hidden>
+                <img src="screenshots/launch-params.png" alt="Quaker 分层启动参数配置" width="2560" height="1640" fetchpriority="low" loading="lazy" data-zoom-img>
+              </div>
+              <div class="viewport-panel" id="panel-env-build" role="tabpanel" aria-labelledby="tab-env-build" hidden>
+                <img src="screenshots/env-maven-build.png" alt="Quaker Maven 与 Kotlin 构建配置" width="1280" height="900" fetchpriority="low" loading="lazy" data-zoom-img>
+              </div>
+              <div class="viewport-panel" id="panel-toolchains" role="tabpanel" aria-labelledby="tab-toolchains" hidden>
+                <img src="screenshots/env-toolchains.png" alt="Quaker 工具链探测与镜像源托管" width="1280" height="900" fetchpriority="low" loading="lazy" data-zoom-img>
+              </div>
+              <div class="viewport-panel" id="panel-themes" role="tabpanel" aria-labelledby="tab-themes" hidden>
+                <img src="screenshots/appearance-themes.png" alt="Quaker 10 款工作台主题切换" width="1280" height="900" fetchpriority="low" loading="lazy" data-zoom-img>
+              </div>
+              <div class="viewport-panel" id="panel-ai" role="tabpanel" aria-labelledby="tab-ai" hidden>
+                <img src="screenshots/settings-ai-v014.png" alt="Quaker v0.1.4 AI 接入与 Skill 设置页" width="1280" height="900" fetchpriority="low" loading="lazy" data-zoom-img>
+              </div>
+            </div>
+
+            <div class="viewport-foot">
+              <span id="stage-caption">同一窗口组织 Maven、Cargo 与 Node 服务，长日志按可见行渲染，支持最低日志级别过滤。</span>
+              <code id="stage-hint">Ctrl+B 收起侧栏</code>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 02 Core Architecture Bento -->
+      <section id="architecture" aria-labelledby="arch-title">
+        <div class="band-head">
+          <div class="band-index">02 // Architecture</div>
+          <div class="band-title">
+            <h2 id="arch-title">工程细节，而不是堆砌终端标签页</h2>
+            <p>围绕真实多仓库联调痛点设计：参数继承、系统级守护、工具链托管与高密度日志排查。</p>
+          </div>
+        </div>
+
+        <div class="bento-row-top">
+          <article class="bento-cell">
+            <div class="cell-eyebrow">Layered Configuration · 交互预览</div>
+            <h3>三层启动参数继承与覆盖</h3>
+            <p>为 Maven、Cargo、Node 设置「类型默认 → 项目 → 启动入口」三层作用域。区分「显式空列表 <code>[]</code>」与「恢复继承」，实时标注草稿状态与生效来源，不污染项目原始 <code>pom.xml</code>。</p>
+
+            <div class="cascade-controls" role="group" aria-label="参数作用域预览">
+              <button class="cascade-btn" type="button" aria-pressed="true" data-scope="type">01 类型默认 (Maven)</button>
+              <button class="cascade-btn" type="button" aria-pressed="false" data-scope="project">02 项目覆盖 (order-service)</button>
+              <button class="cascade-btn" type="button" aria-pressed="false" data-scope="entry">03 启动入口 (OrderApplication)</button>
+              <button class="cascade-btn" type="button" aria-pressed="false" data-scope="empty">显式清空 []</button>
+            </div>
+
+            <div class="cascade-board">
+              <div class="cascade-meta">
+                <span>最终生效参数预览</span>
+                <span class="cascade-source" id="cascade-source">生效来源：类型默认</span>
+              </div>
+              <pre class="cascade-pre" tabindex="0" role="region" aria-label="分层启动参数生效预览"><code id="cascade-code"></code></pre>
+            </div>
+          </article>
+
+          <article class="bento-cell">
+            <div class="cell-eyebrow">Process Isolation &amp; Persistence</div>
+            <h3>关窗不停服 · 按用户隔离后台守护</h3>
+            <p>同一 <code>quaker</code> 二进制同时提供桌面端、CLI 与本地守护进程。关闭桌面窗口后，已启动的服务继续稳定运行，重新打开桌面端或运行 CLI 即刻恢复连接。</p>
+
+            <div class="daemon-list">
+              <div class="daemon-row">
+                <strong>Linux</strong>
+                <span><code>systemd --user</code> 托管服务 · 支持 <code>StatusNotifierItem</code> 系统托盘 · IPC <code>$XDG_RUNTIME_DIR/quaker/control.sock</code></span>
+              </div>
+              <div class="daemon-row">
+                <strong>macOS</strong>
+                <span><code>launchd</code> 用户守护 · CLI 位于 <code>Quaker.app/Contents/MacOS/quaker</code></span>
+              </div>
+              <div class="daemon-row">
+                <strong>Windows</strong>
+                <span>Job Object 进程树隔离 · <code>%LOCALAPPDATA%\quaker\control.sock</code></span>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <div class="bento-row-3">
+          <article class="bento-cell">
+            <span class="stack-marker maven">MAVEN · JAVA / KOTLIN</span>
+            <h3>Spring Boot 与多模块构建</h3>
+            <p>读取 POM 主类及源码中的 <code>@SpringBootApplication</code>，编译选定模块及其依赖后直接启动 JVM。支持 Wrapper 或 <code>mvnd -T1</code>、Kotlin 增量编译与守护进程开关，并可在设置中托管安装/卸载 <code>mvnd</code>。</p>
+          </article>
+
+          <article class="bento-cell">
+            <span class="stack-marker cargo">CARGO · RUST</span>
+            <h3>工作区可执行目标自动发现</h3>
+            <p>导入含 <code>Cargo.toml</code> 的包或工作区，自动通过 <code>cargo metadata</code> 解析全部 <code>bin</code> 目标，统一托管编译阶段输出与运行时进程生命周期。</p>
+          </article>
+
+          <article class="bento-cell">
+            <span class="stack-marker node">NODE · VUE / REACT</span>
+            <h3>多包管理器与前端工作区</h3>
+            <p>支持 <code>package.json</code>、npm / Yarn / pnpm workspace，自动识别 <code>dev</code>、<code>serve</code>、<code>start</code>、<code>preview</code> 及命名变体（如 <code>dev:test</code>），保留开发服务器原生热更新体验。</p>
+          </article>
+        </div>
+
+        <div class="bento-row-2">
+          <article class="bento-cell">
+            <div class="cell-eyebrow">Observability</div>
+            <h3>三路分流日志与实时端口看板</h3>
+            <p>每次运行独立归档 <code>build</code>、<code>stdout</code> 与 <code>stderr</code>，支持按最低日志级别（如 <code>INFO</code> 及以上含堆栈）过滤、可见行渲染与一键复制筛选结果；标题栏运行看板每 2 秒采样 CPU、常驻内存、磁盘 I/O 与本机网络吞吐，点击实例直达日志。</p>
+          </article>
+
+          <article class="bento-cell">
+            <div class="cell-eyebrow">Native GPUI Craft</div>
+            <h3>10 款工作台主题与完整键盘工作流</h3>
+            <p>内置默认深/浅、IDEA Darcula / Light、VS Code Dark+ / Light+、GitHub Dark / Light、One Dark Pro 与 Nord 配色，支持 <code>75%–150%</code> 界面缩放、等宽字体调节、<code>QUAKER_REDUCE_MOTION=1</code> 减弱动画及全键盘焦点流。</p>
+          </article>
+        </div>
+      </section>
+
+      <!-- 03 AI Control Plane -->
+      <section id="ai" aria-labelledby="ai-title">
+        <div class="band-head">
+          <div class="band-index">03 // AI Control Plane</div>
+          <div class="band-title">
+            <h2 id="ai-title">开发者与 AI 助手共享同一套控制面</h2>
+            <p>所有 CLI 命令成功输出结构化 JSON，失败向 stderr 输出原因并以非零状态码退出，首次调用按需唤醒守护进程。</p>
+          </div>
+        </div>
+
+        <div class="ai-deck">
+          <div class="ai-sidebar">
+            <div class="ai-intro">
+              <h3>单文件 CLI + Agent Skill</h3>
+              <p>在桌面端「设置 → AI 接入」或终端运行 <code>quaker skill install</code>，即可将 Skill 安装至 <code>~/.agents/skills/quaker/SKILL.md</code>。AI 助手无需人工解释目录结构，按当前编辑的源码路径即可找到同组前后端项目并完成启停与排错。</p>
+            </div>
+
+            <div class="cmd-list" role="tablist" aria-label="CLI 命令示例">
+              <button class="cmd-btn" type="button" role="tab" aria-selected="true" data-cmd="resolve">
+                <code>quaker resolve-path ./order-service</code>
+                <span>定位同组项目</span>
+              </button>
+              <button class="cmd-btn" type="button" role="tab" aria-selected="false" data-cmd="dashboard">
+                <code>quaker dashboard</code>
+                <span>端口与资源态</span>
+              </button>
+              <button class="cmd-btn" type="button" role="tab" aria-selected="false" data-cmd="logs">
+                <code>quaker logs &lt;run-id&gt; --stream stderr</code>
+                <span>排查错误流</span>
+              </button>
+              <button class="cmd-btn" type="button" role="tab" aria-selected="false" data-cmd="skill">
+                <code>quaker skill install &amp;&amp; quaker check</code>
+                <span>一键安装 Skill</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="ai-terminal">
+            <div class="term-bar">
+              <span id="term-cmd">$ quaker resolve-path ./order-service</span>
+            </div>
+            <pre class="term-pre" tabindex="0" role="region" aria-label="Quaker CLI 输出示例"><code id="term-output"></code></pre>
+            <div class="term-foot">
+              <span>也兼容 <code>quaker mcp --stdio</code> 项目组查询</span>
+              <span>命令集：groups · projects · env check · start / stop / restart · runs · configure</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 04 Cross-Platform Release Matrix -->
+      <section id="download" aria-labelledby="download-title">
+        <div class="band-head">
+          <div class="band-index">04 // Releases</div>
+          <div class="band-title">
+            <h2 id="download-title">跨平台原生安装包</h2>
+            <p>原生支持 Linux、macOS 与 Windows，单文件集成桌面端、CLI 与后台守护进程，安装即用。</p>
+          </div>
+        </div>
+
+        <div class="release-grid">
+          <div class="os-pane">
+            <div class="os-tabs" role="tablist" aria-label="选择操作系统">
+              <button class="os-tab" type="button" role="tab" aria-selected="true" data-os="linux">Linux (x86_64 / ARM64)</button>
+              <button class="os-tab" type="button" role="tab" aria-selected="false" data-os="macos">macOS (Silicon / Intel)</button>
+              <button class="os-tab" type="button" role="tab" aria-selected="false" data-os="windows">Windows (x64)</button>
+            </div>
+            <div class="os-content" id="os-panel" role="tabpanel"></div>
+          </div>
+
+          <aside class="release-cta-box" aria-label="最新版本下载">
+            <div>
+              <div class="cell-eyebrow">Latest Release</div>
+              <div class="release-ver" id="release-ver">v0.1.4</div>
+            </div>
+            <p>左侧切换系统与打包格式后，点击下方按钮即可直接下载对应安装包。</p>
+            <div class="release-pkg-meta">
+              <strong>当前选中附件</strong>
+              <span id="release-pkg-name">quaker_0.1.4_amd64.deb</span>
+            </div>
+            <div class="action-strip" style="margin-top: 0;">
+              <a class="btn btn-ink" id="release-download-btn" style="width: 100%;" href="https://github.com/izhimu/Quaker/releases/download/v0.1.4/quaker_0.1.4_amd64.deb" download>直接下载安装包 ↓</a>
+              <a class="btn btn-outline" style="width: 100%;" href="https://github.com/izhimu/Quaker/blob/main/CHANGELOG.md" target="_blank" rel="noopener">查看更新日志</a>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- 05 Sponsor / Donation -->
+      <section id="sponsor" aria-labelledby="sponsor-title">
+        <div class="band-head">
+          <div class="band-index">05 // Sponsor</div>
+          <div class="band-title">
+            <h2 id="sponsor-title">请作者喝杯咖啡</h2>
+            <p>Quaker 永久免费且开源，你的支持将直接助力日常维护与后续路线图功能开发。</p>
+          </div>
+        </div>
+
+        <div class="sponsor-grid">
+          <div class="sponsor-copy">
+            <div>
+              <h3>支持独立开源项目持续进化</h3>
+              <p>如果 Quaker 帮你省去了多仓库来回切换终端、排查端口占用与收集分流日志的麻烦，欢迎自愿赞助支持。微信、支付宝扫码即可直达；海外及信用卡用户可通过爱发电支持作者。</p>
+            </div>
+            <div class="sponsor-actions">
+              <a class="btn btn-afdian" href="https://afdian.com/a/izhimu" target="_blank" rel="noopener">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/>
+                </svg>
+                前往爱发电支持
+              </a>
+              <a class="btn btn-outline" href="https://github.com/izhimu/Quaker" target="_blank" rel="noopener">点个 Star 也是鼓励</a>
+            </div>
+          </div>
+
+          <div class="sponsor-qrs">
+            <div class="qr-ticket">
+              <div class="qr-head">
+                <span>01 // WECHAT</span>
+                <span class="qr-tag-wx">微信赞赏</span>
+              </div>
+              <div class="qr-frame">
+                <img src="sponsor-wx.png" alt="微信赞赏码" width="560" height="560" loading="lazy">
+              </div>
+              <span class="qr-caption">使用微信扫码赞赏</span>
+            </div>
+
+            <div class="qr-ticket">
+              <div class="qr-head">
+                <span>02 // ALIPAY</span>
+                <span class="qr-tag-ali">支付宝</span>
+              </div>
+              <div class="qr-frame">
+                <img src="sponsor-alipay.png" alt="支付宝收款码" width="754" height="754" loading="lazy">
+              </div>
+              <span class="qr-caption">使用支付宝扫码赞赏</span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="colophon-left">
+        <img src="icon.svg" alt="" width="22" height="22">
+        <span>QUAKER // RUST + GPUI WORKSPACE ENGINE</span>
+      </div>
+      <div class="colophon-links">
+        <a href="https://github.com/izhimu/Quaker" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/izhimu/Quaker/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/izhimu/Quaker/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Changelog</a>
+        <a href="https://github.com/izhimu/Quaker/issues" target="_blank" rel="noopener">Issues</a>
+        <a href="https://afdian.com/a/izhimu" target="_blank" rel="noopener">爱发电</a>
+      </div>
+    </footer>
+  </div>
+
+  <dialog class="lightbox" id="lightbox" aria-label="截图全屏预览">
+    <div class="lightbox-bar">
+      <span id="lightbox-title">Quaker 桌面截图</span>
+      <button class="lightbox-close" type="button" id="lightbox-close" aria-label="关闭预览">&times;</button>
+    </div>
+    <div class="lightbox-body">
+      <img id="lightbox-img" src="" alt="">
+    </div>
+  </dialog>
+
+  <script>
+    (() => {
+      // 1. Full-width Stage Switcher
+      const stageMeta = {
+        workspace: {
+          panelId: 'panel-workspace',
+          src: 'screenshots/workspace.png',
+          label: 'quaker // workspace.png · 2560 × 1640',
+          caption: '同一窗口组织 Maven、Cargo 与 Node 服务，长日志按可见行渲染，支持最低日志级别过滤与 URL 直达。',
+          hint: 'Ctrl+B 收起侧栏'
+        },
+        dashboard: {
+          panelId: 'panel-dashboard',
+          src: 'screenshots/dashboard.png',
+          label: 'quaker // dashboard.png · 2560 × 1640',
+          caption: '每 2 秒自动采样实例 CPU、常驻内存、磁盘 I/O 与本机网络吞吐，一览所有 PID 与 TCP / UDP 监听端口。',
+          hint: '点击实例直达日志'
+        },
+        params: {
+          panelId: 'panel-params',
+          src: 'screenshots/launch-params.png',
+          label: 'quaker // launch-params.png · 2560 × 1640',
+          caption: '按「类型默认 → 项目 → 启动入口」逐级覆盖应用参数与 JVM 参数，支持剪贴板批量粘贴拆行。',
+          hint: '不修改原始 pom.xml'
+        },
+        'env-build': {
+          panelId: 'panel-env-build',
+          src: 'screenshots/env-maven-build.png',
+          label: 'quaker // env-maven-build.png · 1280 × 900',
+          caption: '在 Wrapper 与 Apache mvnd 间切换构建器，独立控制 Kotlin 增量编译、编译守护进程与 JDK / Profile。',
+          hint: '设置 → 运行环境'
+        },
+        toolchains: {
+          panelId: 'panel-toolchains',
+          src: 'screenshots/env-toolchains.png',
+          label: 'quaker // env-toolchains.png · 1280 × 900',
+          caption: '自动探测系统与 NVM / SDKMAN / fnm / mise / rustup 环境，内置国内镜像预设与 SHA-256 / SHA-512 校验。',
+          hint: 'quaker env check'
+        },
+        themes: {
+          panelId: 'panel-themes',
+          src: 'screenshots/appearance-themes.png',
+          label: 'quaker // appearance-themes.png · 1280 × 900',
+          caption: '原生深浅双色体系，提供 10 款主流工作台配色、75%–150% 界面缩放与减弱界面动画设置。',
+          hint: 'QUAKER_REDUCE_MOTION=1'
+        },
+        ai: {
+          panelId: 'panel-ai',
+          src: 'screenshots/settings-ai-v014.png',
+          label: 'quaker // settings-ai-v014.png · 1280 × 900',
+          caption: '查看 CLI 路径与后台连通状态，一键安装或更新 Agent Skill，让 AI 助手直接接管本地联调闭环。',
+          hint: 'quaker skill install'
+        }
+      };
+
+      let activeStage = 'workspace';
+      const stageTabs = Array.from(document.querySelectorAll('.stage-tab'));
+      const stagePanels = document.querySelectorAll('.viewport-panel');
+      const stageBarLabel = document.getElementById('stage-bar-label');
+      const stageCaption = document.getElementById('stage-caption');
+      const stageHint = document.getElementById('stage-hint');
+
+      function setStage(key, focusTab = false) {
+        activeStage = key;
+        const meta = stageMeta[key];
+        stageTabs.forEach((t) => {
+          const selected = t.dataset.stage === key;
+          t.setAttribute('aria-selected', String(selected));
+          t.tabIndex = selected ? 0 : -1;
+          if (selected) {
+            t.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+            if (focusTab) t.focus();
+          }
+        });
+        stagePanels.forEach((p) => {
+          const isMatch = p.id === meta.panelId;
+          p.hidden = !isMatch;
+          if (isMatch) {
+            p.setAttribute('tabindex', '0');
+          } else {
+            p.removeAttribute('tabindex');
+          }
+        });
+        stageBarLabel.textContent = meta.label;
+        stageCaption.textContent = meta.caption;
+        stageHint.textContent = meta.hint;
+      }
+
+      stageTabs.forEach((tab, index) => {
+        tab.addEventListener('click', () => setStage(tab.dataset.stage));
+        tab.addEventListener('keydown', (e) => {
+          let nextIndex = null;
+          if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+            nextIndex = (index + 1) % stageTabs.length;
+          } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+            nextIndex = (index - 1 + stageTabs.length) % stageTabs.length;
+          } else if (e.key === 'Home') {
+            nextIndex = 0;
+          } else if (e.key === 'End') {
+            nextIndex = stageTabs.length - 1;
+          }
+          if (nextIndex !== null) {
+            e.preventDefault();
+            setStage(stageTabs[nextIndex].dataset.stage, true);
+          }
+        });
+      });
+
+      // Lightbox
+      const dialog = document.getElementById('lightbox');
+      const dialogImg = document.getElementById('lightbox-img');
+      const dialogTitle = document.getElementById('lightbox-title');
+      const dialogClose = document.getElementById('lightbox-close');
+
+      function openZoom() {
+        const meta = stageMeta[activeStage];
+        dialogImg.src = meta.src;
+        dialogImg.alt = meta.caption;
+        dialogTitle.textContent = meta.label;
+        dialog.showModal();
+      }
+
+      document.getElementById('stage-zoom').addEventListener('click', openZoom);
+      document.querySelectorAll('[data-zoom-img]').forEach((img) => {
+        img.addEventListener('click', openZoom);
+      });
+      dialogClose.addEventListener('click', () => dialog.close());
+      dialog.addEventListener('click', (e) => {
+        if (e.target === dialog) dialog.close();
+      });
+
+      // 2. Three-layer Parameter Cascade Preview
+      const cascadeData = {
+        type: {
+          source: '生效来源：类型默认 (Maven)',
+          code: 'JVM 参数:  -Xms256m  -Xmx1g  --add-opens java.base/java.lang=ALL-UNNAMED\n应用参数:  --spring.profiles.active=dev'
+        },
+        project: {
+          source: '生效来源：项目覆盖 (order-service)',
+          code: 'JVM 参数:  -Xms512m  -Xmx2g  --add-opens java.base/java.lang=ALL-UNNAMED\n应用参数:  --spring.profiles.active=dev  --logging.level.root=INFO'
+        },
+        entry: {
+          source: '生效来源：自定义入口 (OrderApplication)',
+          code: 'JVM 参数:  -Xms512m  -Xmx2g  (继承自项目)\n应用参数:  --spring.profiles.active=dev  --server.port=8083'
+        },
+        empty: {
+          source: '生效来源：显式空列表 []（阻断上级继承）',
+          code: 'JVM 参数:  []   # 明确以空参数启动，而非恢复继承\n应用参数:  --spring.profiles.active=dev  --server.port=8083'
+        }
+      };
+
+      const cascadeBtns = document.querySelectorAll('.cascade-btn');
+      const cascadeSource = document.getElementById('cascade-source');
+      const cascadeCode = document.getElementById('cascade-code');
+
+      function setCascade(scope) {
+        cascadeBtns.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.scope === scope)));
+        cascadeSource.textContent = cascadeData[scope].source;
+        cascadeCode.textContent = cascadeData[scope].code;
+      }
+
+      cascadeBtns.forEach((btn) => {
+        btn.addEventListener('click', () => setCascade(btn.dataset.scope));
+      });
+      setCascade('type');
+
+      // 3. AI CLI Interactive Output
+      const cliData = {
+        resolve: {
+          cmd: 'quaker resolve-path ./order-service',
+          out: `{
+  "matched_project": "order-service",
+  "groups": ["cloud-stack"],
+  "siblings": [
+    { "name": "order-service", "type": "maven", "entry": "com.acme.order.OrderApplication" },
+    { "name": "gateway-proxy", "type": "cargo", "entry": "gateway-proxy" },
+    { "name": "admin-web",     "type": "node",  "entry": "dev" }
+  ]
+}`
+        },
+        dashboard: {
+          cmd: 'quaker dashboard',
+          out: `{
+  "running_instances": 3,
+  "instances": [
+    { "entry": "dev",              "type": "node",  "pid": 1743075, "ports": ["127.0.0.1:5174"], "rss_mib": 36.7 },
+    { "entry": "gateway-proxy",    "type": "cargo", "pid": 1743071, "ports": ["127.0.0.1:8082"], "rss_mib": 0.21 },
+    { "entry": "OrderApplication", "type": "maven", "pid": 1743179, "ports": ["127.0.0.1:8083"], "rss_mib": 28.8 }
+  ]
+}`
+        },
+        logs: {
+          cmd: 'quaker logs <run-id> --stream stderr',
+          out: `{
+  "run_id": "ad0d7c23-35e4-4bb4-8ed4-95a27c3e04c0",
+  "stream": "stderr",
+  "lines": [],
+  "status": "running"
+}`
+        },
+        skill: {
+          cmd: 'quaker skill install && quaker check',
+          out: `Installed Quaker Skill -> ~/.agents/skills/quaker/SKILL.md
+{
+  "daemon": "connected",
+  "registered_projects": 3,
+  "active_runs": 3
+}`
+        }
+      };
+
+      const cmdBtns = document.querySelectorAll('.cmd-btn');
+      const termCmd = document.getElementById('term-cmd');
+      const termOutput = document.getElementById('term-output');
+
+      function setCli(key) {
+        cmdBtns.forEach((b) => b.setAttribute('aria-selected', String(b.dataset.cmd === key)));
+        termCmd.textContent = '$ ' + cliData[key].cmd;
+        termOutput.textContent = cliData[key].out;
+      }
+
+      cmdBtns.forEach((btn) => {
+        btn.addEventListener('click', () => setCli(btn.dataset.cmd));
+      });
+      setCli('resolve');
+
+      // 4. OS Release Matrix Switcher + Direct GitHub Release Download
+      let releaseTag = 'v0.1.4';
+      let releaseVer = '0.1.4';
+      let liveAssets = {};
+
+      const osData = {
+        linux: {
+          title: 'Linux · x86_64 与 ARM64 原生支持',
+          desc: '全格式（DEB、RPM、AppImage、tar.gz）均支持在「设置 → 软件更新」中自动校验 SHA-256 并完成应用内升级。点击下方格式即可切换右侧直链下载包。',
+          packages: [
+            { label: 'DEB · x86_64', file: (v) => `quaker_${v}_amd64.deb`, cmd: (f) => `# Debian / Ubuntu (x86_64)\nsudo apt install ./${f}` },
+            { label: 'RPM · x86_64', file: (v) => `quaker-${v}-linux-x86_64.rpm`, cmd: (f) => `# Fedora / RHEL (x86_64)\nsudo dnf install ./${f}` },
+            { label: 'AppImage · x86_64', file: (v) => `quaker-${v}-linux-x86_64.AppImage`, cmd: (f) => `# 赋予执行权限后直接运行\nchmod +x ./${f} && ./${f}` },
+            { label: 'tar.gz · x86_64', file: (v) => `quaker-${v}-linux-x86_64.tar.gz`, cmd: (f) => `# 解压后运行（可注册桌面快捷方式）\ntar -xzf ${f} && ./quaker --install-desktop` },
+            { label: 'DEB · ARM64', file: (v) => `quaker_${v}_arm64.deb`, cmd: (f) => `# Debian / Ubuntu (ARM64)\nsudo apt install ./${f}` },
+            { label: 'RPM · ARM64', file: (v) => `quaker-${v}-linux-aarch64.rpm`, cmd: (f) => `# Fedora / RHEL (ARM64)\nsudo dnf install ./${f}` },
+            { label: 'AppImage · ARM64', file: (v) => `quaker-${v}-linux-aarch64.AppImage`, cmd: (f) => `# 赋予执行权限后直接运行\nchmod +x ./${f} && ./${f}` },
+            { label: 'tar.gz · ARM64', file: (v) => `quaker-${v}-linux-aarch64.tar.gz`, cmd: (f) => `# 解压后运行\ntar -xzf ${f} && ./quaker` }
+          ]
+        },
+        macos: {
+          title: 'macOS · Apple Silicon (aarch64) 与 Intel (x86_64)',
+          desc: '下载对应架构的 .dmg 镜像并将 Quaker 拖入「应用程序」即可使用，后台由 launchd 托管。将内置 CLI 加入 PATH 即可在终端与 AI 客户端中直接调用。',
+          packages: [
+            { label: 'Apple Silicon (aarch64.dmg)', file: (v) => `quaker-${v}-macos-aarch64.dmg`, cmd: () => `# 拖入「应用程序」后，内置单文件 CLI 路径：\n/Applications/Quaker.app/Contents/MacOS/quaker check` },
+            { label: 'Intel (x86_64.dmg)', file: (v) => `quaker-${v}-macos-x86_64.dmg`, cmd: () => `# 拖入「应用程序」后，内置单文件 CLI 路径：\n/Applications/Quaker.app/Contents/MacOS/quaker check` }
+          ]
+        },
+        windows: {
+          title: 'Windows · x64 安装向导 / MSI / 便携版',
+          desc: '支持标准 Setup.exe 安装、企业 MSI 部署以及免安装 portable.zip 便携运行；后台通过 Windows Job Object 隔离管理子进程树。',
+          packages: [
+            { label: 'Setup.exe 安装向导', file: (v) => `quaker-${v}-windows-x86_64-Setup.exe`, cmd: (f) => `# 双击运行 ${f} 完成安装\nquaker check` },
+            { label: 'MSI 安装包', file: (v) => `quaker-${v}-windows-x86_64.msi`, cmd: (f) => `# 命令行或双击部署 MSI\nmsiexec /i .\\${f}` },
+            { label: '便携版 (portable.zip)', file: (v) => `quaker-${v}-windows-x86_64-portable.zip`, cmd: (f) => `# 解压 ${f} 后直接运行\n.\\quaker.exe check` }
+          ]
+        }
+      };
+
+      const osTabs = document.querySelectorAll('.os-tab');
+      const osPanel = document.getElementById('os-panel');
+      const releaseVerEl = document.getElementById('release-ver');
+      const releasePkgNameEl = document.getElementById('release-pkg-name');
+      const releaseDownloadBtn = document.getElementById('release-download-btn');
+
+      let activeOs = 'linux';
+      let activePkgIdx = 0;
+
+      function getDownloadUrl(filename) {
+        if (liveAssets[filename]) return liveAssets[filename];
+        return `https://github.com/izhimu/Quaker/releases/download/${releaseTag}/${filename}`;
+      }
+
+      function renderOsPanel() {
+        const d = osData[activeOs];
+        const pkg = d.packages[activePkgIdx] || d.packages[0];
+        const filename = pkg.file(releaseVer);
+        const url = getDownloadUrl(filename);
+
+        osTabs.forEach((t) => t.setAttribute('aria-selected', String(t.dataset.os === activeOs)));
+        osPanel.innerHTML = `
+          <h3>${d.title}</h3>
+          <p>${d.desc}</p>
+          <div class="os-formats" role="group" aria-label="选择安装包格式">
+            ${d.packages.map((p, idx) => `<button class="pkg-btn" type="button" aria-pressed="${idx === activePkgIdx}" data-pkg-idx="${idx}">${p.label}</button>`).join('')}
+          </div>
+          <pre class="os-cmd" tabindex="0" role="region" aria-label="${d.title} 安装命令"><code>${pkg.cmd(filename)}</code></pre>
+        `;
+
+        osPanel.querySelectorAll('.pkg-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            activePkgIdx = Number(btn.dataset.pkgIdx);
+            renderOsPanel();
+          });
+        });
+
+        releaseVerEl.textContent = releaseTag;
+        releasePkgNameEl.textContent = filename;
+        releaseDownloadBtn.href = url;
+        releaseDownloadBtn.setAttribute('download', filename);
+        releaseDownloadBtn.textContent = `直接下载 ${pkg.label} ↓`;
+      }
+
+      osTabs.forEach((tab) => {
+        tab.addEventListener('click', () => {
+          activeOs = tab.dataset.os;
+          activePkgIdx = 0;
+          renderOsPanel();
+        });
+      });
+
+      // Detect visitor OS for best default package
+      const ua = navigator.userAgent || '';
+      if (/Windows/i.test(ua)) activeOs = 'windows';
+      else if (/Mac OS X|Macintosh/i.test(ua)) activeOs = 'macos';
+      else activeOs = 'linux';
+
+      renderOsPanel();
+
+      // Sync latest GitHub Release tag & direct asset URLs when online
+      fetch('https://api.github.com/repos/izhimu/Quaker/releases/latest', {
+        headers: { Accept: 'application/vnd.github+json' }
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (!data || !data.tag_name || !Array.isArray(data.assets)) return;
+          releaseTag = data.tag_name;
+          releaseVer = data.tag_name.replace(/^v/, '');
+          liveAssets = {};
+          data.assets.forEach((a) => {
+            if (a.name && a.browser_download_url) liveAssets[a.name] = a.browser_download_url;
+          });
+          renderOsPanel();
+        })
+        .catch(() => {});
+    })();
+  </script>
+</body>
+</html>

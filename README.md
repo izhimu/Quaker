@@ -1,5 +1,6 @@
 # Quaker
 
+[![官方网站](https://img.shields.io/badge/Website-quaker.izhimu.cn-2563eb)](https://quaker.izhimu.cn/)
 [![最新正式版](https://img.shields.io/github/v/release/izhimu/Quaker?label=Release)](https://github.com/izhimu/Quaker/releases/latest)
 [![发行附件总下载量](https://img.shields.io/github/downloads/izhimu/Quaker/total?label=Downloads)](https://github.com/izhimu/Quaker/releases)
 [![支持 Linux、macOS 和 Windows](https://img.shields.io/badge/Platforms-Linux%20%7C%20macOS%20%7C%20Windows-455a64)](#安装与运行)
@@ -8,7 +9,7 @@
 
 Quaker 基于 **Rust** 与 **GPUI** 构建，通过 **桌面端 + 单文件 CLI + Skill**，让开发者与 AI 助手都能按源码路径定位同组前后端项目、启停服务并排查日志。
 
-[0.1.4 更新日志](CHANGELOG.md) · [功能特性](#主要功能) · [支持的项目](#支持的项目) · [安装与运行](#安装与运行) · [AI 接入](#ai-接入) · [从源码开发](#从源码开发) · [路线图](#路线图)
+[官方网站](https://quaker.izhimu.cn/) · [0.1.4 更新日志](CHANGELOG.md) · [功能特性](#主要功能) · [支持的项目](#支持的项目) · [安装与运行](#安装与运行) · [AI 接入](#ai-接入) · [从源码开发](#从源码开发) · [路线图](#路线图) · [赞助支持](#赞助支持)
 
 > [!NOTE]
 > Quaker 正在积极开发中。当前已支持 Maven（Java / Kotlin / Spring Boot）、Cargo 和 Node.js 前端脚本的发现、构建、启停、分层参数配置、运行看板、历史日志管理及 AI CLI 全流程控制；Gradle、JVM HotSwap 与自动热重启能力见[路线图](#路线图)。
@@ -33,7 +34,7 @@ Quaker 基于 **Rust** 与 **GPUI** 构建，通过 **桌面端 + 单文件 CLI 
 - **实时运行看板与端口监控**
   - 标题栏一键打开运行看板，每 2 秒采样展示实例 CPU、常驻内存、磁盘 I/O 与本机网络吞吐，以及每个托管实例的 PID、进程数与 TCP/UDP 监听端口；点击实例可直接跳转至对应日志视图。
 - **外观定制与键盘工作流**
-  - 外观设置提供深色与浅色主题，可选择 Darcula、VS Code、GitHub、One Dark 或 Nord 风格。
+  - 外观设置提供深色与浅色外观，内置 10 款工作台主题（含默认深/浅、IDEA Darcula / Light、VS Code Dark+ / Light+、GitHub Dark / Light、One Dark Pro 与 Nord）。
   - 在「设置」中支持界面缩放（`75%–150%`）、界面与终端字体大小调节、等宽字体选择、日志自动刷新策略，以及「减弱界面动画」（支持 `QUAKER_REDUCE_MOTION=1` 强制开启）。
   - 全界面支持 `Tab` / `Shift+Tab`、`↑` / `↓`、`←` / `→`、`Enter` 与 `Esc` 键盘流和模态框焦点隔离。
 
@@ -83,7 +84,7 @@ Quaker 基于 **Rust** 与 **GPUI** 构建，通过 **桌面端 + 单文件 CLI 
 
 ## 安装与运行
 
-在 [GitHub Releases](https://github.com/izhimu/Quaker/releases) 下载与操作系统和 CPU 架构匹配的安装包：
+前往 **[Quaker 官网](https://quaker.izhimu.cn/#download)** 或 [GitHub Releases](https://github.com/izhimu/Quaker/releases) 下载与操作系统和 CPU 架构匹配的安装包：
 
 | 系统与架构 | 安装与启动方式 |
 | --- | --- |
@@ -187,3 +188,21 @@ QUAKER_TEST_SYSTEMD=1 python3 tests/backend.py -v
 ## 参与贡献
 
 欢迎通过 [GitHub Issues](https://github.com/izhimu/Quaker/issues) 讨论设计与使用场景。提出项目适配需求时，请附上项目类型、当前启动命令以及修改代码后期望的行为；**分享配置或日志片段前请先脱敏**。
+
+官方网站：[https://quaker.izhimu.cn/](https://quaker.izhimu.cn/)（静态官网源码见 [website/](website/)，零构建依赖）。
+
+## 赞助支持
+
+Quaker 永久免费且开源。如果它帮你省去了多仓库来回切换终端、排查端口与日志的麻烦，欢迎请作者喝杯咖啡：
+
+| 微信赞赏 | 支付宝 |
+| :---: | :---: |
+| <img src="website/sponsor-wx.png" width="160" alt="微信赞赏码" /> | <img src="website/sponsor-alipay.png" width="160" alt="支付宝收款码" /> |
+| 微信扫码 | 支付宝扫码 |
+
+海外及信用卡用户可前往爱发电支持：
+
+[![爱发电](https://img.shields.io/badge/爱发电-支持作者-946ce6)](https://afdian.com/a/izhimu)
+<!-- SPONSORS:START -->
+还没有赞助者，来当第一个
+<!-- SPONSORS:END -->
