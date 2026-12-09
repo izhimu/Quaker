@@ -20,6 +20,47 @@ fn default_true() -> bool {
     true
 }
 
+fn default_failure_policy() -> String {
+    "abort".to_owned()
+}
+
+fn default_probe_kind() -> String {
+    "started".to_owned()
+}
+
+fn default_probe_timeout() -> u64 {
+    30
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ReadinessProbe {
+    #[serde(default = "default_probe_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default = "default_probe_timeout")]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub delay_secs: u64,
+}
+
+impl Default for ReadinessProbe {
+    fn default() -> Self {
+        Self {
+            kind: default_probe_kind(),
+            target: String::new(),
+            timeout_secs: default_probe_timeout(),
+            delay_secs: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StackEdge {
+    pub from_config_id: String,
+    pub to_config_id: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct StackEnvVar {
     pub key: String,
@@ -28,12 +69,20 @@ pub struct StackEnvVar {
     pub enabled: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StackItemInput {
     pub config_id: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub probe: ReadinessProbe,
+    #[serde(default)]
+    pub env: Vec<StackEnvVar>,
+    #[serde(default)]
+    pub pos_x: Option<f64>,
+    #[serde(default)]
+    pub pos_y: Option<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -45,6 +94,14 @@ pub struct StackItem {
     pub config_id: String,
     pub target_name: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub probe: ReadinessProbe,
+    #[serde(default)]
+    pub env: Vec<StackEnvVar>,
+    #[serde(default)]
+    pub pos_x: Option<f64>,
+    #[serde(default)]
+    pub pos_y: Option<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -52,9 +109,170 @@ pub struct Stack {
     pub id: String,
     pub name: String,
     pub description: String,
+    #[serde(default = "default_failure_policy")]
+    pub failure_policy: String,
     pub env: Vec<StackEnvVar>,
     pub env_fingerprint: String,
     pub items: Vec<StackItem>,
+    #[serde(default)]
+    pub edges: Vec<StackEdge>,
+}
+
+pub fn validate_failure_policy(policy: &str) -> Result<&str> {
+    let trimmed = policy.trim();
+    match trimmed {
+        "abort" | "continue" | "rollback" => Ok(trimmed),
+        _ => Err(invalid(format!("不支持的失败策略：{policy}")).into()),
+    }
+}
+
+pub fn validate_probe(probe: &ReadinessProbe) -> Result<ReadinessProbe> {
+    let kind = probe.kind.trim();
+    anyhow::ensure!(
+        matches!(kind, "started" | "tcp" | "http" | "log" | "auto_port"),
+        invalid(format!("不支持的就绪探针类型：{kind}"))
+    );
+    let target = probe.target.trim().to_owned();
+    let timeout_secs = probe.timeout_secs.clamp(3, 600);
+    let delay_secs = probe.delay_secs.min(120);
+    Ok(ReadinessProbe {
+        kind: kind.to_owned(),
+        target,
+        timeout_secs,
+        delay_secs,
+    })
+}
+
+pub fn validate_stack_edges(
+    valid_configs: &HashSet<&str>,
+    edges: &[StackEdge],
+) -> Result<Vec<StackEdge>> {
+    let mut normalized = Vec::new();
+    let mut seen = HashSet::new();
+    let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut indeg: BTreeMap<&str, usize> = BTreeMap::new();
+    for &cid in valid_configs {
+        indeg.insert(cid, 0);
+    }
+    for edge in edges {
+        let from = edge.from_config_id.trim();
+        let to = edge.to_config_id.trim();
+        if !valid_configs.contains(from) || !valid_configs.contains(to) {
+            continue;
+        }
+        anyhow::ensure!(from != to, invalid("节点不能依赖自身"));
+        if !seen.insert((from.to_owned(), to.to_owned())) {
+            continue;
+        }
+        adj.entry(from).or_default().push(to);
+        *indeg.entry(to).or_default() += 1;
+        normalized.push(StackEdge {
+            from_config_id: from.to_owned(),
+            to_config_id: to.to_owned(),
+        });
+    }
+    // Kahn's algorithm for DAG cycle detection
+    let mut queue: std::collections::VecDeque<&str> = indeg
+        .iter()
+        .filter_map(|(&k, &d)| (d == 0).then_some(k))
+        .collect();
+    let mut visited = 0usize;
+    while let Some(u) = queue.pop_front() {
+        visited += 1;
+        if let Some(neighbors) = adj.get(u) {
+            for &v in neighbors {
+                if let Some(d) = indeg.get_mut(v) {
+                    *d -= 1;
+                    if *d == 0 {
+                        queue.push_back(v);
+                    }
+                }
+            }
+        }
+    }
+    anyhow::ensure!(
+        visited == valid_configs.len(),
+        invalid("编排依赖存在循环，请断开环路后再保存")
+    );
+    Ok(normalized)
+}
+
+pub fn resolve_env_interpolation(map: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut current = map.clone();
+    for _ in 0..4 {
+        let snapshot = current.clone();
+        let mut changed = false;
+        for value in current.values_mut() {
+            if !value.contains("${") {
+                continue;
+            }
+            let replaced = interpolate_once(value, &snapshot);
+            if replaced != *value {
+                *value = replaced;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    current
+}
+
+fn interpolate_once(input: &str, vars: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find('}') {
+            let key = &after[..end];
+            if !key.is_empty()
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && let Some(val) = vars.get(key)
+            {
+                out.push_str(val);
+            } else {
+                out.push_str("${");
+                out.push_str(key);
+                out.push('}');
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn effective_stack_member_env(stack: &Stack, config_id: &str) -> BTreeMap<String, String> {
+    let mut map = stack_env_to_map(&stack.env);
+    if let Some(item) = stack.items.iter().find(|i| i.config_id == config_id) {
+        for entry in &item.env {
+            if entry.enabled {
+                let key = entry.key.trim();
+                if !key.is_empty() {
+                    map.insert(key.to_owned(), entry.value.clone());
+                }
+            }
+        }
+    }
+    resolve_env_interpolation(&map)
+}
+
+pub fn stack_env_map_fingerprint(map: &BTreeMap<String, String>) -> String {
+    let mut hasher = Sha256::new();
+    for (k, v) in map {
+        hasher.update(k.as_bytes());
+        hasher.update(b"=");
+        hasher.update(v.as_bytes());
+        hasher.update(b"\0");
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 pub fn validate_env_key(key: &str) -> Result<&str> {
@@ -91,6 +309,7 @@ pub fn validate_stack_env(entries: &[StackEnvVar]) -> Result<Vec<StackEnvVar>> {
     Ok(normalized)
 }
 
+#[allow(dead_code)]
 pub fn stack_env_fingerprint(entries: &[StackEnvVar]) -> String {
     let mut active = BTreeMap::new();
     for entry in entries {
@@ -245,7 +464,7 @@ impl Store {
         db.execute_batch("PRAGMA foreign_keys=ON")?;
         let tx = db.transaction()?;
         let version: u32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        anyhow::ensure!(version <= 3, "数据库版本 {version} 超出当前程序支持范围");
+        anyhow::ensure!(version <= 4, "数据库版本 {version} 超出当前程序支持范围");
         if version == 0 {
             let existing: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='configs')",
@@ -323,6 +542,27 @@ impl Store {
                  CREATE INDEX idx_stack_items_stack ON stack_items(stack_id, sort_order);
                  CREATE INDEX idx_stack_items_project ON stack_items(project_id);
                  PRAGMA user_version=3",
+            )?;
+        }
+        if version < 4 {
+            tx.execute_batch(
+                "ALTER TABLE stacks ADD COLUMN failure_policy TEXT NOT NULL DEFAULT 'abort';
+                 ALTER TABLE stack_items ADD COLUMN probe_kind TEXT NOT NULL DEFAULT 'started';
+                 ALTER TABLE stack_items ADD COLUMN probe_target TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE stack_items ADD COLUMN probe_timeout_secs INTEGER NOT NULL DEFAULT 30;
+                 ALTER TABLE stack_items ADD COLUMN probe_delay_secs INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE stack_items ADD COLUMN env TEXT NOT NULL DEFAULT '[]';
+                 ALTER TABLE stack_items ADD COLUMN pos_x REAL;
+                 ALTER TABLE stack_items ADD COLUMN pos_y REAL;
+                 CREATE TABLE stack_edges (
+                     id TEXT PRIMARY KEY,
+                     stack_id TEXT NOT NULL REFERENCES stacks(id) ON DELETE CASCADE,
+                     from_config_id TEXT NOT NULL REFERENCES configs(id) ON DELETE CASCADE,
+                     to_config_id TEXT NOT NULL REFERENCES configs(id) ON DELETE CASCADE,
+                     UNIQUE(stack_id, from_config_id, to_config_id)
+                 );
+                 CREATE INDEX idx_stack_edges_stack ON stack_edges(stack_id);
+                 PRAGMA user_version=4",
             )?;
         }
         tx.execute("UPDATE runs SET status='failed',detail='后台在构建期间退出，未启动应用' WHERE status='building'", [])?;
@@ -802,6 +1042,10 @@ impl Store {
             deleted_runs == run_ids.len(),
             Fault("STALE_RUN", "运行记录已变更，请刷新后重试".into())
         );
+        tx.execute(
+            "DELETE FROM stack_edges WHERE from_config_id IN (SELECT id FROM configs WHERE project_id=?) OR to_config_id IN (SELECT id FROM configs WHERE project_id=?)",
+            params![project_id, project_id],
+        )?;
         tx.execute("DELETE FROM stack_items WHERE project_id=?", [project_id])?;
         let deleted_configs =
             tx.execute("DELETE FROM configs WHERE project_id=?", [project_id])?;
@@ -985,21 +1229,27 @@ impl Store {
         description: &str,
         items: &[StackItemInput],
         env: &[StackEnvVar],
+        failure_policy: Option<&str>,
+        edges: Option<&[StackEdge]>,
     ) -> Result<Stack> {
         let name = name.trim();
         anyhow::ensure!(!name.is_empty(), invalid("编排组名称不能为空"));
         let env = validate_stack_env(env)?;
         let env_json = serde_json::to_string(&env)?;
+        let policy = validate_failure_policy(failure_policy.unwrap_or("abort"))?;
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let stack_id = id();
         let sort_order: i64 =
             tx.query_row("SELECT COALESCE(MAX(sort_order) + 1, 0) FROM stacks", [], |r| r.get(0))?;
         tx.execute(
-            "INSERT INTO stacks(id,name,description,env,sort_order) VALUES(?,?,?,?,?)",
-            params![stack_id, name, description.trim(), env_json, sort_order],
+            "INSERT INTO stacks(id,name,description,env,sort_order,failure_policy) VALUES(?,?,?,?,?,?)",
+            params![stack_id, name, description.trim(), env_json, sort_order, policy],
         )?;
-        replace_stack_items(&tx, &stack_id, items)?;
+        let valid_configs = replace_stack_items(&tx, &stack_id, items)?;
+        if let Some(edges) = edges {
+            replace_stack_edges(&tx, &stack_id, &valid_configs, edges)?;
+        }
         let result = read_stack(&tx, &stack_id)?;
         tx.commit()?;
         Ok(result)
@@ -1012,6 +1262,8 @@ impl Store {
         description: Option<&str>,
         items: Option<&[StackItemInput]>,
         env: Option<&[StackEnvVar]>,
+        failure_policy: Option<&str>,
+        edges: Option<&[StackEdge]>,
     ) -> Result<Stack> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1032,6 +1284,13 @@ impl Store {
                 params![description.trim(), stack_id],
             )?;
         }
+        if let Some(policy) = failure_policy {
+            let policy = validate_failure_policy(policy)?;
+            tx.execute(
+                "UPDATE stacks SET failure_policy=? WHERE id=?",
+                params![policy, stack_id],
+            )?;
+        }
         if let Some(env) = env {
             let env = validate_stack_env(env)?;
             tx.execute(
@@ -1039,12 +1298,56 @@ impl Store {
                 params![serde_json::to_string(&env)?, stack_id],
             )?;
         }
-        if let Some(items) = items {
-            replace_stack_items(&tx, stack_id, items)?;
+        let valid_configs = if let Some(items) = items {
+            let valid = replace_stack_items(&tx, stack_id, items)?;
+            if edges.is_none() {
+                // Prune edges referencing removed items
+                let existing_edges = read_stack_edges(&tx, stack_id)?;
+                replace_stack_edges(&tx, stack_id, &valid, &existing_edges)?;
+            }
+            Some(valid)
+        } else {
+            None
+        };
+        if let Some(edges) = edges {
+            let valid = match valid_configs {
+                Some(v) => v,
+                None => current_stack_config_ids(&tx, stack_id)?,
+            };
+            replace_stack_edges(&tx, stack_id, &valid, edges)?;
         }
         let result = read_stack(&tx, stack_id)?;
         tx.commit()?;
         Ok(result)
+    }
+
+    pub fn clone_stack(&self, stack_id: &str, new_name: Option<&str>) -> Result<Stack> {
+        let source = self.stack(stack_id)?;
+        let name = new_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{} (副本)", source.name));
+        let items: Vec<StackItemInput> = source
+            .items
+            .iter()
+            .map(|item| StackItemInput {
+                config_id: item.config_id.clone(),
+                enabled: item.enabled,
+                probe: item.probe.clone(),
+                env: item.env.clone(),
+                pos_x: item.pos_x,
+                pos_y: item.pos_y,
+            })
+            .collect();
+        self.create_stack(
+            &name,
+            &source.description,
+            &items,
+            &source.env,
+            Some(&source.failure_policy),
+            Some(&source.edges),
+        )
     }
 
     pub fn delete_stack(&self, stack_id: &str) -> Result<()> {
@@ -1057,6 +1360,7 @@ impl Store {
         )?;
         anyhow::ensure!(exists, Fault("NOT_FOUND", "编排组不存在".into()));
         tx.execute("UPDATE runs SET stack_id=NULL WHERE stack_id=?", [stack_id])?;
+        tx.execute("DELETE FROM stack_edges WHERE stack_id=?", [stack_id])?;
         tx.execute("DELETE FROM stack_items WHERE stack_id=?", [stack_id])?;
         tx.execute("DELETE FROM stacks WHERE id=?", [stack_id])?;
         tx.commit()?;
@@ -1064,14 +1368,29 @@ impl Store {
     }
 }
 
-fn replace_stack_items(tx: &Connection, stack_id: &str, items: &[StackItemInput]) -> Result<()> {
+fn current_stack_config_ids(tx: &Connection, stack_id: &str) -> Result<HashSet<String>> {
+    let mut q = tx.prepare("SELECT config_id FROM stack_items WHERE stack_id=?")?;
+    let rows = q
+        .query_map([stack_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    Ok(rows)
+}
+
+fn replace_stack_items(
+    tx: &Connection,
+    stack_id: &str,
+    items: &[StackItemInput],
+) -> Result<HashSet<String>> {
     tx.execute("DELETE FROM stack_items WHERE stack_id=?", [stack_id])?;
     let mut seen = HashSet::new();
     let mut order: i64 = 0;
     for item in items {
-        if !seen.insert(item.config_id.as_str()) {
+        if !seen.insert(item.config_id.clone()) {
             continue;
         }
+        let probe = validate_probe(&item.probe)?;
+        let item_env = validate_stack_env(&item.env)?;
+        let env_json = serde_json::to_string(&item_env)?;
         let project_id: String = tx
             .query_row(
                 "SELECT project_id FROM configs WHERE id=?",
@@ -1081,7 +1400,8 @@ fn replace_stack_items(tx: &Connection, stack_id: &str, items: &[StackItemInput]
             .optional()?
             .ok_or_else(|| Fault("NOT_FOUND", "配置不存在".into()))?;
         tx.execute(
-            "INSERT INTO stack_items(id,stack_id,project_id,config_id,enabled,sort_order) VALUES(?,?,?,?,?,?)",
+            "INSERT INTO stack_items(id,stack_id,project_id,config_id,enabled,sort_order,probe_kind,probe_target,probe_timeout_secs,probe_delay_secs,env,pos_x,pos_y)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 id(),
                 stack_id,
@@ -1089,26 +1409,69 @@ fn replace_stack_items(tx: &Connection, stack_id: &str, items: &[StackItemInput]
                 item.config_id,
                 i32::from(item.enabled),
                 order,
+                probe.kind,
+                probe.target,
+                probe.timeout_secs as i64,
+                probe.delay_secs as i64,
+                env_json,
+                item.pos_x,
+                item.pos_y,
             ],
         )?;
         order += 1;
     }
+    Ok(seen)
+}
+
+fn replace_stack_edges(
+    tx: &Connection,
+    stack_id: &str,
+    valid_configs: &HashSet<String>,
+    edges: &[StackEdge],
+) -> Result<()> {
+    let refs: HashSet<&str> = valid_configs.iter().map(String::as_str).collect();
+    let validated = validate_stack_edges(&refs, edges)?;
+    tx.execute("DELETE FROM stack_edges WHERE stack_id=?", [stack_id])?;
+    for edge in validated {
+        tx.execute(
+            "INSERT INTO stack_edges(id,stack_id,from_config_id,to_config_id) VALUES(?,?,?,?)",
+            params![id(), stack_id, edge.from_config_id, edge.to_config_id],
+        )?;
+    }
     Ok(())
 }
 
+fn read_stack_edges(db: &Connection, stack_id: &str) -> Result<Vec<StackEdge>> {
+    let mut q = db.prepare(
+        "SELECT from_config_id, to_config_id FROM stack_edges WHERE stack_id=? ORDER BY rowid",
+    )?;
+    let edges = q
+        .query_map([stack_id], |r| {
+            Ok(StackEdge {
+                from_config_id: r.get(0)?,
+                to_config_id: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(edges)
+}
+
 fn read_stack(db: &Connection, stack_id: &str) -> Result<Stack> {
-    let (name, description, env_json): (String, String, String) = db
+    let (name, description, env_json, failure_policy): (String, String, String, String) = db
         .query_row(
-            "SELECT name,description,env FROM stacks WHERE id=?",
+            "SELECT name,description,env,failure_policy FROM stacks WHERE id=?",
             [stack_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?
         .ok_or_else(|| Fault("NOT_FOUND", "编排组不存在".into()))?;
     let env: Vec<StackEnvVar> = serde_json::from_str(&env_json)?;
-    let env_fingerprint = stack_env_fingerprint(&env);
+    let resolved_map = resolve_env_interpolation(&stack_env_to_map(&env));
+    let env_fingerprint = stack_env_map_fingerprint(&resolved_map);
     let mut q = db.prepare(
-        "SELECT p.id, p.name, p.path, p.kind, c.id, c.bin, si.enabled
+        "SELECT p.id, p.name, p.path, p.kind, c.id, c.bin, si.enabled,
+                si.probe_kind, si.probe_target, si.probe_timeout_secs, si.probe_delay_secs,
+                si.env, si.pos_x, si.pos_y
          FROM stack_items si
          JOIN configs c ON c.id = si.config_id
          JOIN projects p ON p.id = c.project_id
@@ -1117,6 +1480,8 @@ fn read_stack(db: &Connection, stack_id: &str) -> Result<Stack> {
     )?;
     let items = q
         .query_map([stack_id], |r| {
+            let env_raw: String = r.get(11)?;
+            let item_env: Vec<StackEnvVar> = serde_json::from_str(&env_raw).unwrap_or_default();
             Ok(StackItem {
                 project_id: r.get(0)?,
                 project_name: r.get(1)?,
@@ -1125,15 +1490,27 @@ fn read_stack(db: &Connection, stack_id: &str) -> Result<Stack> {
                 config_id: r.get(4)?,
                 target_name: r.get(5)?,
                 enabled: r.get::<_, i32>(6)? != 0,
+                probe: ReadinessProbe {
+                    kind: r.get(7)?,
+                    target: r.get(8)?,
+                    timeout_secs: r.get::<_, i64>(9)?.max(1) as u64,
+                    delay_secs: r.get::<_, i64>(10)?.max(0) as u64,
+                },
+                env: item_env,
+                pos_x: r.get(12)?,
+                pos_y: r.get(13)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let edges = read_stack_edges(db, stack_id)?;
     Ok(Stack {
         id: stack_id.to_owned(),
         name,
         description,
+        failure_policy,
         env,
         env_fingerprint,
         items,
+        edges,
     })
 }

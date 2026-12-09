@@ -4,12 +4,21 @@ use std::{
 };
 
 use gpui::{
-    Context, Entity, FocusHandle, Hsla, MouseButton, SharedString, Subscription, Window, div, hsla,
-    prelude::*, rgb, rgba,
+    Context, Entity, FocusHandle, Hsla, MouseButton, Pixels, Point, SharedString, Subscription,
+    Window, div, hsla, point, prelude::*, px, rgb, rgba,
 };
-use quaker_backend::{Stack, StackActionReport, StackEnvVar, StackItemInput};
+use quaker_backend::{
+    OrchestrationSnapshot, ReadinessProbe, Stack, StackActionReport, StackEnvVar, StackItemInput,
+    compute_layers, resolve_env_interpolation,
+};
 
-use super::{QuakerApp, Tab, TabPrev, navigate_modal};
+use super::{
+    QuakerApp, Tab, TabPrev, navigate_modal,
+    stacks_blueprint::{
+        AggregatedLogLine, BlueprintDragState, BlueprintPanState, BlueprintWireDraft,
+        StackExportModal, StackNodeConfigModal, StackViewTab, stack_to_item_inputs,
+    },
+};
 use crate::{
     components::{
         danger_button, empty_state, icon_button, kind_badge, primary_button, save_button,
@@ -60,7 +69,6 @@ pub(super) struct StackDeleteModal {
     pub(super) error: Option<String>,
 }
 
-#[derive(Default)]
 pub(super) struct StacksUiState {
     pub(super) stacks: Vec<Stack>,
     pub(super) collapsed_stacks: HashSet<String>,
@@ -71,6 +79,46 @@ pub(super) struct StacksUiState {
     pub(super) editor_modal: Option<StackEditorModal>,
     pub(super) delete_modal: Option<StackDeleteModal>,
     pub(super) last_delete_name: std::cell::RefCell<String>,
+    pub(super) view_tab: StackViewTab,
+    pub(super) orchestration_snapshots: HashMap<String, OrchestrationSnapshot>,
+    pub(super) bp_pan: (f32, f32),
+    pub(super) bp_pan_drag: Option<BlueprintPanState>,
+    pub(super) bp_node_drag: Option<BlueprintDragState>,
+    pub(super) bp_wire_draft: Option<BlueprintWireDraft>,
+    pub(super) bp_canvas_origin: Point<Pixels>,
+    pub(super) bp_pos_overrides: HashMap<String, HashMap<String, (f32, f32)>>,
+    pub(super) node_config_modal: Option<StackNodeConfigModal>,
+    pub(super) export_modal: Option<StackExportModal>,
+    pub(super) aggregated_logs: Vec<AggregatedLogLine>,
+    pub(super) log_filter_config_id: Option<String>,
+}
+
+impl Default for StacksUiState {
+    fn default() -> Self {
+        Self {
+            stacks: Vec::new(),
+            collapsed_stacks: HashSet::new(),
+            selected_stack_id: None,
+            active_stack_context_id: None,
+            env_drafts: HashMap::new(),
+            busy_stacks: HashSet::new(),
+            editor_modal: None,
+            delete_modal: None,
+            last_delete_name: std::cell::RefCell::new(String::new()),
+            view_tab: StackViewTab::Blueprint,
+            orchestration_snapshots: HashMap::new(),
+            bp_pan: (16.0, 14.0),
+            bp_pan_drag: None,
+            bp_node_drag: None,
+            bp_wire_draft: None,
+            bp_canvas_origin: point(px(0.0), px(0.0)),
+            bp_pos_overrides: HashMap::new(),
+            node_config_modal: None,
+            export_modal: None,
+            aggregated_logs: Vec::new(),
+            log_filter_config_id: None,
+        }
+    }
 }
 
 /// Parses `.env` / `KEY=VALUE` / `export KEY="VALUE"` lines into `(key, value)` pairs.
@@ -440,11 +488,12 @@ impl QuakerApp {
             });
         }
         self.stacks_ui.busy_stacks.insert(stack_id.clone());
+        self.start_orchestration_polling(stack_id.clone(), cx);
         cx.notify();
         let sid = stack_id.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { client.update_stack(sid, None, None, None, Some(env)) });
+            .spawn(async move { client.update_stack(sid, None, None, None, Some(env), None, None) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -472,6 +521,7 @@ impl QuakerApp {
         .detach();
     }
 
+    #[allow(dead_code)]
     fn update_stack_items(
         &mut self,
         stack_id: String,
@@ -485,11 +535,12 @@ impl QuakerApp {
             return;
         };
         self.stacks_ui.busy_stacks.insert(stack_id.clone());
+        self.start_orchestration_polling(stack_id.clone(), cx);
         cx.notify();
         let sid = stack_id.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { client.update_stack(sid, None, None, Some(items), None) });
+            .spawn(async move { client.update_stack(sid, None, None, Some(items), None, None, None) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -535,6 +586,7 @@ impl QuakerApp {
             .map(|s| s.name.clone())
             .unwrap_or_else(|| stack_id.clone());
         self.stacks_ui.busy_stacks.insert(stack_id.clone());
+        self.start_orchestration_polling(stack_id.clone(), cx);
         cx.notify();
         let sid = stack_id.clone();
         let task = cx.background_executor().spawn(async move {
@@ -658,12 +710,30 @@ impl QuakerApp {
             cx.notify();
             return;
         }
+        let existing_items: HashMap<String, quaker_backend::StackItem> = modal
+            .editing_stack_id
+            .as_deref()
+            .and_then(|id| self.stacks_ui.stacks.iter().find(|s| s.id == id))
+            .map(|s| {
+                s.items
+                    .iter()
+                    .map(|it| (it.config_id.clone(), it.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let items: Vec<StackItemInput> = modal
             .items
             .iter()
-            .map(|(_, config_id, enabled)| StackItemInput {
-                config_id: config_id.clone(),
-                enabled: *enabled,
+            .map(|(_, config_id, enabled)| {
+                let prev = existing_items.get(config_id);
+                StackItemInput {
+                    config_id: config_id.clone(),
+                    enabled: *enabled,
+                    probe: prev.map(|p| p.probe.clone()).unwrap_or_default(),
+                    env: prev.map(|p| p.env.clone()).unwrap_or_default(),
+                    pos_x: prev.and_then(|p| p.pos_x),
+                    pos_y: prev.and_then(|p| p.pos_y),
+                }
             })
             .collect();
         let editing_id = modal.editing_stack_id.clone();
@@ -673,7 +743,15 @@ impl QuakerApp {
 
         let task = cx.background_executor().spawn(async move {
             if let Some(stack_id) = editing_id {
-                client.update_stack(stack_id, Some(name), Some(description), Some(items), None)
+                client.update_stack(
+                    stack_id,
+                    Some(name),
+                    Some(description),
+                    Some(items),
+                    None,
+                    None,
+                    None,
+                )
             } else {
                 client.create_stack(name, description, items, Vec::new())
             }
@@ -1215,24 +1293,531 @@ impl QuakerApp {
         let busy = self.stacks_ui.busy_stacks.contains(&stack_id);
         let draft = self.stacks_ui.env_drafts.get(&stack_id);
         let env_dirty = draft.is_some_and(|d| d.dirty);
-
-        // Precompute active draft env keys for override hints.
-        let active_stack_env_keys: HashSet<String> = stack
-            .env
-            .iter()
-            .filter(|e| e.enabled && !e.key.trim().is_empty())
-            .map(|e| e.key.trim().to_owned())
-            .collect();
+        let view_tab = self.stacks_ui.view_tab;
+        let layers = compute_layers(&stack);
+        let max_layers = if stack.items.is_empty() {
+            0
+        } else {
+            layers.values().copied().max().unwrap_or(0) + 1
+        };
+        let orch_snap = self.stacks_ui.orchestration_snapshots.get(&stack_id).cloned();
 
         let sid_edit = stack_id.clone();
-        let sid_edit_card = stack_id.clone();
         let sid_delete = stack_id.clone();
+        let sid_clone = stack_id.clone();
+        let sid_export = stack_id.clone();
         let sid_start = stack_id.clone();
         let sid_restart = stack_id.clone();
         let sid_stop = stack_id.clone();
+        let sid_cancel = stack_id.clone();
+        let sid_logs_tab = stack_id.clone();
         let sid_add_env = stack_id.clone();
         let sid_paste_env = stack_id.clone();
         let sid_save_env = stack_id.clone();
+        let sid_empty_add = stack_id.clone();
+
+        // Build failure policy pill switcher
+        let policies = [
+            ("abort", "遇错中止"),
+            ("continue", "继续分支"),
+            ("rollback", "失败回滚"),
+        ];
+        let mut policy_pills = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_1()
+            .py_0p5()
+            .rounded_md()
+            .bg(rgb(c.background))
+            .border_1()
+            .border_color(rgb(c.border_subtle));
+        for (code, label) in policies {
+            let active = stack.failure_policy == code;
+            let sid_p = stack_id.clone();
+            let code_owned = code.to_owned();
+            policy_pills = policy_pills.child(
+                div()
+                    .id(SharedString::from(format!("policy-pill-{code}")))
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .text_size(ui_length(11.0))
+                    .bg(if active {
+                        rgb(c.selection)
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .text_color(if active {
+                        rgb(c.white)
+                    } else {
+                        rgb(c.muted)
+                    })
+                    .child(label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _w, cx| {
+                            if this.stacks_ui.busy_stacks.contains(&sid_p) {
+                                return;
+                            }
+                            this.save_stack_blueprint(
+                                sid_p.clone(),
+                                None,
+                                Some(code_owned.clone()),
+                                None,
+                                Some(format!("失败策略已切换为「{label}」")),
+                                cx,
+                            );
+                        }),
+                    ),
+            );
+        }
+
+        // Build live pipeline strip when orchestration is active or recently finished with status
+        let pipeline_strip = orch_snap.and_then(|snap| {
+            if snap.phase == "idle" {
+                return None;
+            }
+            let is_live = matches!(snap.phase.as_str(), "running" | "stopping");
+            let is_err = matches!(snap.phase.as_str(), "failed" | "cancelled" | "rolled_back");
+            let bg_hex = if is_err {
+                0x261C1E
+            } else if snap.phase == "done" {
+                0x1B251E
+            } else {
+                0x1C2029
+            };
+            let accent_hex = if is_err {
+                c.danger
+            } else if snap.phase == "done" {
+                c.success_bright
+            } else {
+                c.accent
+            };
+            let pct = if snap.total == 0 {
+                0.0
+            } else {
+                ((snap.completed + snap.failed) as f32 / snap.total as f32).clamp(0.05, 1.0)
+            };
+            let sid_c = sid_cancel.clone();
+            Some(
+                div()
+                    .flex_none()
+                    .px_4()
+                    .py_2()
+                    .bg(rgb(bg_hex))
+                    .border_b_1()
+                    .border_color(with_opacity(accent_hex, 0.45))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(pulse_dot(
+                                SharedString::from(format!("orch-dot-{stack_id}")),
+                                accent_hex,
+                                is_live,
+                                7.,
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(c.text))
+                                    .child(snap.message.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(ui_length(140.))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(rgba(0xFFFFFF18))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(px(140.0 * pct))
+                                            .bg(rgb(accent_hex)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(c.muted))
+                                    .child(format!(
+                                        "{} / {} 完成{}",
+                                        snap.completed,
+                                        snap.total,
+                                        if snap.failed > 0 {
+                                            format!(" · {} 失败", snap.failed)
+                                        } else {
+                                            String::new()
+                                        }
+                                    )),
+                            ),
+                    )
+                    .when(is_live, |row| {
+                        row.child(danger_button(
+                            "stack-cancel-orch",
+                            "取消编排".into(),
+                            true,
+                            cx.listener(move |this, _, _w, cx| {
+                                this.cancel_stack_orchestration(sid_c.clone(), cx);
+                            }),
+                        ))
+                    }),
+            )
+        });
+
+        // Build 3 Sub-Tabs bar
+        let sub_tabs = div()
+            .flex_none()
+            .px_4()
+            .bg(rgb(c.panel))
+            .border_b_1()
+            .border_color(rgb(c.border))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("stack-subtab-blueprint")
+                            .px_3()
+                            .py_2()
+                            .cursor_pointer()
+                            .border_b_2()
+                            .border_color(if view_tab == StackViewTab::Blueprint {
+                                rgb(c.accent)
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .text_xs()
+                            .font_weight(if view_tab == StackViewTab::Blueprint {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if view_tab == StackViewTab::Blueprint {
+                                rgb(c.white)
+                            } else {
+                                rgb(c.muted)
+                            })
+                            .child(format!(
+                                "编排蓝图 ({} 节点 · {} 连线)",
+                                stack.items.len(),
+                                stack.edges.len()
+                            ))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _w, cx| {
+                                    this.stacks_ui.view_tab = StackViewTab::Blueprint;
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("stack-subtab-env")
+                            .px_3()
+                            .py_2()
+                            .cursor_pointer()
+                            .border_b_2()
+                            .border_color(if view_tab == StackViewTab::Env {
+                                rgb(c.accent)
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .text_xs()
+                            .font_weight(if view_tab == StackViewTab::Env {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if view_tab == StackViewTab::Env {
+                                rgb(c.white)
+                            } else {
+                                rgb(c.muted)
+                            })
+                            .child(format!("环境变量 ({})", stack.env.len()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _w, cx| {
+                                    this.stacks_ui.view_tab = StackViewTab::Env;
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("stack-subtab-logs")
+                            .px_3()
+                            .py_2()
+                            .cursor_pointer()
+                            .border_b_2()
+                            .border_color(if view_tab == StackViewTab::Logs {
+                                rgb(c.accent)
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .text_xs()
+                            .font_weight(if view_tab == StackViewTab::Logs {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if view_tab == StackViewTab::Logs {
+                                rgb(c.white)
+                            } else {
+                                rgb(c.muted)
+                            })
+                            .child("聚合日志")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _w, cx| {
+                                    this.stacks_ui.view_tab = StackViewTab::Logs;
+                                    this.refresh_stack_aggregated_logs(sid_logs_tab.clone(), cx);
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(ui_length(11.0))
+                            .text_color(rgb(c.subtle_text))
+                            .child("失败策略:"),
+                    )
+                    .child(policy_pills),
+            );
+
+        // Compute live ${VAR} interpolation preview for Env tab
+        let mut raw_env_map = std::collections::BTreeMap::new();
+        if let Some(d) = draft {
+            for row in &d.rows {
+                if row.enabled {
+                    let k = row.key.read(cx).text().trim().to_owned();
+                    let v = row.value.read(cx).text();
+                    if !k.is_empty() {
+                        raw_env_map.insert(k, v);
+                    }
+                }
+            }
+        }
+        let resolved_env_map = resolve_env_interpolation(&raw_env_map);
+
+        let body_content = match view_tab {
+            StackViewTab::Blueprint => {
+                if stack.items.is_empty() {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_3()
+                        .p_4()
+                        .child(empty_state(
+                            "icons/layers.svg",
+                            "蓝图画布为空",
+                            "点击下方按钮关联项目服务节点，即可在蓝图上连线编排启动顺序与就绪探针。",
+                        ))
+                        .child(primary_button(
+                            "bp-empty-add-members",
+                            Some("icons/plus.svg"),
+                            "添加服务节点".into(),
+                            !busy,
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_stack_editor(Some(sid_empty_add.clone()), window, cx);
+                            }),
+                        ))
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .p_3()
+                        .flex()
+                        .flex_col()
+                        .child(self.render_stack_blueprint_canvas(&stack, cx))
+                        .into_any_element()
+                }
+            }
+            StackViewTab::Env => div()
+                .id("stack-env-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(
+                    div()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(c.border))
+                        .bg(rgb(c.surface))
+                        .overflow_hidden()
+                        .child(
+                            section_card_header("icons/sliders.svg", "编排组环境变量覆盖")
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(secondary_button(
+                                            "stack-paste-env",
+                                            Some("icons/copy.svg"),
+                                            "批量粘贴 .env".into(),
+                                            !busy,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.paste_stack_env_from_clipboard(
+                                                    &sid_paste_env,
+                                                    cx,
+                                                );
+                                            }),
+                                        ))
+                                        .child(secondary_button(
+                                            "stack-add-env",
+                                            Some("icons/plus.svg"),
+                                            "添加变量".into(),
+                                            !busy,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.add_stack_env_row(&sid_add_env, cx);
+                                            }),
+                                        ))
+                                        .child(save_button(
+                                            "stack-save-env",
+                                            env_dirty,
+                                            busy,
+                                            !busy,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.save_stack_env(sid_save_env.clone(), cx);
+                                            }),
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .p_3()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(c.muted))
+                                        .child("支持 ${VAR} 跨变量插值（如 VITE_API_PROXY=http://127.0.0.1:${GATEWAY_PORT}）；合并顺序：类型默认 → 项目级 → 启动入口 → 编排组全局 → 节点专属 ENV。"),
+                                )
+                                .when(
+                                    draft.is_none_or(|d| d.rows.is_empty()),
+                                    |box_el| {
+                                        box_el.child(
+                                            div()
+                                                .p_3()
+                                                .rounded_md()
+                                                .bg(rgb(c.background))
+                                                .border_1()
+                                                .border_color(rgb(c.border_subtle))
+                                                .text_xs()
+                                                .text_color(rgb(c.muted))
+                                                .child("暂无编排组环境变量，点击「添加变量」或「批量粘贴 .env」添加。"),
+                                        )
+                                    },
+                                )
+                                .when_some(draft, |box_el, draft| {
+                                    box_el.children(draft.rows.iter().enumerate().map(
+                                        |(idx, row)| {
+                                            self.render_stack_env_row(
+                                                &stack, idx, row, busy, cx,
+                                            )
+                                        },
+                                    ))
+                                }),
+                        ),
+                )
+                .when(!resolved_env_map.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(c.border))
+                            .bg(rgb(c.surface))
+                            .overflow_hidden()
+                            .child(section_card_header("icons/check.svg", "${VAR} 实时插值解析预览"))
+                            .child(
+                                div()
+                                    .p_3()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .children(resolved_env_map.iter().map(|(k, v)| {
+                                        let raw = raw_env_map.get(k).map(String::as_str).unwrap_or("");
+                                        let changed = raw != v.as_str();
+                                        div()
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(5.0))
+                                            .bg(rgb(c.background))
+                                            .border_1()
+                                            .border_color(rgb(c.border_subtle))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0x8AB4FF))
+                                                    .child(k.clone()),
+                                            )
+                                            .child(div().text_color(rgb(c.subtle_text)).child("="))
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(0x9CE6A2))
+                                                    .child(v.clone()),
+                                            )
+                                            .when(changed, |r| {
+                                                r.child(
+                                                    div()
+                                                        .text_size(ui_length(10.5))
+                                                        .text_color(rgb(c.subtle_text))
+                                                        .child(format!("(原值: {raw})")),
+                                                )
+                                            })
+                                    })),
+                            ),
+                    )
+                })
+                .into_any_element(),
+            StackViewTab::Logs => div()
+                .flex_1()
+                .min_h_0()
+                .p_4()
+                .flex()
+                .flex_col()
+                .child(self.render_stack_aggregated_logs(&stack, cx))
+                .into_any_element(),
+        };
 
         div()
             .flex_1()
@@ -1318,7 +1903,7 @@ impl QuakerApp {
                                                         6.,
                                                     ))
                                                     .child(format!(
-                                                        "{active_count} / {enabled_count} 运行中"
+                                                        "{active_count} / {enabled_count} 运行中 · {max_layers} 层级"
                                                     )),
                                             ),
                                     )
@@ -1338,11 +1923,29 @@ impl QuakerApp {
                             .flex_none()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_1p5()
+                            .child(secondary_button(
+                                "stack-clone-btn",
+                                Some("icons/copy.svg"),
+                                "克隆".into(),
+                                !busy,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.clone_stack_action(sid_clone.clone(), cx);
+                                }),
+                            ))
+                            .child(secondary_button(
+                                "stack-export-btn",
+                                None,
+                                "导出 JSON".into(),
+                                true,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.open_stack_export_modal(sid_export.clone(), window, cx);
+                                }),
+                            ))
                             .child(secondary_button(
                                 "stack-edit-members",
                                 None,
-                                "编辑关联项目".into(),
+                                "编辑".into(),
                                 !busy,
                                 cx.listener(move |this, _, window, cx| {
                                     this.open_stack_editor(Some(sid_edit.clone()), window, cx);
@@ -1361,7 +1964,7 @@ impl QuakerApp {
                                 row.child(secondary_button(
                                     "stack-restart-all",
                                     Some("icons/refresh.svg"),
-                                    "一键重启".into(),
+                                    "重启".into(),
                                     !busy && enabled_count > 0,
                                     cx.listener(move |this, _, _, cx| {
                                         this.run_stack_action(sid_restart.clone(), "restart", cx);
@@ -1369,7 +1972,7 @@ impl QuakerApp {
                                 ))
                                 .child(danger_button(
                                     "stack-stop-all",
-                                    "一键停止".into(),
+                                    "逆序停止".into(),
                                     !busy,
                                     cx.listener(move |this, _, _, cx| {
                                         this.run_stack_action(sid_stop.clone(), "stop", cx);
@@ -1380,9 +1983,9 @@ impl QuakerApp {
                                 "stack-start-all",
                                 Some("icons/play.svg"),
                                 if busy {
-                                    "执行中…".into()
+                                    "编排中…".into()
                                 } else {
-                                    format!("一键启动 ({enabled_count})").into()
+                                    format!("一键启动编排 ({enabled_count})").into()
                                 },
                                 !busy && enabled_count > 0,
                                 cx.listener(move |this, _, _, cx| {
@@ -1391,172 +1994,12 @@ impl QuakerApp {
                             )),
                     ),
             )
-            .child(
-                // Scrollable Body: Card 1 (Members Matrix) + Card 2 (Env Vars)
-                div()
-                    .id("stack-overview-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_4()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(
-                        div()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(rgb(c.border))
-                            .bg(rgb(c.surface))
-                            .overflow_hidden()
-                            .child(
-                                section_card_header("icons/box.svg", "关联项目主体")
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded_full()
-                                                    .bg(rgb(c.background))
-                                                    .text_xs()
-                                                    .text_color(rgb(c.muted))
-                                                    .child(format!("{}", stack.items.len())),
-                                            )
-                                            .child(secondary_button(
-                                                "stack-card-edit-members",
-                                                Some("icons/plus.svg"),
-                                                "增减关联项目".into(),
-                                                !busy,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    this.open_stack_editor(
-                                                        Some(sid_edit_card.clone()),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }),
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .p_3()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .when(stack.items.is_empty(), |box_el| {
-                                        box_el.child(
-                                            div()
-                                                .p_4()
-                                                .text_center()
-                                                .text_xs()
-                                                .text_color(rgb(c.muted))
-                                                .child("尚未关联项目，点击「增减关联项目」选择已导入项目主体。"),
-                                        )
-                                    })
-                                    .children(stack.items.iter().enumerate().map(|(idx, item)| {
-                                        self.render_stack_member_row(
-                                            &stack,
-                                            idx,
-                                            item,
-                                            &active_stack_env_keys,
-                                            busy,
-                                            cx,
-                                        )
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(rgb(c.border))
-                            .bg(rgb(c.surface))
-                            .overflow_hidden()
-                            .child(
-                                section_card_header("icons/sliders.svg", "编排组环境变量覆盖")
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(secondary_button(
-                                                "stack-paste-env",
-                                                Some("icons/copy.svg"),
-                                                "批量粘贴 .env".into(),
-                                                !busy,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.paste_stack_env_from_clipboard(
-                                                        &sid_paste_env,
-                                                        cx,
-                                                    );
-                                                }),
-                                            ))
-                                            .child(secondary_button(
-                                                "stack-add-env",
-                                                Some("icons/plus.svg"),
-                                                "添加变量".into(),
-                                                !busy,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.add_stack_env_row(&sid_add_env, cx);
-                                                }),
-                                            ))
-                                            .child(save_button(
-                                                "stack-save-env",
-                                                env_dirty,
-                                                busy,
-                                                !busy,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.save_stack_env(sid_save_env.clone(), cx);
-                                                }),
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .p_3()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(c.muted))
-                                            .child("通过此编排组启动或重启项目时，已勾选的环境变量按 Key 覆盖项目与启动入口参数中的同名环境变量（对 Spring Boot 同步生效 SPRING_PROFILES_ACTIVE）。"),
-                                    )
-                                    .when(
-                                        draft.is_none_or(|d| d.rows.is_empty()),
-                                        |box_el| {
-                                            box_el.child(
-                                                div()
-                                                    .p_3()
-                                                    .rounded_md()
-                                                    .bg(rgb(c.background))
-                                                    .border_1()
-                                                    .border_color(rgb(c.border_subtle))
-                                                    .text_xs()
-                                                    .text_color(rgb(c.muted))
-                                                    .child("暂无编排组环境变量，点击「添加变量」或「批量粘贴 .env」添加。"),
-                                            )
-                                        },
-                                    )
-                                    .when_some(draft, |box_el, draft| {
-                                        box_el.children(draft.rows.iter().enumerate().map(
-                                            |(idx, row)| {
-                                                self.render_stack_env_row(
-                                                    &stack, idx, row, busy, cx,
-                                                )
-                                            },
-                                        ))
-                                    }),
-                            ),
-                    ),
-            )
+            .when_some(pipeline_strip, |col, strip| col.child(strip))
+            .child(sub_tabs)
+            .child(body_content)
     }
 
+    #[allow(dead_code)]
     fn render_stack_member_row(
         &self,
         stack: &Stack,
@@ -1603,38 +2046,22 @@ impl QuakerApp {
             })
             .unwrap_or_default();
 
-        let toggle_items: Vec<StackItemInput> = stack
-            .items
-            .iter()
-            .enumerate()
-            .map(|(i, it)| StackItemInput {
-                config_id: it.config_id.clone(),
-                enabled: if i == idx { !it.enabled } else { it.enabled },
-            })
-            .collect();
+        let toggle_items: Vec<StackItemInput> = {
+            let mut list = stack_to_item_inputs(stack);
+            if let Some(it) = list.get_mut(idx) {
+                it.enabled = !it.enabled;
+            }
+            list
+        };
         let sid_toggle = stack.id.clone();
 
         let move_up_items = (idx > 0).then(|| {
-            let mut next: Vec<StackItemInput> = stack
-                .items
-                .iter()
-                .map(|it| StackItemInput {
-                    config_id: it.config_id.clone(),
-                    enabled: it.enabled,
-                })
-                .collect();
+            let mut next = stack_to_item_inputs(stack);
             next.swap(idx - 1, idx);
             next
         });
         let move_down_items = (idx + 1 < stack.items.len()).then(|| {
-            let mut next: Vec<StackItemInput> = stack
-                .items
-                .iter()
-                .map(|it| StackItemInput {
-                    config_id: it.config_id.clone(),
-                    enabled: it.enabled,
-                })
-                .collect();
+            let mut next = stack_to_item_inputs(stack);
             next.swap(idx, idx + 1);
             next
         });
@@ -1647,21 +2074,12 @@ impl QuakerApp {
             let next_cid = project_targets[(cur_pos + 1) % project_targets.len()]
                 .0
                 .clone();
-            Some(
-                stack
-                    .items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, it)| StackItemInput {
-                        config_id: if i == idx {
-                            next_cid.clone()
-                        } else {
-                            it.config_id.clone()
-                        },
-                        enabled: it.enabled,
-                    })
-                    .collect::<Vec<_>>(),
-            )
+            let mut next = stack_to_item_inputs(stack);
+            if let Some(it) = next.get_mut(idx) {
+                it.config_id = next_cid;
+                it.probe = ReadinessProbe::default();
+            }
+            Some(next)
         } else {
             None
         };

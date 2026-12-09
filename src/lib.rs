@@ -8,11 +8,16 @@ mod maven;
 pub use maven::{BuildChange, BuildPreferences, BuildPreferencesView, KotlinMode, Runner};
 pub mod mcp;
 mod node;
+pub mod orchestration;
 pub mod platform;
 pub mod runtime;
 mod service;
 mod store;
-pub use store::{Stack, StackEnvVar, StackItem, StackItemInput};
+pub use orchestration::{OrchestrationNodeState, OrchestrationSnapshot, compute_layers};
+pub use store::{
+    ReadinessProbe, Stack, StackEdge, StackEnvVar, StackItem, StackItemInput,
+    effective_stack_member_env, resolve_env_interpolation,
+};
 
 use anyhow::{Context, Result, ensure};
 use platform::{UnixListener, UnixStream};
@@ -21,7 +26,7 @@ use serde_json::{Value, json};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::HashSet,
     fmt,
     fs::{self, File},
     io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write},
@@ -163,6 +168,10 @@ struct CreateStackParams {
     items: Vec<StackItemInput>,
     #[serde(default)]
     env: Vec<StackEnvVar>,
+    #[serde(default)]
+    failure_policy: Option<String>,
+    #[serde(default)]
+    edges: Option<Vec<StackEdge>>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -176,6 +185,17 @@ struct UpdateStackParams {
     items: Option<Vec<StackItemInput>>,
     #[serde(default)]
     env: Option<Vec<StackEnvVar>>,
+    #[serde(default)]
+    failure_policy: Option<String>,
+    #[serde(default)]
+    edges: Option<Vec<StackEdge>>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CloneStackParams {
+    stack_id: String,
+    #[serde(default)]
+    name: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -317,14 +337,15 @@ fn decode<T: serde::de::DeserializeOwned>(v: Value) -> Result<T> {
     Ok(serde_json::from_value(v).map_err(invalid)?)
 }
 
-struct Backend {
-    db: Store,
-    runs: PathBuf,
+pub(crate) struct Backend {
+    pub(crate) db: Store,
+    pub(crate) runs: PathBuf,
     pending_log_deletions: PathBuf,
     busy: Mutex<HashSet<String>>,
     cpu_history: Mutex<runtime::CpuHistory>,
     adapters: adapter::AdapterRegistry,
     env_mgr: env::EnvManager,
+    pub(crate) orchestration: orchestration::OrchestrationHub,
     // Taking the sender closes admission to new requests.
     restart_reply: RwLock<Option<mpsc::Sender<UnixStream>>>,
 }
@@ -348,7 +369,7 @@ impl Backend {
         })
     }
 
-    fn refresh(&self, id: &str) -> Result<Config> {
+    pub(crate) fn refresh(&self, id: &str) -> Result<Config> {
         self.refresh_observed(id).map(|(config, _)| config)
     }
 
@@ -439,13 +460,16 @@ impl Backend {
         let _workspace_guard = self.reserve(&workspace_key)?;
         let extra_env = stack
             .as_ref()
-            .map(|s| store::stack_env_to_map(&s.env))
+            .map(|s| store::effective_stack_member_env(s, id))
             .unwrap_or_default();
+        let env_fingerprint = stack
+            .as_ref()
+            .map(|_| store::stack_env_map_fingerprint(&extra_env));
         let run = self.db.create_run(
             id,
             stack.as_ref().map(|s| s.id.as_str()),
             stack.as_ref().map(|s| s.name.as_str()),
-            stack.as_ref().map(|s| s.env_fingerprint.as_str()),
+            env_fingerprint.as_deref(),
         )?;
         let dir = self.runs.join(&run.id);
         let prepared = (|| -> Result<_> {
@@ -495,58 +519,10 @@ impl Backend {
     }
 
     fn start_stack(&self, stack_id: &str, restart_running: bool) -> Result<StackActionReport> {
-        let stack = self.db.stack(stack_id)?;
-        let mut results: Vec<Option<StackActionItem>> = vec![None; stack.items.len()];
-        let mut buckets: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
-        for (idx, item) in stack.items.iter().enumerate() {
-            if !item.enabled {
-                results[idx] = Some(StackActionItem {
-                    config_id: item.config_id.clone(),
-                    action: "skipped".into(),
-                    run: None,
-                    error: None,
-                });
-                continue;
-            }
-            match self.db.config(&item.config_id) {
-                Ok(cfg) => {
-                    buckets
-                        .entry(cfg.root)
-                        .or_default()
-                        .push((idx, item.config_id.clone()));
-                }
-                Err(error) => {
-                    results[idx] = Some(StackActionItem {
-                        config_id: item.config_id.clone(),
-                        action: "failed".into(),
-                        run: None,
-                        error: Some(error.to_string()),
-                    });
-                }
-            }
-        }
-        let collected: Mutex<HashMap<usize, StackActionItem>> = Mutex::default();
-        std::thread::scope(|scope| {
-            for (_, bucket) in buckets {
-                let collected = &collected;
-                scope.spawn(move || {
-                    for (idx, config_id) in bucket {
-                        let outcome = self.start_stack_member(&config_id, stack_id, restart_running);
-                        collected.lock().unwrap().insert(idx, outcome);
-                    }
-                });
-            }
-        });
-        for (idx, item) in collected.into_inner().unwrap() {
-            results[idx] = Some(item);
-        }
-        Ok(StackActionReport {
-            stack_id: stack.id,
-            results: results.into_iter().flatten().collect(),
-        })
+        self.run_dag_start(stack_id, restart_running)
     }
 
-    fn start_stack_member(
+    pub(crate) fn start_stack_member(
         &self,
         config_id: &str,
         stack_id: &str,
@@ -599,58 +575,10 @@ impl Backend {
     }
 
     fn stop_stack(&self, stack_id: &str) -> Result<StackActionReport> {
-        let stack = self.db.stack(stack_id)?;
-        let collected: Mutex<HashMap<usize, StackActionItem>> = Mutex::default();
-        std::thread::scope(|scope| {
-            for (idx, item) in stack.items.iter().enumerate() {
-                let collected = &collected;
-                let config_id = item.config_id.clone();
-                scope.spawn(move || {
-                    let outcome = match self.view(&config_id) {
-                        Ok(cfg) => match cfg.current_run {
-                            Some(active) => match self.stop(&config_id, &active.id) {
-                                Ok(run) => StackActionItem {
-                                    config_id,
-                                    action: "stopped".into(),
-                                    run: Some(run),
-                                    error: None,
-                                },
-                                Err(error) => StackActionItem {
-                                    config_id,
-                                    action: "failed".into(),
-                                    run: None,
-                                    error: Some(error.to_string()),
-                                },
-                            },
-                            None => StackActionItem {
-                                config_id,
-                                action: "not_running".into(),
-                                run: None,
-                                error: None,
-                            },
-                        },
-                        Err(error) => StackActionItem {
-                            config_id,
-                            action: "failed".into(),
-                            run: None,
-                            error: Some(error.to_string()),
-                        },
-                    };
-                    collected.lock().unwrap().insert(idx, outcome);
-                });
-            }
-        });
-        let mut map = collected.into_inner().unwrap();
-        let results = (0..stack.items.len())
-            .filter_map(|idx| map.remove(&idx))
-            .collect();
-        Ok(StackActionReport {
-            stack_id: stack.id,
-            results,
-        })
+        self.run_dag_stop(stack_id)
     }
 
-    fn stop(&self, id: &str, expected: &str) -> Result<Run> {
+    pub(crate) fn stop(&self, id: &str, expected: &str) -> Result<Run> {
         let _guard = self.reserve(id)?;
         let cfg = self.refresh(id)?;
         let run = cfg
@@ -927,6 +855,8 @@ impl Backend {
                     &input.description,
                     &input.items,
                     &input.env,
+                    input.failure_policy.as_deref(),
+                    input.edges.as_deref(),
                 )?)
             }
             "update_stack" => {
@@ -937,7 +867,26 @@ impl Backend {
                     input.description.as_deref(),
                     input.items.as_deref(),
                     input.env.as_deref(),
+                    input.failure_policy.as_deref(),
+                    input.edges.as_deref(),
                 )?)
+            }
+            "clone_stack" => {
+                let input: CloneStackParams = decode(p)?;
+                json!(self.db.clone_stack(&input.stack_id, input.name.as_deref())?)
+            }
+            "export_stack" => {
+                let input: ByStack = decode(p)?;
+                let stack = self.db.stack(&input.stack_id)?;
+                orchestration::export_stack_blueprint(&stack)
+            }
+            "stack_orchestration_status" => {
+                let input: ByStack = decode(p)?;
+                json!(self.orchestration.status(&input.stack_id))
+            }
+            "cancel_stack_orchestration" => {
+                let input: ByStack = decode(p)?;
+                json!(self.orchestration.cancel(&input.stack_id))
             }
             "delete_stack" => {
                 let input: ByStack = decode(p)?;
@@ -1243,6 +1192,7 @@ pub fn run() -> Result<()> {
         cpu_history: Mutex::default(),
         adapters: adapter::AdapterRegistry::builtin(),
         env_mgr: env::EnvManager::default(),
+        orchestration: orchestration::OrchestrationHub::default(),
         restart_reply: RwLock::new(Some(restart_tx)),
     });
     if let Err(error) = backend.recover_log_deletions() {

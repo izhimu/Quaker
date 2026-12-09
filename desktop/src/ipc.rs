@@ -212,12 +212,16 @@ impl IpcError {
                     | "create_stack"
                     | "update_stack"
                     | "delete_stack"
+                    | "clone_stack"
+                    | "export_stack"
+                    | "stack_orchestration_status"
+                    | "cancel_stack_orchestration"
                     | "start_stack"
                     | "stop_stack"
                     | "restart_stack"
             ) && error.message == "未知方法"
             {
-                Some("当前后台版本不支持编排组功能。请使用新版 Quaker 重启后台后重试。")
+                Some("当前后台版本不支持编排蓝图功能。请使用新版 Quaker 重启后台后重试。")
             } else if method == "type_configure"
                 && params["args"].is_null()
                 && error.message == "invalid type: null, expected a sequence"
@@ -501,6 +505,8 @@ impl IpcClient {
         description: Option<String>,
         items: Option<Vec<StackItemInput>>,
         env: Option<Vec<StackEnvVar>>,
+        failure_policy: Option<String>,
+        edges: Option<Vec<quaker_backend::StackEdge>>,
     ) -> Result<Stack, IpcError> {
         let mut params = json!({ "stack_id": stack_id });
         if let Some(name) = name {
@@ -515,7 +521,43 @@ impl IpcClient {
         if let Some(env) = env {
             params["env"] = json!(env);
         }
+        if let Some(failure_policy) = failure_policy {
+            params["failure_policy"] = json!(failure_policy);
+        }
+        if let Some(edges) = edges {
+            params["edges"] = json!(edges);
+        }
         self.call("update_stack", params)
+    }
+
+    pub fn clone_stack(
+        &self,
+        stack_id: &str,
+        name: Option<String>,
+    ) -> Result<Stack, IpcError> {
+        let mut params = json!({ "stack_id": stack_id });
+        if let Some(name) = name {
+            params["name"] = json!(name);
+        }
+        self.call("clone_stack", params)
+    }
+
+    pub fn export_stack(&self, stack_id: &str) -> Result<Value, IpcError> {
+        self.call("export_stack", json!({ "stack_id": stack_id }))
+    }
+
+    pub fn stack_orchestration_status(
+        &self,
+        stack_id: &str,
+    ) -> Result<quaker_backend::OrchestrationSnapshot, IpcError> {
+        self.call("stack_orchestration_status", json!({ "stack_id": stack_id }))
+    }
+
+    pub fn cancel_stack_orchestration(
+        &self,
+        stack_id: &str,
+    ) -> Result<quaker_backend::OrchestrationSnapshot, IpcError> {
+        self.call("cancel_stack_orchestration", json!({ "stack_id": stack_id }))
     }
 
     pub fn delete_stack(&self, stack_id: &str) -> Result<(), IpcError> {

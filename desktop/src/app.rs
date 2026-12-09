@@ -5,6 +5,7 @@ mod run_history;
 mod runtime_dashboard;
 mod settings;
 mod stacks;
+mod stacks_blueprint;
 mod window_tray;
 
 use std::{
@@ -1221,6 +1222,8 @@ impl QuakerApp {
             || self.project_deletion.is_some()
             || self.stacks_ui.editor_modal.is_some()
             || self.stacks_ui.delete_modal.is_some()
+            || self.stacks_ui.node_config_modal.is_some()
+            || self.stacks_ui.export_modal.is_some()
             || self.close_prompt.is_some()
             || self.run_deletion.is_some()
         {
@@ -7802,6 +7805,15 @@ impl Render for QuakerApp {
                     } else if this.project_deletion.is_some() {
                         this.cancel_project_deletion(window, cx);
                         cx.stop_propagation();
+                    } else if this.stacks_ui.node_config_modal.is_some() {
+                        this.cancel_stack_node_modal(window, cx);
+                        cx.stop_propagation();
+                    } else if this.stacks_ui.export_modal.is_some() {
+                        this.cancel_stack_export_modal(window, cx);
+                        cx.stop_propagation();
+                    } else if this.stacks_ui.bp_wire_draft.take().is_some() {
+                        cx.notify();
+                        cx.stop_propagation();
                     } else if this.stacks_ui.delete_modal.is_some() {
                         this.cancel_stack_deletion(window, cx);
                         cx.stop_propagation();
@@ -7952,6 +7964,8 @@ impl Render for QuakerApp {
             .child(self.render_runtime_dashboard(cx))
             .child(self.render_stack_editor_modal(cx))
             .child(self.render_stack_delete_modal(cx))
+            .child(self.render_stack_node_modal(cx))
+            .child(self.render_stack_export_modal(cx))
             .child(self.render_project_deletion(cx))
             .child(self.render_run_deletion(cx))
             .child(self.render_close_prompt(cx))

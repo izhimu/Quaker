@@ -41,10 +41,23 @@
 | resolve_path | path: string，已存在的绝对路径 | 含 projects 与 groups 两个数组，各组包含完整成员 |
 | type_settings / type_configure | kind: maven、cargo 或 node；写入时另传 args: string[] 或 null | {kind, args, configured}，args 始终为数组，configured 表示是否有保存的类型覆盖 |
 | project_settings / project_configure | project_id: string；写入时另传 args: string[] 或 null | {project_id, args} |
-| stacks / stack | stack 传 stack_id: string | Stack 数组或单个 Stack（含关联入口 items、组级 env 与 env_fingerprint） |
-| create_stack / update_stack | name、description、items（{config_id, enabled}[]）、env（{key, value, enabled}[]）；update 另传 stack_id | 创建或更新后的 Stack |
-| delete_stack | stack_id: string | {stack_id}；仅删除逻辑编排组，不删除关联项目与源码 |
-| start_stack / restart_stack / stop_stack | stack_id: string | {stack_id, results: [{config_id, action, run?, error?}]}；不同工作区并发执行，同工作区按序串行 |
+| stacks / stack | stack 传 stack_id: string | Stack 数组或单个 Stack（含关联入口 items、依赖连线 edges、失败策略 failure_policy、组级 env 与 env_fingerprint） |
+| create_stack | name: string；description: string、items（StackItemInput[]）、env（{key, value, enabled}[]）、failure_policy: string、edges（{from_config_id, to_config_id}[]）均可省略 | 创建后的 Stack。failure_policy 取 abort、continue 或 rollback，缺省 abort |
+| update_stack | stack_id: string；name、description、items、env、failure_policy、edges 均可省略，省略的字段保持不变；只传 items 时会清理引用已移除成员的连线 | 更新后的 Stack |
+| clone_stack | stack_id: string，name: string（可省略，省略时使用「原名 (副本)」） | 复制出的新 Stack，含探针、节点环境变量、坐标、连线与失败策略 |
+| export_stack | stack_id: string | 蓝图 JSON：`{schema: "quaker.orchestration/v2-blueprint", id, name, description, failure_policy, env, nodes: [{config_id, project_name, target_name, kind, enabled, position: {x, y}, probe, env}], edges}` |
+| stack_orchestration_status | stack_id: string | OrchestrationSnapshot：`{stack_id, phase, message, total, completed, failed, nodes: [{config_id, status, detail, run_id?}]}`；该编排组没有执行记录时返回 phase 为 idle 的空快照 |
+| cancel_stack_orchestration | stack_id: string | 请求取消正在执行的编排并返回最新 OrchestrationSnapshot，phase 置为 cancelled |
+| delete_stack | stack_id: string | {stack_id}；仅删除逻辑编排组，不删除关联项目与源码；已有运行记录保留但不再关联编排组 |
+| start_stack / restart_stack / stop_stack | stack_id: string | {stack_id, results: [{config_id, action, run?, error?}]}；启动按 DAG 分层并发并等待就绪探针，停止按依赖逆序 |
+
+**StackItemInput** 包含 config_id、enabled（缺省 true）、probe、env、pos_x、pos_y。**probe** 为 `{kind, target, timeout_secs, delay_secs}`，kind 取 `started`（缺省）、`tcp`、`http`、`log`、`auto_port`，timeout_secs 缺省 30 并限制在 3–600，delay_secs 不超过 120。`tcp` 与 `http` 的 target 可写成 `:端口` 或纯端口，等价于 `127.0.0.1:端口`；`log` 的 target 作为正则匹配该运行最近 128 KiB 的标准输出与标准错误，正则无效时按子串匹配；`auto_port` 在运行看板中观察到该 run 持有监听端口即视为就绪。节点 env 与组级 env 结构相同。
+
+**依赖连线。** edges 中引用了非本编排组成员的连线会被忽略，自身依赖返回 INVALID「节点不能依赖自身」，重复连线去重，使用 Kahn 算法检测到环路时返回 INVALID「编排依赖存在循环，请断开环路后再保存」。环境变量的值支持 `${VAR}` 引用同组其他变量，最多解析 4 轮。
+
+**编排执行。** start_stack 与 restart_stack 按拓扑分层调度：前置节点就绪后才启动下游，同层并发。节点启动成功后进入探活，探针超时、进程提前退出或用户取消都会把该节点标记为 failed，并将其尚未启动的下游标记为 blocked。失败策略为 abort 时不再调度新节点，continue 时继续其余节点，rollback 时取消调度并按启动逆序停止本次新启动的节点。results 中的 action 取 started、already_running、failed、skipped、stopped、not_running；stop_stack 按依赖逆序停止，叶子节点先停。快照的 phase 取 idle、running、stopping、cancelled、rolled_back、failed、done，节点 status 取 waiting、skipped、starting、probing、ready、failed、blocked、rollback、stopped。
+
+**兼容性。** create_stack、update_stack 与 StackItemInput 均带 `deny_unknown_fields`，0.1.5 桌面端保存编排组时会发送 probe、env、pos_x、pos_y、failure_policy 与 edges，0.1.4 后台会直接拒绝，因此桌面端与后台必须同版本升级。0.1.5 后台对旧桌面端兼容：Stack 与 StackItem 的新字段均有默认值。
 
 早期 v1 后台的类型参数响应只有 kind 和 args。桌面端兼容这个格式。旧后台的空数组无法区分默认空值与显式空列表，恢复类型默认值需要支持 configured 字段的后台。
 
@@ -62,7 +75,7 @@
 
 Linux 使用 systemd 用户服务。macOS 使用当前用户的 launchd 作业，后台重启后仍可查询和停止；Windows 使用随后台持有的 Job Object，后台异常退出时系统一并终止其中的进程。Windows 与 macOS 看板按主进程及子进程采样 CPU、内存、I/O 和监听端口；整机物理磁盘和单实例网络字节数返回空值。
 
-Config 包含 id、project_id、kind、args_source、jvm_args_source、name、root、package、bin（均为字符串），args 和 jvm_args（字符串数组）及 current_run（Run 或 null）。Run 包含 id、config_id、status（building / starting / running / stopping / exited / failed / unknown）、detail（字符串）。current_run 仅在配置被占用时存在，历史可通过 runs 查询。构建失败时在历史中保留 run 及 build 输出。空列表显示真实空态。错误码包括 INVALID、NOT_FOUND、BUSY、STALE_RUN、BUILD_FAILED、SYSTEM、INTERNAL。
+Config 包含 id、project_id、kind、args_source、jvm_args_source、name、root、package、bin（均为字符串），args 和 jvm_args（字符串数组）及 current_run（Run 或 null）。Run 包含 id、config_id、status（building / starting / running / stopping / exited / failed / unknown）、detail（字符串），以及在通过编排组启动时出现的 stack_id、stack_name 和 env_fingerprint。current_run 仅在配置被占用时存在，历史可通过 runs 查询。构建失败时在历史中保留 run 及 build 输出。空列表显示真实空态。错误码包括 INVALID、NOT_FOUND、BUSY、STALE_RUN、BUILD_FAILED、SYSTEM、INTERNAL。
 
 运行看板的每条 instance 含 config_id、run_id、name、kind、status、pid 和 processes。后两项分别表示主进程 PID 和采样到的进程数。listeners 返回实例进程持有的 TCP 监听、UDP 绑定端点，字段为 protocol、address、port。listeners_complete 表示本轮扫描是否完整。
 
