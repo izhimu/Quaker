@@ -15,14 +15,14 @@ use quaker_backend::{
 use super::{
     QuakerApp, Tab, TabPrev, navigate_modal,
     stacks_blueprint::{
-        AggregatedLogLine, BlueprintDragState, BlueprintPanState, BlueprintWireDraft,
-        StackExportModal, StackNodeConfigModal, StackViewTab, stack_to_item_inputs,
+        BlueprintDragState, BlueprintPanState, BlueprintWireDraft, StackExportModal,
+        StackNodeConfigModal, StackViewTab, stack_to_item_inputs,
     },
 };
 use crate::{
     components::{
         danger_button, empty_state, icon_button, kind_badge, primary_button, save_button,
-        secondary_button, section_card_header, svg_icon,
+        secondary_button, section_card_header, segmented_bar, segmented_tab, svg_icon,
     },
     input::{InputChanged, TextInput},
     motion::{
@@ -89,8 +89,6 @@ pub(super) struct StacksUiState {
     pub(super) bp_pos_overrides: HashMap<String, HashMap<String, (f32, f32)>>,
     pub(super) node_config_modal: Option<StackNodeConfigModal>,
     pub(super) export_modal: Option<StackExportModal>,
-    pub(super) aggregated_logs: Vec<AggregatedLogLine>,
-    pub(super) log_filter_config_id: Option<String>,
 }
 
 impl Default for StacksUiState {
@@ -115,8 +113,6 @@ impl Default for StacksUiState {
             bp_pos_overrides: HashMap::new(),
             node_config_modal: None,
             export_modal: None,
-            aggregated_logs: Vec::new(),
-            log_filter_config_id: None,
         }
     }
 }
@@ -1310,84 +1306,58 @@ impl QuakerApp {
         let sid_restart = stack_id.clone();
         let sid_stop = stack_id.clone();
         let sid_cancel = stack_id.clone();
-        let sid_logs_tab = stack_id.clone();
         let sid_add_env = stack_id.clone();
         let sid_paste_env = stack_id.clone();
         let sid_save_env = stack_id.clone();
         let sid_empty_add = stack_id.clone();
 
-        // Build failure policy pill switcher
-        let policies = [
+        // Failure policy segmented_bar (uses Quaker's native sliding capsule + whitespace_nowrap)
+        let policies: [(&str, &'static str); 3] = [
             ("abort", "遇错中止"),
             ("continue", "继续分支"),
             ("rollback", "失败回滚"),
         ];
-        let mut policy_pills = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_1()
-            .py_0p5()
-            .rounded_md()
-            .bg(rgb(c.background))
-            .border_1()
-            .border_color(rgb(c.border_subtle));
-        for (code, label) in policies {
-            let active = stack.failure_policy == code;
-            let sid_p = stack_id.clone();
-            let code_owned = code.to_owned();
-            policy_pills = policy_pills.child(
-                div()
-                    .id(SharedString::from(format!("policy-pill-{code}")))
-                    .px_2()
-                    .py_0p5()
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .text_size(ui_length(11.0))
-                    .bg(if active {
-                        rgb(c.selection)
-                    } else {
-                        rgba(0x00000000).into()
-                    })
-                    .text_color(if active {
-                        rgb(c.white)
-                    } else {
-                        rgb(c.muted)
-                    })
-                    .child(label)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _w, cx| {
-                            if this.stacks_ui.busy_stacks.contains(&sid_p) {
-                                return;
-                            }
-                            this.save_stack_blueprint(
-                                sid_p.clone(),
-                                None,
-                                Some(code_owned.clone()),
-                                None,
-                                Some(format!("失败策略已切换为「{label}」")),
-                                cx,
-                            );
-                        }),
-                    ),
-            );
-        }
+        let policy_idx = policies
+            .iter()
+            .position(|(code, _)| *code == stack.failure_policy)
+            .unwrap_or(0);
+        let policy_tabs = policies
+            .iter()
+            .map(|&(code, label)| {
+                let sid_p = stack_id.clone();
+                let code_owned = code.to_owned();
+                segmented_tab(
+                    SharedString::from(format!("policy-pill-{code}")),
+                    label,
+                    stack.failure_policy == code,
+                    !busy,
+                    24.,
+                    cx.listener(move |this, _, _w, cx| {
+                        if this.stacks_ui.busy_stacks.contains(&sid_p) {
+                            return;
+                        }
+                        this.save_stack_blueprint(
+                            sid_p.clone(),
+                            None,
+                            Some(code_owned.clone()),
+                            None,
+                            Some(format!("失败策略已切换为「{label}」")),
+                            cx,
+                        );
+                    }),
+                )
+                .into_any_element()
+            })
+            .collect();
+        let policy_pills = segmented_bar("stack-policy-bar", policy_idx, c.background, policy_tabs);
 
-        // Build live pipeline strip when orchestration is active or recently finished with status
+        // Live pipeline strip derived from theme tokens via with_opacity
         let pipeline_strip = orch_snap.and_then(|snap| {
             if snap.phase == "idle" {
                 return None;
             }
             let is_live = matches!(snap.phase.as_str(), "running" | "stopping");
             let is_err = matches!(snap.phase.as_str(), "failed" | "cancelled" | "rolled_back");
-            let bg_hex = if is_err {
-                0x261C1E
-            } else if snap.phase == "done" {
-                0x1B251E
-            } else {
-                0x1C2029
-            };
             let accent_hex = if is_err {
                 c.danger
             } else if snap.phase == "done" {
@@ -1406,9 +1376,9 @@ impl QuakerApp {
                     .flex_none()
                     .px_4()
                     .py_2()
-                    .bg(rgb(bg_hex))
+                    .bg(with_opacity(accent_hex, 0.12))
                     .border_b_1()
-                    .border_color(with_opacity(accent_hex, 0.45))
+                    .border_color(with_opacity(accent_hex, 0.35))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1431,14 +1401,18 @@ impl QuakerApp {
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(c.text))
+                                    .whitespace_nowrap()
                                     .child(snap.message.clone()),
                             )
                             .child(
                                 div()
                                     .w(ui_length(140.))
                                     .h(px(6.0))
+                                    .flex_none()
                                     .rounded_full()
-                                    .bg(rgba(0xFFFFFF18))
+                                    .bg(rgb(c.background))
+                                    .border_1()
+                                    .border_color(rgb(c.border_subtle))
                                     .overflow_hidden()
                                     .child(
                                         div()
@@ -1451,6 +1425,7 @@ impl QuakerApp {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(c.muted))
+                                    .whitespace_nowrap()
                                     .child(format!(
                                         "{} / {} 完成{}",
                                         snap.completed,
@@ -1476,11 +1451,40 @@ impl QuakerApp {
             )
         });
 
-        // Build 3 Sub-Tabs bar
+        // 2 Sub-Tabs bar (编排蓝图 / 环境变量) using native segmented_bar
+        let view_tab_idx = usize::from(view_tab == StackViewTab::Env);
+        let view_tabs = vec![
+            segmented_tab(
+                "stack-subtab-blueprint",
+                "编排蓝图",
+                view_tab == StackViewTab::Blueprint,
+                true,
+                24.,
+                cx.listener(|this, _, _w, cx| {
+                    this.stacks_ui.view_tab = StackViewTab::Blueprint;
+                    cx.notify();
+                }),
+            )
+            .into_any_element(),
+            segmented_tab(
+                "stack-subtab-env",
+                "环境变量",
+                view_tab == StackViewTab::Env,
+                true,
+                24.,
+                cx.listener(|this, _, _w, cx| {
+                    this.stacks_ui.view_tab = StackViewTab::Env;
+                    cx.notify();
+                }),
+            )
+            .into_any_element(),
+        ];
+
         let sub_tabs = div()
+            .h(ui_length(40.))
             .flex_none()
             .px_4()
-            .bg(rgb(c.panel))
+            .bg(rgb(c.surface))
             .border_b_1()
             .border_color(rgb(c.border))
             .flex()
@@ -1489,121 +1493,41 @@ impl QuakerApp {
             .gap_3()
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap_2p5()
+                    .child(segmented_bar(
+                        "stack-view-tab-bar",
+                        view_tab_idx,
+                        c.background,
+                        view_tabs,
+                    ))
                     .child(
                         div()
-                            .id("stack-subtab-blueprint")
-                            .px_3()
-                            .py_2()
-                            .cursor_pointer()
-                            .border_b_2()
-                            .border_color(if view_tab == StackViewTab::Blueprint {
-                                rgb(c.accent)
-                            } else {
-                                rgba(0x00000000).into()
-                            })
                             .text_xs()
-                            .font_weight(if view_tab == StackViewTab::Blueprint {
-                                gpui::FontWeight::SEMIBOLD
-                            } else {
-                                gpui::FontWeight::NORMAL
-                            })
-                            .text_color(if view_tab == StackViewTab::Blueprint {
-                                rgb(c.white)
-                            } else {
-                                rgb(c.muted)
-                            })
+                            .text_color(rgb(c.subtle_text))
+                            .whitespace_nowrap()
                             .child(format!(
-                                "编排蓝图 ({} 节点 · {} 连线)",
+                                "{} 节点 · {} 依赖线 · {} 环境变量",
                                 stack.items.len(),
-                                stack.edges.len()
-                            ))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _w, cx| {
-                                    this.stacks_ui.view_tab = StackViewTab::Blueprint;
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("stack-subtab-env")
-                            .px_3()
-                            .py_2()
-                            .cursor_pointer()
-                            .border_b_2()
-                            .border_color(if view_tab == StackViewTab::Env {
-                                rgb(c.accent)
-                            } else {
-                                rgba(0x00000000).into()
-                            })
-                            .text_xs()
-                            .font_weight(if view_tab == StackViewTab::Env {
-                                gpui::FontWeight::SEMIBOLD
-                            } else {
-                                gpui::FontWeight::NORMAL
-                            })
-                            .text_color(if view_tab == StackViewTab::Env {
-                                rgb(c.white)
-                            } else {
-                                rgb(c.muted)
-                            })
-                            .child(format!("环境变量 ({})", stack.env.len()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _w, cx| {
-                                    this.stacks_ui.view_tab = StackViewTab::Env;
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("stack-subtab-logs")
-                            .px_3()
-                            .py_2()
-                            .cursor_pointer()
-                            .border_b_2()
-                            .border_color(if view_tab == StackViewTab::Logs {
-                                rgb(c.accent)
-                            } else {
-                                rgba(0x00000000).into()
-                            })
-                            .text_xs()
-                            .font_weight(if view_tab == StackViewTab::Logs {
-                                gpui::FontWeight::SEMIBOLD
-                            } else {
-                                gpui::FontWeight::NORMAL
-                            })
-                            .text_color(if view_tab == StackViewTab::Logs {
-                                rgb(c.white)
-                            } else {
-                                rgb(c.muted)
-                            })
-                            .child("聚合日志")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _w, cx| {
-                                    this.stacks_ui.view_tab = StackViewTab::Logs;
-                                    this.refresh_stack_aggregated_logs(sid_logs_tab.clone(), cx);
-                                    cx.notify();
-                                }),
-                            ),
+                                stack.edges.len(),
+                                stack.env.len()
+                            )),
                     ),
             )
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap_2()
                     .child(
                         div()
-                            .text_size(ui_length(11.0))
-                            .text_color(rgb(c.subtle_text))
-                            .child("失败策略:"),
+                            .text_xs()
+                            .text_color(rgb(c.muted))
+                            .whitespace_nowrap()
+                            .child("失败策略"),
                     )
                     .child(policy_pills),
             );
@@ -1776,24 +1700,25 @@ impl QuakerApp {
                                         div()
                                             .px_2p5()
                                             .py_1()
-                                            .rounded(px(5.0))
+                                            .rounded_sm()
                                             .bg(rgb(c.background))
                                             .border_1()
                                             .border_color(rgb(c.border_subtle))
                                             .flex()
                                             .items_center()
                                             .gap_1p5()
+                                            .font_family("monospace")
                                             .text_xs()
                                             .child(
                                                 div()
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(0x8AB4FF))
+                                                    .text_color(rgb(c.accent))
                                                     .child(k.clone()),
                                             )
                                             .child(div().text_color(rgb(c.subtle_text)).child("="))
                                             .child(
                                                 div()
-                                                    .text_color(rgb(0x9CE6A2))
+                                                    .text_color(rgb(c.success_bright))
                                                     .child(v.clone()),
                                             )
                                             .when(changed, |r| {
@@ -1808,14 +1733,6 @@ impl QuakerApp {
                             ),
                     )
                 })
-                .into_any_element(),
-            StackViewTab::Logs => div()
-                .flex_1()
-                .min_h_0()
-                .p_4()
-                .flex()
-                .flex_col()
-                .child(self.render_stack_aggregated_logs(&stack, cx))
                 .into_any_element(),
         };
 

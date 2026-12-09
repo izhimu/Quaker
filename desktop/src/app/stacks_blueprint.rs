@@ -14,16 +14,18 @@ use quaker_backend::{
 
 use super::{QuakerApp, Tab, TabPrev, navigate_modal, stacks::parse_dotenv_lines};
 use crate::{
-    components::{empty_state, icon_button, primary_button, secondary_button},
+    components::{
+        icon_button, kind_badge, primary_button, secondary_button, segmented_bar, segmented_tab,
+        svg_icon,
+    },
     input::TextInput,
-    ipc::LogStream,
-    theme::{is_active_status, palette, project_color, ui_length, with_opacity},
+    theme::{ThemePalette, is_active_status, palette, ui_length, with_opacity},
 };
 
-pub(super) const BP_NODE_W: f32 = 240.0;
-pub(super) const BP_NODE_H: f32 = 136.0;
-pub(super) const BP_ENTRY_W: f32 = 148.0;
-pub(super) const BP_ENTRY_H: f32 = 94.0;
+pub(super) const BP_NODE_W: f32 = 248.0;
+pub(super) const BP_NODE_H: f32 = 138.0;
+pub(super) const BP_ENTRY_W: f32 = 152.0;
+pub(super) const BP_ENTRY_H: f32 = 96.0;
 pub(super) const BP_ENTRY_X: f32 = 24.0;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -31,7 +33,6 @@ pub(super) enum StackViewTab {
     #[default]
     Blueprint,
     Env,
-    Logs,
 }
 
 #[derive(Clone, Debug)]
@@ -76,14 +77,6 @@ pub(super) struct StackExportModal {
     pub(super) json_text: String,
     pub(super) focus: FocusHandle,
     pub(super) previous_focus: Option<FocusHandle>,
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct AggregatedLogLine {
-    pub(super) config_id: String,
-    pub(super) service_name: String,
-    pub(super) stream: &'static str,
-    pub(super) text: String,
 }
 
 pub(super) fn stack_to_item_inputs(stack: &Stack) -> Vec<StackItemInput> {
@@ -135,16 +128,16 @@ pub(super) fn compute_node_positions(
         cols.entry(l).or_default().push(item);
     }
 
-    let col_gap = 308.0_f32;
-    let row_gap = 176.0_f32;
-    let start_x = 228.0_f32;
+    let col_gap = 316.0_f32;
+    let row_gap = 178.0_f32;
+    let start_x = 232.0_f32;
     let max_rows = cols.values().map(Vec::len).max().unwrap_or(1);
-    let center_y = (84.0 + (max_rows as f32 * row_gap) / 2.0).max(210.0);
+    let center_y = (88.0 + (max_rows as f32 * row_gap) / 2.0).max(210.0);
 
     let mut positions = HashMap::new();
     for (l, list) in &cols {
         let total_h = (list.len().saturating_sub(1) as f32) * row_gap;
-        let top_y = (center_y - total_h / 2.0 - BP_NODE_H / 2.0).max(68.0);
+        let top_y = (center_y - total_h / 2.0 - BP_NODE_H / 2.0).max(72.0);
         for (idx, item) in list.iter().enumerate() {
             let default_x = start_x + (*l as f32) * col_gap;
             let default_y = top_y + (idx as f32) * row_gap;
@@ -204,34 +197,25 @@ pub(super) fn probe_summary(probe: &ReadinessProbe) -> String {
 fn node_status_label(status: &str) -> &'static str {
     match status {
         "waiting" => "等待前置",
-        "starting" => "启动中…",
-        "probing" => "探活中…",
+        "starting" => "启动中",
+        "probing" => "探活中",
         "ready" => "已就绪",
         "failed" => "探活失败",
         "blocked" => "前置阻塞",
-        "rollback" => "逆序停止中",
+        "rollback" => "停止中",
         "skipped" => "已跳过",
         "running" => "运行中",
         _ => "未启动",
     }
 }
 
-fn node_status_hex(status: &str) -> u32 {
+fn node_status_hex(status: &str, p: &ThemePalette) -> u32 {
     match status {
-        "ready" | "running" => 0x5FAD65,
-        "starting" | "probing" => 0x4682F6,
-        "failed" => 0xDB5C5C,
-        "blocked" | "rollback" => 0xD08935,
-        _ => 0x6F737A,
-    }
-}
-
-fn kind_header_tint(kind: &str) -> Hsla {
-    match kind {
-        "maven" => with_opacity(0xD08935, 0.22),
-        "node" => with_opacity(0x5FAD65, 0.22),
-        "cargo" => with_opacity(0xDB5C5C, 0.20),
-        _ => with_opacity(0x3574F0, 0.20),
+        "ready" | "running" => p.success_bright,
+        "starting" | "probing" => p.accent,
+        "failed" => p.danger,
+        "blocked" | "rollback" => p.warning,
+        _ => p.subtle_text,
     }
 }
 
@@ -651,83 +635,7 @@ impl QuakerApp {
         }
     }
 
-    pub(super) fn refresh_stack_aggregated_logs(
-        &mut self,
-        stack_id: String,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let Some(stack) = self.stacks_ui.stacks.iter().find(|s| s.id == stack_id) else {
-            return;
-        };
-        let targets: Vec<(String, String, String)> = stack
-            .items
-            .iter()
-            .filter_map(|item| {
-                let run_id = self
-                    .configs
-                    .iter()
-                    .find(|c| c.id == item.config_id)
-                    .and_then(|c| c.current_run.as_ref())
-                    .map(|r| r.id.clone())
-                    .or_else(|| {
-                        self.stacks_ui
-                            .orchestration_snapshots
-                            .get(&stack_id)
-                            .and_then(|s| s.nodes.iter().find(|n| n.config_id == item.config_id))
-                            .and_then(|n| n.run_id.clone())
-                    })?;
-                let svc = if item.target_name.is_empty() || item.target_name == item.project_name {
-                    item.project_name.clone()
-                } else {
-                    format!("{}:{}", item.project_name, item.target_name)
-                };
-                Some((item.config_id.clone(), svc, run_id))
-            })
-            .collect();
-
-        let task = cx.background_executor().spawn(async move {
-            let mut lines = Vec::new();
-            for (config_id, svc, run_id) in targets {
-                for (stream, label) in [(LogStream::Stdout, "stdout"), (LogStream::Stderr, "stderr")]
-                {
-                    if let Ok(out) = client.logs(run_id.clone(), stream) {
-                        for line in out
-                            .text
-                            .lines()
-                            .rev()
-                            .take(45)
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                            .rev()
-                        {
-                            if !line.trim().is_empty() {
-                                lines.push(AggregatedLogLine {
-                                    config_id: config_id.clone(),
-                                    service_name: svc.clone(),
-                                    stream: label,
-                                    text: line.to_owned(),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            lines
-        });
-        cx.spawn(async move |this, cx| {
-            let lines = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.stacks_ui.aggregated_logs = lines;
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Renders the interactive GPUI Blueprint DAG canvas.
+    /// Renders the interactive GPUI Blueprint DAG canvas aligned with docs/ui-design.md.
     pub(super) fn render_stack_blueprint_canvas(
         &self,
         stack: &Stack,
@@ -786,11 +694,11 @@ impl QuakerApp {
                 let c2 = point(target_in.x - px(dx), target_in.y);
                 let st = self.node_live_status(&stack.id, item);
                 let color: Hsla = if st == "ready" {
-                    rgb(0x5FAD65).into()
+                    rgb(p.success_bright).into()
                 } else if entry_active || st == "starting" || st == "probing" {
-                    rgb(0x4682F6).into()
+                    rgb(p.accent).into()
                 } else {
-                    rgb(0x495062).into()
+                    with_opacity(p.subtle_text, 0.72)
                 };
                 wires_to_draw.push(WireDraw {
                     p0: entry_out,
@@ -838,17 +746,17 @@ impl QuakerApp {
                 .unwrap_or_default();
 
             let (color, dashed, width): (Hsla, bool, f32) = if to_st == "rollback" {
-                (rgb(0xD08935).into(), false, 2.8)
+                (rgb(p.warning).into(), false, 2.5)
             } else if from_st == "failed" {
-                (rgb(0xDB5C5C).into(), true, 2.5)
+                (rgb(p.danger).into(), true, 2.4)
             } else if from_st == "ready"
                 && (to_st == "ready" || to_st == "starting" || to_st == "probing")
             {
-                (rgb(0x5FAD65).into(), false, 2.6)
+                (rgb(p.success_bright).into(), false, 2.5)
             } else if from_st == "ready" {
-                (rgb(0x4682F6).into(), false, 2.4)
+                (rgb(p.accent).into(), false, 2.3)
             } else {
-                (rgb(0x5B6273).into(), false, 2.2)
+                (with_opacity(p.muted, 0.65), false, 2.1)
             };
 
             let mid = cubic_bezier_midpoint(p0, c1, c2, p3);
@@ -887,21 +795,21 @@ impl QuakerApp {
                 c1: point(p0.x + px(dx), p0.y),
                 c2: point(p3.x - px(dx), p3.y),
                 p3,
-                color: rgb(0x4682F6).into(),
+                color: rgb(p.accent).into(),
                 dashed: true,
-                width: 2.5,
+                width: 2.4,
             })
         });
 
         let pan_for_paint = pan;
+        let dot_color = with_opacity(p.muted, 0.22);
         let wire_canvas = canvas(
             move |bounds, _window, _cx| bounds,
             move |bounds, _, window, _cx| {
-                // Engineering dot grid
-                let step = 26.0_f32;
+                // Engineering dot grid (theme-adaptive)
+                let step = 24.0_f32;
                 let ox = ((pan_for_paint.0 % step) + step) % step;
                 let oy = ((pan_for_paint.1 % step) + step) % step;
-                let dot_color: Hsla = rgba(0xFFFFFF18).into();
                 let mut y = oy;
                 while y < f32::from(bounds.size.height) {
                     let mut x = ox;
@@ -937,8 +845,8 @@ impl QuakerApp {
                     }
                     let mut arrow = PathBuilder::fill();
                     arrow.move_to(p3);
-                    arrow.line_to(point(p3.x - px(8.0), p3.y - px(4.5)));
-                    arrow.line_to(point(p3.x - px(8.0), p3.y + px(4.5)));
+                    arrow.line_to(point(p3.x - px(7.5), p3.y - px(4.0)));
+                    arrow.line_to(point(p3.x - px(7.5), p3.y + px(4.0)));
                     arrow.close();
                     if let Ok(path) = arrow.build() {
                         window.paint_path(path, w.color);
@@ -964,10 +872,10 @@ impl QuakerApp {
             .flex_1()
             .min_h(ui_length(440.0))
             .overflow_hidden()
-            .bg(rgb(0x16181C))
+            .bg(rgb(p.console_bg))
             .border_1()
             .border_color(rgb(p.border))
-            .rounded_md()
+            .rounded_lg()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _w, cx| {
@@ -996,8 +904,8 @@ impl QuakerApp {
                     if dx.abs() > 2.0 || dy.abs() > 2.0 {
                         drag.moved = true;
                     }
-                    let nx = (drag.orig_x + dx).max(195.0);
-                    let ny = (drag.orig_y + dy).max(58.0);
+                    let nx = (drag.orig_x + dx).max(198.0);
+                    let ny = (drag.orig_y + dy).max(60.0);
                     this.stacks_ui
                         .bp_pos_overrides
                         .entry(drag.stack_id.clone())
@@ -1064,7 +972,7 @@ impl QuakerApp {
 
         board = board.child(origin_tracker).child(wire_canvas);
 
-        // Layer 1: Execution Layer Column Guides
+        // Layer 1: Auto-computed Execution Layer Column Guides
         for l in 0..=max_layer {
             let count = stack
                 .items
@@ -1074,37 +982,41 @@ impl QuakerApp {
             if count == 0 {
                 continue;
             }
-            let left = 214.0 + (l as f32) * 308.0 + pan.0;
+            let left = 218.0 + (l as f32) * 316.0 + pan.0;
             board = board.child(
                 div()
                     .absolute()
                     .left(px(left))
-                    .top(px(52.0 + pan.1))
-                    .bottom(px(18.0))
-                    .w(px(266.0))
+                    .top(px(56.0 + pan.1))
+                    .bottom(px(16.0))
+                    .w(px(276.0))
                     .rounded_lg()
                     .border_1()
-                    .border_color(rgba(0xFFFFFF12))
-                    .bg(rgba(0xFFFFFF04))
-                    .px_2p5()
-                    .py_1p5()
+                    .border_color(rgb(p.border_subtle))
+                    .bg(with_opacity(p.surface, 0.36))
+                    .px_3()
+                    .py_2()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_1p5()
-                            .text_size(ui_length(10.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(0x7A7F8A))
+                            .gap_2()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(p.subtle_text))
+                            .whitespace_nowrap()
                             .child(format!("执行层级 {}", l + 1))
                             .child(
                                 div()
                                     .px_1p5()
                                     .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgba(0xFFFFFF0B))
-                                    .text_size(ui_length(10.0))
+                                    .rounded_sm()
+                                    .bg(rgb(p.background))
+                                    .border_1()
+                                    .border_color(rgb(p.border_subtle))
+                                    .text_size(ui_length(10.5))
                                     .text_color(rgb(p.muted))
+                                    .whitespace_nowrap()
                                     .child(format!("{count} 节点并发")),
                             ),
                     ),
@@ -1124,18 +1036,15 @@ impl QuakerApp {
                         .w(px(18.0))
                         .h(px(18.0))
                         .rounded_full()
-                        .bg(rgb(0x272024))
+                        .bg(rgb(p.panel))
                         .border_1()
-                        .border_color(rgba(0xDB5C5C99))
-                        .hover(|s| s.bg(rgb(0xDB5C5C)).border_color(rgb(0xFFFFFF)))
+                        .border_color(with_opacity(p.danger, 0.65))
+                        .hover(move |s| s.bg(rgb(p.danger)).border_color(rgb(p.danger)))
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .text_size(ui_length(10.5))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(rgb(0xF6A2A2))
-                        .child("×")
+                        .child(svg_icon("icons/x.svg", 9., p.danger))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _e, _w, cx| {
@@ -1167,7 +1076,7 @@ impl QuakerApp {
             }
         }
 
-        // Layer 3: Entry Trigger Node ("▶ 编排入口")
+        // Layer 3: Entry Trigger Node ("编排入口")
         board = board.child(
             div()
                 .absolute()
@@ -1175,70 +1084,79 @@ impl QuakerApp {
                 .top(px(entry_y + pan.1))
                 .w(px(BP_ENTRY_W))
                 .rounded_lg()
-                .bg(rgb(0x1F2738))
+                .bg(rgb(p.surface))
                 .border_1()
                 .border_color(if entry_active {
-                    rgba(0x4682F6FF)
+                    rgb(p.accent).into()
                 } else {
-                    rgba(0x3574F088)
+                    with_opacity(p.accent, 0.5)
                 })
-                .shadow_md()
                 .child(
                     div()
-                        .px_2p5()
-                        .py_1p5()
+                        .px_3()
+                        .py_2()
                         .rounded_t_lg()
-                        .bg(rgba(0x3574F038))
+                        .bg(with_opacity(p.accent, 0.14))
                         .border_b_1()
-                        .border_color(rgba(0xFFFFFF12))
-                        .text_size(ui_length(12.0))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(rgb(0xFFFFFF))
-                        .child("▶ 编排入口"),
+                        .border_color(rgb(p.border_subtle))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(svg_icon("icons/play.svg", 12., p.accent))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.text))
+                                .whitespace_nowrap()
+                                .child("编排入口"),
+                        ),
                 )
                 .child(
                     div()
-                        .px_2p5()
+                        .px_3()
                         .py_2()
                         .flex()
                         .flex_col()
-                        .gap_1p5()
+                        .gap_2()
                         .child(
                             div()
-                                .text_size(ui_length(10.5))
+                                .text_size(ui_length(11.0))
                                 .text_color(rgb(p.muted))
+                                .whitespace_nowrap()
                                 .child("一键启动触发源"),
                         )
                         .child(
                             div()
-                                .pt_1()
+                                .pt_1p5()
                                 .border_t_1()
-                                .border_color(rgba(0xFFFFFF0E))
+                                .border_color(rgb(p.border_subtle))
                                 .flex()
                                 .items_center()
                                 .justify_end()
                                 .gap_1p5()
-                                .text_size(ui_length(10.5))
-                                .text_color(rgb(0x9BB8F8))
+                                .text_size(ui_length(11.0))
+                                .text_color(rgb(p.accent))
+                                .whitespace_nowrap()
                                 .child("触发")
                                 .child(
                                     div()
-                                        .w(px(11.0))
-                                        .h(px(11.0))
+                                        .w(px(10.0))
+                                        .h(px(10.0))
                                         .rounded_full()
-                                        .bg(rgb(0x3574F0))
+                                        .bg(rgb(p.accent))
                                         .border_2()
-                                        .border_color(rgb(0xA4C2FF)),
+                                        .border_color(with_opacity(p.accent, 0.45)),
                                 ),
                         ),
                 ),
         );
 
-        // Layer 4: Service Nodes
+        // Layer 4: Service Nodes (Flat hierarchy using SURFACE / PANEL / BORDER tokens)
         for (idx, item) in stack.items.iter().enumerate() {
-            let &(nx, ny) = positions.get(&item.config_id).unwrap_or(&(228.0, 96.0));
+            let &(nx, ny) = positions.get(&item.config_id).unwrap_or(&(232.0, 96.0));
             let live_st = self.node_live_status(&stack.id, item);
-            let st_hex = node_status_hex(&live_st);
+            let st_hex = node_status_hex(&live_st, &p);
             let in_cnt = stack
                 .edges
                 .iter()
@@ -1255,17 +1173,17 @@ impl QuakerApp {
             });
 
             let border_color: Hsla = if is_valid_drop {
-                rgb(0x4682F6).into()
+                rgb(p.accent).into()
             } else if live_st == "ready" {
-                rgb(0x5FAD65).into()
+                rgb(p.success_bright).into()
             } else if live_st == "failed" {
-                rgb(0xDB5C5C).into()
+                rgb(p.danger).into()
             } else if live_st == "starting" || live_st == "probing" {
-                rgb(0x4682F6).into()
+                rgb(p.accent).into()
             } else if live_st == "blocked" || live_st == "rollback" {
-                rgb(0xD08935).into()
+                rgb(p.warning).into()
             } else {
-                rgb(0x3E424C).into()
+                rgb(p.border).into()
             };
 
             let title = if item.target_name.is_empty() || item.target_name == item.project_name {
@@ -1294,10 +1212,9 @@ impl QuakerApp {
                 .top(px(ny + pan.1))
                 .w(px(BP_NODE_W))
                 .rounded_lg()
-                .bg(rgb(0x23262C))
+                .bg(rgb(p.surface))
                 .border_1()
                 .border_color(border_color)
-                .shadow_md()
                 .when(!item.enabled, |d| d.opacity(0.52));
 
             if is_wiring {
@@ -1314,12 +1231,12 @@ impl QuakerApp {
 
             let header = div()
                 .id(("bp-head", idx))
-                .px_2p5()
-                .py_1p5()
+                .px_3()
+                .py_2()
                 .rounded_t_lg()
-                .bg(kind_header_tint(&item.kind))
+                .bg(rgb(p.panel))
                 .border_b_1()
-                .border_color(rgba(0xFFFFFF10))
+                .border_color(rgb(p.border_subtle))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1350,11 +1267,18 @@ impl QuakerApp {
                         .gap_1p5()
                         .min_w_0()
                         .flex_1()
-                        .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(rgb(st_hex)))
                         .child(
                             div()
-                                .text_size(ui_length(12.0))
-                                .font_weight(gpui::FontWeight::BOLD)
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(rgb(st_hex)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(rgb(p.text))
                                 .truncate()
                                 .child(title),
@@ -1362,25 +1286,35 @@ impl QuakerApp {
                 )
                 .child(
                     div()
+                        .flex_none()
                         .flex()
                         .items_center()
                         .gap_1()
                         .child(
                             div()
                                 .id(("bp-toggle", idx))
-                                .px_1p5()
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(rgba(0x00000033))
-                                .hover(|s| s.bg(rgba(0xFFFFFF1A)))
-                                .cursor_pointer()
-                                .text_size(ui_length(10.5))
-                                .text_color(if item.enabled {
-                                    rgb(0x9CE6A2)
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .rounded_sm()
+                                .bg(if item.enabled {
+                                    with_opacity(p.accent, 0.16)
                                 } else {
-                                    rgb(p.subtle_text)
+                                    rgb(p.background).into()
                                 })
-                                .child(if item.enabled { "✓" } else { "○" })
+                                .border_1()
+                                .border_color(if item.enabled {
+                                    with_opacity(p.accent, 0.4)
+                                } else {
+                                    rgb(p.border_subtle).into()
+                                })
+                                .hover(move |s| s.bg(rgb(p.hover)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .when(item.enabled, |d| {
+                                    d.child(svg_icon("icons/check.svg", 10., p.accent))
+                                })
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _e, _w, cx| {
@@ -1416,15 +1350,18 @@ impl QuakerApp {
                         .child(
                             div()
                                 .id(("bp-cfg", idx))
-                                .px_1p5()
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(rgba(0x00000033))
-                                .hover(|s| s.bg(rgba(0xFFFFFF1A)))
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .rounded_sm()
+                                .bg(rgb(p.background))
+                                .border_1()
+                                .border_color(rgb(p.border_subtle))
+                                .hover(move |s| s.bg(rgb(p.hover)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .cursor_pointer()
-                                .text_size(ui_length(10.5))
-                                .text_color(rgb(p.muted))
-                                .child("⚙")
+                                .child(svg_icon("icons/sliders.svg", 11., p.muted))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _e, window, cx| {
@@ -1441,33 +1378,44 @@ impl QuakerApp {
                 );
 
             let body = div()
-                .px_2p5()
+                .px_3()
                 .py_2()
                 .flex()
                 .flex_col()
-                .gap_1p5()
+                .gap_2()
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap_1()
+                        .gap_1p5()
                         .child(
                             div()
-                                .text_size(ui_length(10.5))
-                                .text_color(rgb(p.muted))
-                                .truncate()
-                                .child(format!("{} · {}", item.project_name, item.kind)),
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(kind_badge(&item.kind))
+                                .child(
+                                    div()
+                                        .text_size(ui_length(11.0))
+                                        .text_color(rgb(p.muted))
+                                        .truncate()
+                                        .child(item.project_name.clone()),
+                                ),
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .px_1p5()
                                 .py(px(1.0))
                                 .rounded_full()
-                                .bg(with_opacity(st_hex, 0.18))
-                                .text_size(ui_length(10.0))
+                                .bg(with_opacity(st_hex, 0.16))
+                                .text_size(ui_length(10.5))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(rgb(st_hex))
+                                .whitespace_nowrap()
                                 .child(node_status_label(&live_st)),
                         ),
                 )
@@ -1475,21 +1423,22 @@ impl QuakerApp {
                     div()
                         .flex()
                         .items_center()
-                        .gap_1()
+                        .gap_1p5()
                         .flex_wrap()
                         .child(
                             div()
                                 .id(("bp-probe", idx))
                                 .px_1p5()
                                 .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(rgb(0x1B1D22))
+                                .rounded_sm()
+                                .bg(rgb(p.background))
                                 .border_1()
-                                .border_color(rgb(0x353841))
-                                .hover(|s| s.border_color(rgb(p.accent)))
+                                .border_color(rgb(p.border_subtle))
+                                .hover(move |s| s.border_color(rgb(p.accent)))
                                 .cursor_pointer()
-                                .text_size(ui_length(10.0))
-                                .text_color(rgb(0xC7CBD4))
+                                .text_size(ui_length(10.5))
+                                .text_color(rgb(p.muted))
+                                .whitespace_nowrap()
                                 .child(format!("探针: {}", probe_summary(&item.probe)))
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -1509,12 +1458,13 @@ impl QuakerApp {
                                 div()
                                     .px_1p5()
                                     .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgba(0x9B72F224))
+                                    .rounded_sm()
+                                    .bg(with_opacity(p.accent, 0.14))
                                     .border_1()
-                                    .border_color(rgba(0x9B72F258))
-                                    .text_size(ui_length(10.0))
-                                    .text_color(rgb(0xC9B2FF))
+                                    .border_color(with_opacity(p.accent, 0.32))
+                                    .text_size(ui_length(10.5))
+                                    .text_color(rgb(p.accent))
+                                    .whitespace_nowrap()
                                     .child(format!("ENV +{env_cnt}")),
                             )
                         }),
@@ -1523,11 +1473,11 @@ impl QuakerApp {
                     div()
                         .pt_1p5()
                         .border_t_1()
-                        .border_color(rgba(0xFFFFFF0D))
+                        .border_color(rgb(p.border_subtle))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .text_size(ui_length(10.0))
+                        .text_size(ui_length(10.5))
                         .text_color(rgb(p.subtle_text))
                         .child(
                             div()
@@ -1536,6 +1486,7 @@ impl QuakerApp {
                                 .items_center()
                                 .gap_1()
                                 .cursor_pointer()
+                                .whitespace_nowrap()
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _e, _w, cx| {
@@ -1547,21 +1498,21 @@ impl QuakerApp {
                                 )
                                 .child(
                                     div()
-                                        .w(px(12.0))
-                                        .h(px(12.0))
+                                        .w(px(11.0))
+                                        .h(px(11.0))
                                         .rounded_full()
                                         .bg(if in_cnt > 0 || is_valid_drop {
-                                            rgb(0x3574F0)
+                                            rgb(p.accent)
                                         } else {
-                                            rgb(0x1B1E24)
+                                            rgb(p.background)
                                         })
                                         .border_2()
                                         .border_color(if is_valid_drop {
-                                            rgb(0xFFFFFF)
+                                            rgb(p.white)
                                         } else if in_cnt > 0 {
-                                            rgb(0x9BB8F8)
+                                            rgb(p.accent)
                                         } else {
-                                            rgb(0x6E7585)
+                                            rgb(p.muted)
                                         }),
                                 )
                                 .child(if in_cnt > 0 {
@@ -1577,6 +1528,7 @@ impl QuakerApp {
                                 .items_center()
                                 .gap_1()
                                 .cursor_pointer()
+                                .whitespace_nowrap()
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, e: &MouseDownEvent, _w, cx| {
@@ -1602,26 +1554,26 @@ impl QuakerApp {
                                 .child("就绪输出")
                                 .child(
                                     div()
-                                        .w(px(12.0))
-                                        .h(px(12.0))
+                                        .w(px(11.0))
+                                        .h(px(11.0))
                                         .rounded_full()
                                         .bg(if live_st == "ready" {
-                                            rgb(0x5FAD65)
+                                            rgb(p.success_bright)
                                         } else if out_cnt > 0
                                             || wiring_from_id.as_deref()
                                                 == Some(item.config_id.as_str())
                                         {
-                                            rgb(0x3574F0)
+                                            rgb(p.accent)
                                         } else {
-                                            rgb(0x1B1E24)
+                                            rgb(p.background)
                                         })
                                         .border_2()
                                         .border_color(if live_st == "ready" {
-                                            rgb(0xA4E8AA)
+                                            rgb(p.success_bright)
                                         } else if out_cnt > 0 {
-                                            rgb(0x9BB8F8)
+                                            rgb(p.accent)
                                         } else {
-                                            rgb(0x6E7585)
+                                            rgb(p.muted)
                                         }),
                                 ),
                         ),
@@ -1636,22 +1588,23 @@ impl QuakerApp {
         let sid_members = stack.id.clone();
         let toolbar = div()
             .absolute()
-            .top_2p5()
-            .left_2p5()
-            .right_2p5()
+            .top_3()
+            .left_3()
+            .right_3()
             .flex()
             .items_center()
             .justify_between()
             .gap_2()
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap_1p5()
                     .px_2()
                     .py_1()
-                    .rounded_md()
-                    .bg(rgba(0x232529EA))
+                    .rounded_lg()
+                    .bg(rgb(p.panel))
                     .border_1()
                     .border_color(rgb(p.border))
                     .child(secondary_button(
@@ -1688,23 +1641,24 @@ impl QuakerApp {
                     .px_2p5()
                     .py_1()
                     .rounded_md()
-                    .bg(rgba(0x232529E6))
+                    .bg(rgb(p.panel))
                     .border_1()
                     .border_color(if is_wiring {
                         rgb(p.accent)
                     } else {
-                        rgb(p.border)
+                        rgb(p.border_subtle)
                     })
-                    .text_size(ui_length(11.0))
+                    .text_xs()
                     .text_color(if is_wiring {
-                        rgb(0x9CC0FF)
+                        rgb(p.accent)
                     } else {
                         rgb(p.muted)
                     })
+                    .whitespace_nowrap()
                     .child(if is_wiring {
-                        "连线模式：点击任意下游节点完成依赖连接（点击空白取消）"
+                        "连线模式：点击下游节点完成依赖连接（点击空白取消）"
                     } else {
-                        "拖拽节点标题移动 · 点击右侧 ● 连线到下游节点 · 点击连线 × 删除"
+                        "拖拽标题移动节点 · 点击右侧 ● 连线到下游 · 点击连线 × 删除"
                     }),
             );
 
@@ -1761,231 +1715,42 @@ impl QuakerApp {
         );
     }
 
-    pub(super) fn render_stack_aggregated_logs(
-        &self,
-        stack: &Stack,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let p = palette();
-        let sid = stack.id.clone();
-        let active_filter = self.stacks_ui.log_filter_config_id.clone();
-
-        let mut chips = div().flex().items_center().gap_1p5().flex_wrap().child(
-            div()
-                .id("log-filter-all")
-                .px_2p5()
-                .py_1()
-                .rounded_full()
-                .cursor_pointer()
-                .text_size(ui_length(11.0))
-                .border_1()
-                .border_color(if active_filter.is_none() {
-                    rgb(p.accent)
-                } else {
-                    rgb(p.border)
-                })
-                .bg(if active_filter.is_none() {
-                    rgb(p.selection)
-                } else {
-                    rgb(p.surface)
-                })
-                .text_color(if active_filter.is_none() {
-                    rgb(0xFFFFFF)
-                } else {
-                    rgb(p.muted)
-                })
-                .child("全部服务")
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _w, cx| {
-                        this.stacks_ui.log_filter_config_id = None;
-                        cx.notify();
-                    }),
-                ),
-        );
-
-        for (idx, item) in stack.items.iter().enumerate() {
-            let selected = active_filter.as_deref() == Some(item.config_id.as_str());
-            let cid = item.config_id.clone();
-            let label = if item.target_name.is_empty() || item.target_name == item.project_name {
-                item.project_name.clone()
-            } else {
-                item.target_name.clone()
-            };
-            chips = chips.child(
-                div()
-                    .id(("log-filter-item", idx))
-                    .px_2p5()
-                    .py_1()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .text_size(ui_length(11.0))
-                    .border_1()
-                    .border_color(if selected {
-                        rgb(p.accent)
-                    } else {
-                        rgb(p.border)
-                    })
-                    .bg(if selected {
-                        rgb(p.selection)
-                    } else {
-                        rgb(p.surface)
-                    })
-                    .text_color(if selected {
-                        rgb(0xFFFFFF)
-                    } else {
-                        rgb(p.muted)
-                    })
-                    .child(label)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _w, cx| {
-                            this.stacks_ui.log_filter_config_id = Some(cid.clone());
-                            cx.notify();
-                        }),
-                    ),
-            );
-        }
-
-        let filtered: Vec<&AggregatedLogLine> = self
-            .stacks_ui
-            .aggregated_logs
-            .iter()
-            .filter(|line| {
-                active_filter
-                    .as_deref()
-                    .is_none_or(|cid| line.config_id == cid)
-            })
-            .collect();
-
-        let mut console = div()
-            .id("stack-agg-log-console")
-            .flex_1()
-            .min_h(ui_length(360.0))
-            .overflow_y_scroll()
-            .bg(rgb(p.console_bg))
-            .border_1()
-            .border_color(rgb(p.border))
-            .rounded_md()
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_1();
-
-        if filtered.is_empty() {
-            console = console.child(empty_state(
-                "icons/terminal.svg",
-                "暂无聚合日志",
-                "启动编排组后点击右上角「刷新日志」，即可同屏查看所有服务的交错输出。",
-            ));
-        } else {
-            for line in filtered {
-                let svc_color = project_color(&line.service_name);
-                let text_color = if line.stream == "stderr" {
-                    rgb(0xF59B9B)
-                } else {
-                    rgb(p.text)
-                };
-                console = console.child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap_2()
-                        .text_size(ui_length(11.5))
-                        .child(
-                            div()
-                                .flex_none()
-                                .min_w(ui_length(130.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(svc_color))
-                                .child(format!("[{}]", line.service_name)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_color(text_color)
-                                .child(line.text.clone()),
-                        ),
-                );
-            }
-        }
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .gap_2p5()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(chips)
-                    .child(secondary_button(
-                        "stack-logs-refresh",
-                        Some("icons/refresh.svg"),
-                        "刷新日志".into(),
-                        true,
-                        cx.listener(move |this, _, _w, cx| {
-                            this.refresh_stack_aggregated_logs(sid.clone(), cx);
-                        }),
-                    )),
-            )
-            .child(console)
-    }
-
     pub(super) fn render_stack_node_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(modal) = self.stacks_ui.node_config_modal.as_ref() else {
             return div().into_any_element();
         };
         let p = palette();
-        let probe_options = [
-            ("started", "进程启动即就绪"),
-            ("tcp", "TCP 端口连通"),
-            ("http", "HTTP 健康检查"),
-            ("log", "日志正则匹配"),
-            ("auto_port", "自动监听端口"),
+        let probe_options: [(&str, &'static str); 5] = [
+            ("started", "拉起即就绪"),
+            ("tcp", "TCP 端口"),
+            ("http", "HTTP 探活"),
+            ("log", "日志匹配"),
+            ("auto_port", "自动端口"),
         ];
-
-        let mut kind_row = div().flex().items_center().gap_1p5().flex_wrap();
-        for (kind, label) in probe_options {
-            let active = modal.probe_kind == kind;
-            let k_owned = kind.to_owned();
-            kind_row = kind_row.child(
-                div()
-                    .id(SharedString::from(format!("probe-kind-{kind}")))
-                    .px_2p5()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(if active { rgb(p.accent) } else { rgb(p.border) })
-                    .bg(if active {
-                        rgb(p.selection)
-                    } else {
-                        rgb(p.surface)
-                    })
-                    .text_size(ui_length(11.5))
-                    .text_color(if active {
-                        rgb(0xFFFFFF)
-                    } else {
-                        rgb(p.text)
-                    })
-                    .child(label)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _w, cx| {
-                            if let Some(m) = this.stacks_ui.node_config_modal.as_mut() {
-                                m.probe_kind = k_owned.clone();
-                                cx.notify();
-                            }
-                        }),
-                    ),
-            );
-        }
+        let selected_probe_idx = probe_options
+            .iter()
+            .position(|(k, _)| *k == modal.probe_kind)
+            .unwrap_or(0);
+        let probe_tabs = probe_options
+            .iter()
+            .map(|&(kind, label)| {
+                let k_owned = kind.to_owned();
+                segmented_tab(
+                    SharedString::from(format!("probe-kind-{kind}")),
+                    label,
+                    modal.probe_kind == kind,
+                    true,
+                    26.,
+                    cx.listener(move |this, _, _w, cx| {
+                        if let Some(m) = this.stacks_ui.node_config_modal.as_mut() {
+                            m.probe_kind = k_owned.clone();
+                            cx.notify();
+                        }
+                    }),
+                )
+                .into_any_element()
+            })
+            .collect();
 
         let focus_tab = modal.focus.clone();
         let focus_tab_prev = modal.focus.clone();
@@ -1993,14 +1758,21 @@ impl QuakerApp {
             .id("stack-node-modal-backdrop")
             .track_focus(&modal.focus)
             .key_context("Modal")
-            .on_action(cx.listener(move |_, _: &Tab, w, cx| navigate_modal(&focus_tab, w, cx, false)))
-            .on_action(cx.listener(move |_, _: &TabPrev, w, cx| navigate_modal(&focus_tab_prev, w, cx, true)))
+            .on_action(
+                cx.listener(move |_, _: &Tab, w, cx| navigate_modal(&focus_tab, w, cx, false)),
+            )
+            .on_action(
+                cx.listener(move |_, _: &TabPrev, w, cx| {
+                    navigate_modal(&focus_tab_prev, w, cx, true)
+                }),
+            )
             .absolute()
             .inset_0()
             .bg(rgba(0x00000088))
             .flex()
             .items_center()
             .justify_center()
+            .p_5()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, w, cx| {
@@ -2009,17 +1781,19 @@ impl QuakerApp {
             )
             .child(
                 div()
-                    .w(ui_length(540.0))
+                    .w(ui_length(560.0))
+                    .max_w_full()
                     .bg(rgb(p.panel))
                     .border_1()
                     .border_color(rgb(p.border))
-                    .rounded_lg()
+                    .rounded_xl()
                     .shadow_lg()
+                    .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
+                            .h(ui_length(52.0))
                             .px_4()
-                            .py_3()
                             .border_b_1()
                             .border_color(rgb(p.border))
                             .flex()
@@ -2027,10 +1801,29 @@ impl QuakerApp {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(ui_length(14.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(p.text))
-                                    .child(format!("节点编排配置 — {}", modal.node_title)),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(
+                                        div()
+                                            .w(ui_length(26.0))
+                                            .h(ui_length(26.0))
+                                            .rounded_md()
+                                            .bg(with_opacity(p.accent, 0.16))
+                                            .border_1()
+                                            .border_color(with_opacity(p.accent, 0.34))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(svg_icon("icons/sliders.svg", 13., p.accent)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(p.text))
+                                            .child(format!("节点编排配置 — {}", modal.node_title)),
+                                    ),
                             )
                             .child(icon_button(
                                 "close-node-modal",
@@ -2045,9 +1838,10 @@ impl QuakerApp {
                     .child(
                         div()
                             .p_4()
+                            .bg(rgb(p.background))
                             .flex()
                             .flex_col()
-                            .gap_3()
+                            .gap_3p5()
                             .child(
                                 div()
                                     .flex()
@@ -2055,11 +1849,16 @@ impl QuakerApp {
                                     .gap_1p5()
                                     .child(
                                         div()
-                                            .text_size(ui_length(11.5))
+                                            .text_xs()
                                             .text_color(rgb(p.muted))
-                                            .child("就绪探针类型（前置节点通过探活后才触发下游）"),
+                                            .child("就绪探针类型（前置节点通过探活后自动放行下游）"),
                                     )
-                                    .child(kind_row),
+                                    .child(segmented_bar(
+                                        "node-probe-kind-bar",
+                                        selected_probe_idx,
+                                        p.surface,
+                                        probe_tabs,
+                                    )),
                             )
                             .when(
                                 matches!(modal.probe_kind.as_str(), "tcp" | "http" | "log"),
@@ -2071,7 +1870,7 @@ impl QuakerApp {
                                             .gap_1()
                                             .child(
                                                 div()
-                                                    .text_size(ui_length(11.5))
+                                                    .text_xs()
                                                     .text_color(rgb(p.muted))
                                                     .child(match modal.probe_kind.as_str() {
                                                         "tcp" => "TCP 目标（如 :8080 或 127.0.0.1:8080）",
@@ -2096,7 +1895,7 @@ impl QuakerApp {
                                             .gap_1()
                                             .child(
                                                 div()
-                                                    .text_size(ui_length(11.5))
+                                                    .text_xs()
                                                     .text_color(rgb(p.muted))
                                                     .child("探活超时（秒）"),
                                             )
@@ -2110,7 +1909,7 @@ impl QuakerApp {
                                             .gap_1()
                                             .child(
                                                 div()
-                                                    .text_size(ui_length(11.5))
+                                                    .text_xs()
                                                     .text_color(rgb(p.muted))
                                                     .child("启动后延时（秒）"),
                                             )
@@ -2124,7 +1923,7 @@ impl QuakerApp {
                                     .gap_1()
                                     .child(
                                         div()
-                                            .text_size(ui_length(11.5))
+                                            .text_xs()
                                             .text_color(rgb(p.muted))
                                             .child("节点专属环境变量覆盖（KEY=VALUE，多个用分号 ; 分隔，支持 ${VAR}）"),
                                     )
@@ -2181,6 +1980,7 @@ impl QuakerApp {
             .flex()
             .items_center()
             .justify_center()
+            .p_5()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, w, cx| {
@@ -2190,19 +1990,21 @@ impl QuakerApp {
             .child(
                 div()
                     .w(ui_length(600.0))
+                    .max_w_full()
                     .max_h(ui_length(560.0))
                     .bg(rgb(p.panel))
                     .border_1()
                     .border_color(rgb(p.border))
-                    .rounded_lg()
+                    .rounded_xl()
                     .shadow_lg()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
+                            .h(ui_length(52.0))
                             .px_4()
-                            .py_3()
                             .border_b_1()
                             .border_color(rgb(p.border))
                             .flex()
@@ -2210,10 +2012,29 @@ impl QuakerApp {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(ui_length(14.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(p.text))
-                                    .child(format!("导出蓝图 JSON — {}", modal.stack_name)),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(
+                                        div()
+                                            .w(ui_length(26.0))
+                                            .h(ui_length(26.0))
+                                            .rounded_md()
+                                            .bg(with_opacity(p.accent, 0.16))
+                                            .border_1()
+                                            .border_color(with_opacity(p.accent, 0.34))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(svg_icon("icons/layers.svg", 13., p.accent)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(p.text))
+                                            .child(format!("导出蓝图 JSON — {}", modal.stack_name)),
+                                    ),
                             )
                             .child(icon_button(
                                 "close-export-modal",
@@ -2237,9 +2058,10 @@ impl QuakerApp {
                             .rounded_md()
                             .bg(rgb(p.console_bg))
                             .border_1()
-                            .border_color(rgb(p.border))
-                            .text_size(ui_length(11.5))
-                            .text_color(rgb(0xC7D4F0))
+                            .border_color(rgb(p.border_subtle))
+                            .font_family("monospace")
+                            .text_xs()
+                            .text_color(rgb(p.text))
                             .child(modal.json_text.clone()),
                     )
                     .child(
@@ -2254,7 +2076,7 @@ impl QuakerApp {
                             .gap_2()
                             .child(secondary_button(
                                 "copy-export-json",
-                                None,
+                                Some("icons/copy.svg"),
                                 "复制 JSON".into(),
                                 true,
                                 cx.listener(move |this, _, _w, cx| {
