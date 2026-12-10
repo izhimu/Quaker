@@ -4202,7 +4202,7 @@ dependencies = [
 
 [[package]]
 name = "quaker-backend"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "command-group",
@@ -4233,7 +4233,7 @@ dependencies = [
 
 [[package]]
 name = "quaker-desktop"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "flate2",

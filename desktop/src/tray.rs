@@ -1,6 +1,9 @@
-use std::sync::{
-    LazyLock,
-    mpsc::{self, Receiver, Sender},
+use std::{
+    sync::{
+        LazyLock,
+        mpsc::{self, Receiver, Sender},
+    },
+    time::Duration,
 };
 
 use image::{ImageFormat, imageops::FilterType};
@@ -49,8 +52,17 @@ impl Session {
         Ok(Self { handle, actions })
     }
 
-    pub fn wait(self) -> Action {
-        self.actions.recv().unwrap_or(Action::OpenWindow)
+    pub fn wait(self, requests: &crate::instance::Requests) -> Action {
+        loop {
+            if requests.take() {
+                return Action::OpenWindow;
+            }
+            match self.actions.recv_timeout(Duration::from_millis(100)) {
+                Ok(action) => return action,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Action::OpenWindow,
+            }
+        }
     }
 }
 

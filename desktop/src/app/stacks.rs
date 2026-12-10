@@ -1286,6 +1286,7 @@ impl QuakerApp {
         let stack_id = stack.id.clone();
         let enabled_count = stack.items.iter().filter(|i| i.enabled).count();
         let active_count = self.stack_active_count(&stack);
+        let all_active = enabled_count > 0 && active_count >= enabled_count;
         let busy = self.stacks_ui.busy_stacks.contains(&stack_id);
         let draft = self.stacks_ui.env_drafts.get(&stack_id);
         let env_dirty = draft.is_some_and(|d| d.dirty);
@@ -1896,19 +1897,27 @@ impl QuakerApp {
                                     }),
                                 ))
                             })
-                            .child(primary_button(
-                                "stack-start-all",
-                                Some("icons/play.svg"),
-                                if busy {
-                                    "编排中…".into()
-                                } else {
-                                    format!("一键启动编排 ({enabled_count})").into()
-                                },
-                                !busy && enabled_count > 0,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.run_stack_action(sid_start.clone(), "start", cx);
-                                }),
-                            )),
+                            .when(!all_active, |row| {
+                                row.child(primary_button(
+                                    "stack-start-all",
+                                    Some("icons/play.svg"),
+                                    if busy {
+                                        "编排中…".into()
+                                    } else if active_count > 0 {
+                                        format!(
+                                            "启动剩余 ({})",
+                                            enabled_count.saturating_sub(active_count)
+                                        )
+                                        .into()
+                                    } else {
+                                        format!("一键启动编排 ({enabled_count})").into()
+                                    },
+                                    !busy && enabled_count > 0,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.run_stack_action(sid_start.clone(), "start", cx);
+                                    }),
+                                ))
+                            }),
                     ),
             )
             .when_some(pipeline_strip, |col, strip| col.child(strip))

@@ -3,6 +3,8 @@ mod components;
 #[cfg(target_os = "linux")]
 mod desktop_entry;
 mod input;
+#[cfg(target_os = "linux")]
+mod instance;
 mod ipc;
 mod motion;
 mod state;
@@ -13,7 +15,10 @@ mod update;
 
 use std::borrow::Cow;
 #[cfg(target_os = "linux")]
-use std::sync::mpsc::{self, Sender};
+use std::{
+    sync::mpsc::{self, Sender},
+    time::Duration,
+};
 
 use gpui::{
     App, AppContext, Application, AssetSource, Bounds, KeyBinding, SharedString, TitlebarOptions,
@@ -147,20 +152,28 @@ fn main() {
     #[cfg(not(target_os = "linux"))]
     run_window();
     #[cfg(target_os = "linux")]
-    linux_window_loop();
+    match instance::acquire() {
+        Ok(Some(instance)) => linux_window_loop(instance),
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("Quaker: {error:#}");
+            std::process::exit(1);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn linux_window_loop() {
+fn linux_window_loop(instance: instance::Instance) {
+    let requests = instance.requests();
     let (minimize, minimized) = mpsc::channel::<app::MinimizedWindow>();
     let mut resume = None;
     loop {
-        run_window(minimize.clone(), resume);
+        run_window(minimize.clone(), resume, requests.clone());
         // GPUI 0.2.2 stops its Linux window loop when the last window closes.
         let Ok(hidden) = minimized.try_recv() else {
             break;
         };
-        match hidden.session.wait() {
+        match hidden.session.wait(&requests) {
             tray::Action::OpenWindow => resume = Some(hidden.resume),
             tray::Action::Quit => break,
         }
@@ -170,6 +183,7 @@ fn linux_window_loop() {
 fn run_window(
     #[cfg(target_os = "linux")] minimize: Sender<app::MinimizedWindow>,
     #[cfg(target_os = "linux")] resume: Option<app::WindowResume>,
+    #[cfg(target_os = "linux")] requests: instance::Requests,
 ) {
     Application::new().with_assets(Assets).run(move |cx: &mut App| {
         cx.bind_keys([
@@ -200,7 +214,7 @@ fn run_window(
         let bounds = resume.as_ref().map(|state| state.bounds).unwrap_or_else(centered);
         #[cfg(not(target_os = "linux"))]
         let bounds = centered();
-        cx.open_window(
+        let _window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(bounds),
                 window_min_size: Some(size(px(960.), px(640.))),
@@ -223,6 +237,21 @@ fn run_window(
             }),
         )
         .unwrap();
+        #[cfg(target_os = "linux")]
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                if !requests.take() {
+                    continue;
+                }
+                let _ = cx.update(|cx| {
+                    _window.update(cx, |_, window, _| window.activate_window())
+                });
+            }
+        })
+        .detach();
         cx.activate(true);
     });
 }

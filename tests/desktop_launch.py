@@ -61,23 +61,24 @@ def main(binary):
                                     capture_output=True, text=True)
             return result.stdout.splitlines()
 
-        # Simultaneous cold starts must converge before either window sends data.
+        # Simultaneous cold starts must converge on one GUI and one daemon.
         first, second = launch(), launch()
         pid = wait_for(peer)
+        second.wait(timeout=5)
+        assert second.returncode == 0
         pidfd = os.pidfd_open(pid)
         cleanup.callback(os.close, pidfd)
         cleanup.callback(signal.pidfd_send_signal, pidfd, signal.SIGTERM)
-        wait_for(lambda: len(windows()) == 2)
+        wait_for(lambda: len(windows()) == 1)
         assert peer() == pid
-        for window in (first, second):
-            window.terminate()
-            window.wait(timeout=5)
+        first.terminate()
+        first.wait(timeout=5)
         assert peer() == pid
         launch()
         wait_for(lambda: len(windows()) == 1)
         assert peer() == pid
         assert (runtime / "quaker/daemon.log").read_text().count("Quaker IPC v1:") == 1
-        print("OK: two cold launches, GUI exit and warm reopen shared one packaged daemon")
+        print("OK: repeated launches reused one GUI and packaged daemon across GUI exit and warm reopen")
 
 
 if __name__ == "__main__":
