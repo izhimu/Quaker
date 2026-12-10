@@ -894,6 +894,10 @@
       border-bottom: 1px solid var(--rule-strong);
     }
 
+    .bento-row-2.bento-row-mid {
+      border-bottom: 1px solid var(--rule);
+    }
+
     /* ---------- Section 03: AI Control Plane ---------- */
     .ai-deck {
       display: grid;
@@ -1513,7 +1517,7 @@
         </a>
         <div class="spec-strip">
           <span class="status-dot" aria-hidden="true"></span>
-          <span>v0.1.4 · RUST + GPUI · SINGLE-BINARY DESKTOP + CLI + DAEMON</span>
+          <span>v0.1.5 · RUST + GPUI · SINGLE-BINARY DESKTOP + CLI + DAEMON</span>
         </div>
       </div>
       <nav class="nav-rail" aria-label="主导航">
@@ -1549,10 +1553,10 @@
         <div class="masthead-right">
           <div class="masthead-copy">
             <p>
-              <strong>Quaker</strong> 使用 <strong>Rust 与 GPUI</strong> 原生打造，将分散在不同代码仓库的前后端服务按项目组集中管理。一次导入即可编译、启停、查看 <code>build / stdout / stderr</code> 分流日志与端口监控，并通过同一单文件 CLI 与 <strong>Agent Skill</strong> 让 AI 助手直接协同排查本地服务。
+              <strong>Quaker</strong> 使用 <strong>Rust 与 GPUI</strong> 原生打造，将分散在不同代码仓库的前后端服务按项目组与 <strong>DAG 编排组</strong> 集中管理。一次导入即可编译、按就绪探针顺序启停、查看 <code>build / stdout / stderr</code> 分流日志与端口监控，并通过同一单文件 CLI 与 <strong>Agent Skill</strong> 让 AI 助手直接协同排查本地服务。
             </p>
             <div class="action-strip">
-              <a class="btn btn-ink" href="#download">下载最新版 v0.1.4</a>
+              <a class="btn btn-ink" href="#download">下载最新版 v0.1.5</a>
               <a class="btn btn-outline" href="#ai">查看 AI CLI 接入</a>
               <a class="btn btn-outline" href="#sponsor">赞助支持</a>
             </div>
@@ -1583,7 +1587,7 @@
       <section id="stage" class="stage-section" aria-label="Quaker 桌面实拍交互展台">
         <div class="stage-grid">
           <div class="stage-rail">
-            <div class="rail-header">01 // v0.1.4 真实桌面界面</div>
+            <div class="rail-header">01 // v0.1.5 真实桌面界面</div>
 
             <div class="stage-rail-list" role="tablist" aria-label="界面视图切换" aria-orientation="vertical">
               <button class="stage-tab" id="tab-workspace" type="button" role="tab" aria-selected="true" tabindex="0" data-stage="workspace">
@@ -1722,6 +1726,46 @@
           </article>
         </div>
 
+        <div class="bento-row-2 bento-row-mid">
+          <article class="bento-cell">
+            <div class="cell-eyebrow">DAG Orchestration · v0.1.5 新增</div>
+            <h3>可视化编排组与 DAG 蓝图画布</h3>
+            <p>将多个服务的启动入口组织成可视化蓝图画布，拖拽节点调整坐标，点击右侧圆点连线到下游节点并自动拦截成环（「会产生循环依赖」）与重复连线；支持「一键自动布局」、复制编排组以及导出 <code>quaker.orchestration/v2-blueprint</code> JSON。</p>
+
+            <div class="daemon-list">
+              <div class="daemon-row">
+                <strong>分层启动</strong>
+                <span>按 DAG 拓扑层级并发拉起，前置节点通过就绪探针后才触发下游节点</span>
+              </div>
+              <div class="daemon-row">
+                <strong>逆序停止</strong>
+                <span>停止时按依赖逆序逐层关闭，叶子节点先停，支持查询阶段与随时取消</span>
+              </div>
+            </div>
+          </article>
+
+          <article class="bento-cell">
+            <div class="cell-eyebrow">Probes, Policies &amp; Env · v0.1.5 新增</div>
+            <h3>就绪探针、失败策略与 ${VAR} 环境变量</h3>
+            <p>每个编排节点可独立配置就绪探针与超时/延迟，探针未通过或进程提前退出时立即标记节点失败并阻塞下游。</p>
+
+            <div class="daemon-list">
+              <div class="daemon-row">
+                <strong>5 种探针</strong>
+                <span><code>started</code> · <code>tcp</code> · <code>http</code> · <code>log</code>（正则/关键字） · <code>auto_port</code></span>
+              </div>
+              <div class="daemon-row">
+                <strong>失败策略</strong>
+                <span><code>abort</code> 遇错中止 · <code>continue</code> 继续分支 · <code>rollback</code> 逆序回滚</span>
+              </div>
+              <div class="daemon-row">
+                <strong>环境插值</strong>
+                <span>支持 <code>${VAR}</code> 跨变量引用（最多 4 轮），按 <code>类型 → 项目 → 入口 → 组 → 节点</code> 合并</span>
+              </div>
+            </div>
+          </article>
+        </div>
+
         <div class="bento-row-3">
           <article class="bento-cell">
             <span class="stack-marker maven">MAVEN · JAVA / KOTLIN</span>
@@ -1787,6 +1831,10 @@
                 <code>quaker logs &lt;run-id&gt; --stream stderr</code>
                 <span>排查错误流</span>
               </button>
+              <button class="cmd-btn" type="button" role="tab" aria-selected="false" data-cmd="stacks">
+                <code>quaker start-stack &lt;stack-id&gt;</code>
+                <span>编排组按序启停</span>
+              </button>
               <button class="cmd-btn" type="button" role="tab" aria-selected="false" data-cmd="skill">
                 <code>quaker skill install &amp;&amp; quaker check</code>
                 <span>一键安装 Skill</span>
@@ -1801,7 +1849,7 @@
             <pre class="term-pre" tabindex="0" role="region" aria-label="Quaker CLI 输出示例"><code id="term-output"></code></pre>
             <div class="term-foot">
               <span>也兼容 <code>quaker mcp --stdio</code> 项目组查询</span>
-              <span>命令集：groups · projects · env check · start / stop / restart · runs · configure</span>
+              <span>命令集：groups · stacks / start-stack · projects · env check · start / stop / restart · runs · configure</span>
             </div>
           </div>
         </div>
@@ -1830,15 +1878,15 @@
           <aside class="release-cta-box" aria-label="最新版本下载">
             <div>
               <div class="cell-eyebrow">Latest Release</div>
-              <div class="release-ver" id="release-ver">v0.1.4</div>
+              <div class="release-ver" id="release-ver">v0.1.5</div>
             </div>
             <p>左侧切换系统与打包格式后，点击下方按钮即可直接下载对应安装包。</p>
             <div class="release-pkg-meta">
               <strong>当前选中附件</strong>
-              <span id="release-pkg-name">quaker_0.1.4_amd64.deb</span>
+              <span id="release-pkg-name">quaker_0.1.5_amd64.deb</span>
             </div>
             <div class="action-strip" style="margin-top: 0;">
-              <a class="btn btn-ink" id="release-download-btn" style="width: 100%;" href="https://github.com/izhimu/Quaker/releases/download/v0.1.4/quaker_0.1.4_amd64.deb" download>直接下载安装包 ↓</a>
+              <a class="btn btn-ink" id="release-download-btn" style="width: 100%;" href="https://github.com/izhimu/Quaker/releases/download/v0.1.5/quaker_0.1.5_amd64.deb" download>直接下载安装包 ↓</a>
               <a class="btn btn-outline" style="width: 100%;" href="https://github.com/izhimu/Quaker/blob/main/CHANGELOG.md" target="_blank" rel="noopener">查看更新日志</a>
             </div>
           </aside>
@@ -2124,6 +2172,21 @@
   "status": "running"
 }`
         },
+        stacks: {
+          cmd: 'quaker start-stack <stack-id>',
+          out: `{
+  "stack_id": "d23815a5-64e5-4d87-a223-b96ad6319a19",
+  "stack_name": "cloud-stack",
+  "action": "start",
+  "succeeded": 3,
+  "failed": 0,
+  "results": [
+    { "target_name": "OrderApplication", "status": "started" },
+    { "target_name": "gateway-proxy",    "status": "started" },
+    { "target_name": "dev",              "status": "started" }
+  ]
+}`
+        },
         skill: {
           cmd: 'quaker skill install && quaker check',
           out: `Installed Quaker Skill -> ~/.agents/skills/quaker/SKILL.md
@@ -2151,8 +2214,8 @@
       setCli('resolve');
 
       // 4. OS Release Matrix Switcher + Direct GitHub Release Download
-      let releaseTag = 'v0.1.4';
-      let releaseVer = '0.1.4';
+      let releaseTag = 'v0.1.5';
+      let releaseVer = '0.1.5';
       let liveAssets = {};
 
       const osData = {
