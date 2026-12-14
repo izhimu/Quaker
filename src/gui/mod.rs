@@ -1,0 +1,282 @@
+//! Quaker GPUI Desktop Workbench — unified `perch-ui` shell, frameless custom window controls,
+//! compositor-verified Gaussian backdrop blur, resident system tray, and polyglot service console.
+
+pub mod assets;
+pub use assets as icons;
+pub mod components;
+pub mod ipc;
+pub mod shell;
+pub mod state;
+pub mod theme;
+pub mod tray;
+pub mod views;
+pub use views as app;
+
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::mpsc::{self, Sender},
+    time::Duration,
+};
+
+use anyhow::Result;
+use gpui::{App, AppContext, Application, Bounds, KeyBinding, WindowBounds, WindowOptions, px, size};
+
+use crate::gui::{
+    assets::{APP_ICON_PATH, APP_ICON_PNG, quaker_assets},
+    shell::{
+        compositor_supports_window_blur, platform_titlebar_options, platform_window_background,
+    },
+};
+use crate::platform::instance;
+
+pub(crate) const APP_NAME: &str = "Quaker";
+pub(crate) const APP_ID: &str = "dev.quaker.desktop";
+/// macOS traffic-light origin `(13, 15)`: horizontally centered inside the `80px` macOS Slim Rail
+/// (`13 + 54 + 13 = 80px`) and vertically centered inside `44px` headers (`15 + 14 + 15 = 44px`).
+pub(crate) const MACOS_TRAFFIC_LIGHT_POS: (f32, f32) = (13.0, 15.0);
+pub(crate) const MACOS_SLIM_RAIL_MIN_WIDTH: f32 = 80.0;
+pub(crate) const MACOS_HEADER_MIN_HEIGHT: f32 = 44.0;
+
+pub fn run_gui() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    crate::platform::desktop_entry::ensure_linux_desktop_integration();
+
+    match instance::acquire()? {
+        Some(inst) => {
+            run_desktop_session(inst);
+            Ok(())
+        }
+        None => Ok(()),
+    }
+}
+
+fn bind_quaker_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", views::Tab, None),
+        KeyBinding::new("shift-tab", views::TabPrev, None),
+        KeyBinding::new("secondary-b", views::ToggleSidebar, None),
+        KeyBinding::new("secondary-a", views::LogSelectAll, Some("LogConsole")),
+        KeyBinding::new("secondary-c", views::LogCopy, Some("LogConsole")),
+    ]);
+}
+
+fn open_quaker_window(
+    cx: &mut App,
+    hidden_tx: Sender<views::WindowResume>,
+    resume: Option<views::WindowResume>,
+    requests: instance::Requests,
+    tray_controller: tray::TrayController,
+) {
+    requests.reset_window_closed();
+    let persisted = state::load();
+    let blur_enabled = persisted.window_blur && compositor_supports_window_blur();
+    let centered = || {
+        WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(
+                px(persisted.window_width as f32),
+                px(persisted.window_height as f32),
+            ),
+            cx,
+        ))
+    };
+    let bounds = resume
+        .as_ref()
+        .map(|saved| saved.bounds)
+        .unwrap_or_else(centered);
+    let handle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(bounds),
+                window_min_size: Some(size(
+                    px(state::MIN_WINDOW_WIDTH as f32),
+                    px(state::MIN_WINDOW_HEIGHT as f32),
+                )),
+                titlebar: Some(platform_titlebar_options(
+                    cfg!(target_os = "windows"),
+                    cfg!(target_os = "macos"),
+                )),
+                #[cfg(target_os = "linux")]
+                window_decorations: Some(gpui::WindowDecorations::Client),
+                window_background: platform_window_background(
+                    cfg!(target_os = "linux"),
+                    blur_enabled,
+                ),
+                app_id: Some(APP_ID.into()),
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| {
+                    views::QuakerApp::new(window, cx, hidden_tx, resume, requests, tray_controller)
+                })
+            },
+        )
+        .expect("Failed to open Quaker desktop window");
+    let _ = handle.update(cx, |_, window, _| {
+        #[cfg(target_os = "windows")]
+        shell::ensure_windows_window_visible(window);
+        window.activate_window();
+    });
+    cx.activate(true);
+}
+
+#[cfg(target_os = "macos")]
+fn run_desktop_session(instance: instance::Instance) {
+    let requests = instance.requests();
+    let main_tray = Rc::new(RefCell::new(Some(tray::MainThreadTray::new(
+        requests.clone(),
+    ))));
+    let tray_controller = main_tray
+        .borrow()
+        .as_ref()
+        .expect("tray owner initialized")
+        .controller();
+    let (hidden_tx, hidden_rx) = mpsc::channel::<views::WindowResume>();
+    let latest_resume: Rc<RefCell<Option<views::WindowResume>>> = Rc::new(RefCell::new(None));
+
+    let req_for_reopen = requests.clone();
+    let gpui_app = Application::new().with_assets(quaker_assets());
+    gpui_app.on_reopen(move |_cx| {
+        req_for_reopen.request_open();
+    });
+
+    let tray_for_run = main_tray.clone();
+    let ctrl_for_run = tray_controller.clone();
+    let req_for_run = requests.clone();
+    let tx_for_run = hidden_tx.clone();
+    let resume_store = latest_resume.clone();
+
+    gpui_app.run(move |cx: &mut App| {
+        if let Some(ref mut tray_owner) = *tray_for_run.borrow_mut() {
+            tray_owner.ensure_initialized_on_ui_thread();
+        }
+        perch_ui::init(cx, perch_ui::ThemeId::QuakerDark);
+        bind_quaker_keys(cx);
+        open_quaker_window(
+            cx,
+            tx_for_run.clone(),
+            None,
+            req_for_run.clone(),
+            ctrl_for_run.clone(),
+        );
+
+        let tray_for_bg = tray_for_run.clone();
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                while let Ok(saved) = hidden_rx.try_recv() {
+                    *resume_store.borrow_mut() = Some(saved);
+                }
+                let stop = cx.update(|cx| {
+                    if !cx.windows().is_empty() {
+                        return false;
+                    }
+                    match req_for_run.take_signal() {
+                        Some(instance::Signal::Quit) => {
+                            let _ = tray_for_bg.borrow_mut().take();
+                            cx.quit();
+                            true
+                        }
+                        Some(instance::Signal::OpenWindow) => {
+                            let resume = resume_store.borrow_mut().take();
+                            open_quaker_window(
+                                cx,
+                                tx_for_run.clone(),
+                                resume,
+                                req_for_run.clone(),
+                                ctrl_for_run.clone(),
+                            );
+                            false
+                        }
+                        None => false,
+                    }
+                });
+                if stop.unwrap_or(true) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run_desktop_session(instance: instance::Instance) {
+    let requests = instance.requests();
+    let main_tray = Rc::new(RefCell::new(tray::MainThreadTray::new(requests.clone())));
+    let tray_controller = main_tray.borrow().controller();
+    let (hidden_tx, hidden_rx) = mpsc::channel::<views::WindowResume>();
+    let mut resume = None;
+
+    loop {
+        let tray_for_run = main_tray.clone();
+        let ctrl_for_run = tray_controller.clone();
+        let req_for_run = requests.clone();
+        let tx_for_run = hidden_tx.clone();
+        let next_resume = resume.take();
+
+        Application::new()
+            .with_assets(quaker_assets())
+            .run(move |cx: &mut App| {
+                tray_for_run.borrow_mut().ensure_initialized_on_ui_thread();
+                perch_ui::init(cx, perch_ui::ThemeId::QuakerDark);
+                bind_quaker_keys(cx);
+                open_quaker_window(cx, tx_for_run, next_resume, req_for_run, ctrl_for_run);
+            });
+
+        let mut latest_hidden = None;
+        while let Ok(saved) = hidden_rx.try_recv() {
+            latest_hidden = Some(saved);
+        }
+        let Some(saved_resume) = latest_hidden else {
+            break;
+        };
+        if matches!(requests.take_signal(), Some(instance::Signal::Quit)) {
+            break;
+        }
+
+        let should_reopen = loop {
+            tray::pump_windows_tray_messages();
+            let wait_slice = if cfg!(windows) {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(250)
+            };
+            match requests.wait_timeout_for_signal(wait_slice) {
+                Some(instance::Signal::OpenWindow) => break true,
+                Some(instance::Signal::Quit) => break false,
+                None => {}
+            }
+        };
+
+        if should_reopen {
+            resume = Some(saved_resume);
+        } else {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::AssetSource;
+    use perch_ui::IconName;
+
+    #[test]
+    fn quaker_assets_serve_stack_logo_and_unified_perch_icons() {
+        let assets = quaker_assets();
+        assert!(assets.load(APP_ICON_PATH).unwrap().is_some());
+        for &icon in IconName::ALL {
+            let bytes = assets
+                .load(icon.path())
+                .expect("asset load ok")
+                .unwrap_or_else(|| panic!("missing icon {}", icon.path()));
+            assert!(bytes.starts_with(b"<svg"), "invalid SVG for {:?}", icon);
+        }
+        assert_eq!(assets.list("icons").unwrap().len(), IconName::ALL.len());
+    }
+}

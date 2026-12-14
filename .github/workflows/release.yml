@@ -54,17 +54,18 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config libfontconfig1-dev \
-            libwayland-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libxcb1-dev libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
             dpkg-dev rpm rpm2cpio cpio squashfs-tools patchelf
           rustup update stable --no-self-update
       - name: Build and verify the Linux packages
         run: |
           test "$(uname -m)" = "$RELEASE_ARCH"
-          ./scripts/package-linux.sh "$RELEASE_TAG"
+          chmod +x packaging/linux/*.sh
+          ./packaging/linux/package-linux.sh "$RELEASE_TAG"
           for format in --deb --rpm --appimage; do
-            ./scripts/package-linux.sh "$format" "$RELEASE_TAG"
+            ./packaging/linux/package-linux.sh "$format" "$RELEASE_TAG"
           done
-          ./scripts/linux/verify-packages.sh "$RELEASE_TAG"
+          ./packaging/linux/verify-packages.sh "$RELEASE_TAG"
       - name: Install DEB on Ubuntu and RPM on Fedora
         run: |
           sudo apt-get install -y "./target/dist/quaker_${RELEASE_TAG#v}_$(dpkg --print-architecture).deb"
@@ -72,7 +73,7 @@ jobs:
           docker run --rm -v "$PWD/target/dist:/packages:ro" registry.fedoraproject.org/fedora:45 \
             sh -ec 'dnf -y install /packages/*.rpm && test "$(quaker --version)" = "Quaker $1"' sh "${RELEASE_TAG#v}"
       - name: Verify updater behavior
-        run: cargo test --release --locked --manifest-path desktop/Cargo.toml --bin quaker update::tests
+        run: cargo test --release --locked --lib update::tests
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: quaker-linux-${{ matrix.arch }}
@@ -105,7 +106,8 @@ jobs:
       - name: Build disk image
         run: |
           export BINDGEN_EXTRA_CLANG_ARGS="-isysroot $(xcrun --sdk macosx --show-sdk-path)"
-          ./scripts/package-macos.sh "$RELEASE_TAG"
+          chmod +x packaging/macos/*.sh
+          ./packaging/macos/bundle-macos.sh "$RELEASE_TAG"
       - name: Test mounted application
         run: |
           set -E
@@ -144,7 +146,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $fxc = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
           $env:GPUI_FXC_PATH = $fxc.FullName
-          ./scripts/package-windows.ps1 -Tag $env:RELEASE_TAG
+          ./packaging/windows/package-windows.ps1 -Tag $env:RELEASE_TAG
       - name: Install MSI
         id: install-msi
         timeout-minutes: 5
@@ -156,8 +158,9 @@ jobs:
       - name: Verify installed CLI and project services
         timeout-minutes: 10
         run: |
+          . ./packaging/windows/invoke-cli.ps1
           $binary = "$env:ProgramFiles/Quaker/quaker.exe"
-          if ((& $binary --version) -ne "Quaker $($env:RELEASE_TAG.Substring(1))") { throw "Installed version mismatch" }
+          if ((Invoke-QuakerCli -FilePath $binary -Arguments @("--version")) -ne "Quaker $($env:RELEASE_TAG.Substring(1))") { throw "Installed version mismatch" }
           python -u tests/native_package.py $binary
           if ($LASTEXITCODE -ne 0) { throw "Installed application test failed" }
       - name: Uninstall MSI
@@ -170,6 +173,7 @@ jobs:
           if ($result.ExitCode -ne 0) { throw "MSI uninstall failed ($($result.ExitCode))" }
       - name: Verify Setup.exe and portable ZIP
         run: |
+          . ./packaging/windows/invoke-cli.ps1
           $prefix = "target/dist/quaker-$($env:RELEASE_TAG.Substring(1))-windows-x86_64"
           $setup = (Get-Item "$prefix-Setup.exe").FullName
           $binary = "$env:ProgramFiles/Quaker/quaker.exe"
@@ -177,14 +181,14 @@ jobs:
           $result = Start-Process $setup -ArgumentList "/install /quiet /norestart" -Wait -PassThru
           if ($result.ExitCode -ne 0) { throw "Setup install failed ($($result.ExitCode))" }
           try {
-            if ((& $binary --version) -ne "Quaker $($env:RELEASE_TAG.Substring(1))") { throw "Setup version mismatch" }
+            if ((Invoke-QuakerCli -FilePath $binary -Arguments @("--version")) -ne "Quaker $($env:RELEASE_TAG.Substring(1))") { throw "Setup version mismatch" }
           } finally {
             $result = Start-Process $setup -ArgumentList "/uninstall /quiet /norestart" -Wait -PassThru
             if ($result.ExitCode -ne 0 -or (Test-Path $binary)) { throw "Setup uninstall failed ($($result.ExitCode))" }
           }
           $portable = "$env:RUNNER_TEMP/Quaker Portable"
           Expand-Archive -LiteralPath "$prefix-portable.zip" -DestinationPath $portable
-          if ((& "$portable/quaker.exe" --version) -ne "Quaker $($env:RELEASE_TAG.Substring(1))") { throw "ZIP version mismatch" }
+          if ((Invoke-QuakerCli -FilePath "$portable/quaker.exe" -Arguments @("--version")) -ne "Quaker $($env:RELEASE_TAG.Substring(1))") { throw "ZIP version mismatch" }
           if (!(Test-Path "$portable/skills/quaker/SKILL.md") -or !(Test-Path "$portable/licenses/gpui-input-APACHE-2.0.txt")) { throw "ZIP resources missing" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

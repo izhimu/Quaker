@@ -43,6 +43,7 @@ pub fn discover_with_env(path: &Path, resolver: Option<&EnvResolver>) -> Result<
     } else {
         Command::new("cargo")
     };
+    crate::platform::configure_background_command(&mut cmd);
     let output = cmd
         .current_dir(path)
         .args(["metadata", "--no-deps", "--format-version", "1"])
@@ -92,6 +93,7 @@ pub fn build(config: &Config, log: &Path, resolver: &EnvResolver) -> Result<Path
     {
         cmd.env("PATH", merged);
     }
+    crate::platform::configure_background_command(&mut cmd);
     let mut child = cmd
         .current_dir(&config.root)
         .args([
@@ -120,8 +122,9 @@ pub fn build(config: &Config, log: &Path, resolver: &EnvResolver) -> Result<Path
             if v["reason"] == "compiler-artifact"
                 && v["target"]["name"] == config.bin
                 && v["manifest_path"].as_str().is_some_and(|reported| {
-                    Path::new(reported) == Path::new(&config.manifest) ||
-                        crate::platform::canonicalize(reported).ok().as_deref() == Some(Path::new(&config.manifest))
+                    Path::new(reported) == Path::new(&config.manifest)
+                        || crate::platform::canonicalize(reported).ok().as_deref()
+                            == Some(Path::new(&config.manifest))
                 })
                 && v["target"]["kind"]
                     .as_array()

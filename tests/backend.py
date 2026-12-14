@@ -42,7 +42,7 @@ class CargoIPC(unittest.TestCase):
                    XDG_STATE_HOME=str(self.root / "%n state"), CARGO_NET_OFFLINE="true")
         if "XDG_RUNTIME_DIR" in os.environ:
             env.setdefault("DBUS_SESSION_BUS_ADDRESS", "unix:path=" + os.environ["XDG_RUNTIME_DIR"] + "/bus")
-        binary = os.getenv("QUAKER_TEST_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quakerd"
+        binary = os.getenv("QUAKER_TEST_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quaker"
         env.update(overrides)
         self.daemon = subprocess.Popen([binary, "--daemon"], env=env, stderr=subprocess.DEVNULL)
         self.addCleanup(self.end_daemon, self.daemon)
@@ -121,7 +121,7 @@ class CargoIPC(unittest.TestCase):
         self.assertEqual(self.call("resolve_path", path=str(src))["groups"], [group])
         self.assertEqual(self.rpc("resolve_path", path=str(self.runtime))["error"]["code"], "NOT_FOUND")
         self.call("configure", config_id=api["id"], args=["private-test-value"])
-        cli = os.getenv("QUAKER_TEST_CLI_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quakerd"
+        cli = os.getenv("QUAKER_TEST_CLI_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quaker"
         cli_env = dict(os.environ, XDG_RUNTIME_DIR=str(self.runtime))
         for command, expected in (
             (["resolve-path", lookup_path], ctx),
@@ -181,7 +181,7 @@ class CargoIPC(unittest.TestCase):
         self.assertNotEqual(missing.returncode, 0)
         self.assertEqual(missing.stdout, "")
         self.assertIn("NOT_FOUND", missing.stderr)
-        binary = os.getenv("QUAKER_TEST_MCP_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quakerd"
+        binary = os.getenv("QUAKER_TEST_MCP_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quaker"
         messages = [
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {},
                                                          "clientInfo": {"name": "integration", "version": "1"}}},
@@ -825,7 +825,7 @@ QUAKER_APP_ENV = "from module"
         for run in (run_a, run_b):
             self.assertTrue((state / "runs" / run["id"] / "build").is_file())
 
-        cli = os.getenv("QUAKER_TEST_CLI_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quakerd"
+        cli = os.getenv("QUAKER_TEST_CLI_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quaker"
         cli_env = dict(os.environ, XDG_RUNTIME_DIR=str(self.runtime))
         deleted = json.loads(
             subprocess.check_output([cli, "delete-project", pid], env=cli_env, text=True)
@@ -899,7 +899,7 @@ QUAKER_APP_ENV = "from module"
         )
 
         # Create stack via CLI & verify CRUD + persistence
-        cli = os.getenv("QUAKER_TEST_CLI_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quakerd"
+        cli = os.getenv("QUAKER_TEST_CLI_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quaker"
         cli_env = dict(os.environ, XDG_RUNTIME_DIR=str(self.runtime))
         created = json.loads(subprocess.check_output(
             [cli, "create-stack", "全栈编排", "--desc", "前后端联调", "--config", api["id"], "--config", frontend["id"], "--env", "B=stack", "--env", "EXTRA=1"],
@@ -1011,7 +1011,7 @@ QUAKER_APP_ENV = "from module"
         self.assertEqual(self.call("runs", config_id=cfg["id"])[0]["status"], "exited")
         output = self.call("logs", run_id=run["id"], stream="stdout")["text"]
         self.assertEqual(output.strip(), subprocess.check_output(
-            [repo / "target/debug/quakerd", "--version"], text=True).strip())
+            [repo / "target/debug/quaker", "--version"], text=True).strip())
 
     def test_restart_during_build_leaves_request_running(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -1096,7 +1096,7 @@ QUAKER_APP_ENV = "from module"
 
     @unittest.skipUnless(os.getenv("QUAKER_TEST_SYSTEMD") == "1", "requires systemd user manager")
     def test_cli_lifecycle_and_logs(self):
-        cli = os.getenv("QUAKER_TEST_CLI_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quakerd"
+        cli = os.getenv("QUAKER_TEST_CLI_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quaker"
         cli_env = dict(os.environ, XDG_RUNTIME_DIR=str(self.runtime))
         cfg, = json.loads(subprocess.check_output(
             [cli, "import", str(self.project)], env=cli_env, text=True
@@ -1254,7 +1254,7 @@ QUAKER_APP_ENV = "from module"
         self.assertEqual(maven_item["status"], "disabled")
 
         # Re-enable via CLI and check CLI env check output.
-        cli = os.getenv("QUAKER_TEST_CLI_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quakerd"
+        cli = os.getenv("QUAKER_TEST_CLI_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quaker"
         cli_env = dict(
             os.environ,
             XDG_RUNTIME_DIR=str(self.runtime),
@@ -1288,7 +1288,7 @@ QUAKER_APP_ENV = "from module"
         (self.root / "empty-home").mkdir(exist_ok=True)
         if "XDG_RUNTIME_DIR" in os.environ:
             isolated_env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + os.environ["XDG_RUNTIME_DIR"] + "/bus"
-        binary = os.getenv("QUAKER_TEST_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quakerd"
+        binary = os.getenv("QUAKER_TEST_BIN") or Path(__file__).resolve().parents[1] / "target/debug/quaker"
         self.daemon = subprocess.Popen([binary, "--daemon"], env=isolated_env, stderr=subprocess.DEVNULL)
         self.addCleanup(self.end_daemon, self.daemon)
         for _ in range(100):

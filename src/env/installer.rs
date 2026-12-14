@@ -466,7 +466,7 @@ pub(crate) fn extract_archive_safe(
             let mut archive = ZipArchive::new(file)?;
             for i in 0..archive.len() {
                 let mut entry = archive.by_index(i)?;
-                let Some(enclosed) = entry.enclosed_name().map(PathBuf::from) else {
+                let Some(enclosed) = entry.enclosed_name() else {
                     bail!("ZIP 归档包含非法路径：{}", entry.name());
                 };
                 let out_path = unpack_dir.join(enclosed);

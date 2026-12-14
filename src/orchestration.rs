@@ -272,16 +272,16 @@ fn check_http_once(client: &reqwest::blocking::Client, target: &str) -> bool {
 fn read_recent_log_text(run_dir: &Path) -> String {
     let mut combined = String::new();
     for stream in ["stdout", "stderr"] {
-        if let Ok(mut file) = File::open(run_dir.join(stream)) {
-            if let Ok(meta) = file.metadata() {
-                let len = meta.len();
-                let start = len.saturating_sub(128 * 1024);
-                let _ = file.seek(SeekFrom::Start(start));
-                let mut buf = Vec::new();
-                if file.take(len - start).read_to_end(&mut buf).is_ok() {
-                    combined.push_str(&String::from_utf8_lossy(&buf));
-                    combined.push('\n');
-                }
+        if let Ok(mut file) = File::open(run_dir.join(stream))
+            && let Ok(meta) = file.metadata()
+        {
+            let len = meta.len();
+            let start = len.saturating_sub(128 * 1024);
+            let _ = file.seek(SeekFrom::Start(start));
+            let mut buf = Vec::new();
+            if file.take(len - start).read_to_end(&mut buf).is_ok() {
+                combined.push_str(&String::from_utf8_lossy(&buf));
+                combined.push('\n');
             }
         }
     }

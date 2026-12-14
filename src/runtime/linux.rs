@@ -294,7 +294,7 @@ fn parse_socket(line: &str, protocol: &'static str, ipv6: bool) -> Option<(u64, 
     let inode = fields.nth(5)?.parse().ok()?;
     let address = if ipv6 {
         let mut bytes = [0; 16];
-        for (index, chunk) in bytes.chunks_exact_mut(4).enumerate() {
+        for (index, chunk) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let word = address.get(index * 8..(index + 1) * 8)?;
             chunk.copy_from_slice(&u32::from_str_radix(word, 16).ok()?.to_ne_bytes());
         }

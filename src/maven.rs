@@ -580,6 +580,7 @@ pub fn build(
         wrapper(root)
     };
     let mut mvn = Command::new(&mvn_program);
+    crate::platform::configure_background_command(&mut mvn);
     if tool == Some("mvnd") {
         mvn.arg("-T1");
     }

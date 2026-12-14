@@ -2,7 +2,11 @@ mod adapter;
 mod cargo;
 mod catalog;
 pub mod cli;
+#[cfg(all(target_os = "linux", feature = "gui"))]
+pub use platform::desktop_entry;
 pub mod env;
+#[cfg(feature = "gui")]
+pub mod gui;
 pub mod launcher;
 mod maven;
 pub use maven::{BuildChange, BuildPreferences, BuildPreferencesView, KotlinMode, Runner};
@@ -13,6 +17,7 @@ pub mod platform;
 pub mod runtime;
 mod service;
 mod store;
+pub mod update;
 pub use orchestration::{OrchestrationNodeState, OrchestrationSnapshot, compute_layers};
 pub use store::{
     ReadinessProbe, Stack, StackEdge, StackEnvVar, StackItem, StackItemInput,
@@ -24,7 +29,7 @@ use platform::{UnixListener, UnixStream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::{
     collections::HashSet,
     fmt,
@@ -219,6 +224,8 @@ pub struct StackActionReport {
 struct Logs {
     run_id: String,
     stream: String,
+    #[serde(default)]
+    known_len: Option<u64>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -740,6 +747,19 @@ impl Backend {
                 }
                 json!(configs)
             }
+            "workspace_snapshot" => {
+                let _: Empty = decode(p)?;
+                let mut configs = Vec::new();
+                for id in self.db.ids()? {
+                    configs.push(self.view(&id)?);
+                }
+                json!({
+                    "configs": configs,
+                    "projects": self.db.projects()?,
+                    "groups": self.db.groups()?,
+                    "stacks": self.db.stacks()?,
+                })
+            }
             "runtime_dashboard" => {
                 let _: Empty = decode(p)?;
                 json!(self.runtime_dashboard()?)
@@ -954,7 +974,7 @@ impl Backend {
                     result => result,
                 }
                 .context("日志文件不可用")?;
-                tail(file)?
+                tail(file, input.known_len)?
             }
             "maven_build_settings" | "maven_build_configure" => {
                 #[derive(Deserialize)]
@@ -1044,13 +1064,27 @@ fn ensure_stopped(run: &Run) -> Result<()> {
     Ok(())
 }
 
-fn tail(mut file: File) -> Result<Value> {
+fn tail(mut file: File, known_len: Option<u64>) -> Result<Value> {
+    const WINDOW_BYTES: u64 = 64 * 1024;
     let len = file.metadata()?.len();
-    let start = len.saturating_sub(64 * 1024);
+    if known_len == Some(len) {
+        return Ok(json!({
+            "text": "",
+            "truncated": len > WINDOW_BYTES,
+            "file_len": len,
+            "unchanged": true,
+        }));
+    }
+    let start = len.saturating_sub(WINDOW_BYTES);
     file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity((len - start) as usize);
     file.take(len - start).read_to_end(&mut bytes)?;
-    Ok(json!({"text":String::from_utf8_lossy(&bytes),"truncated":start>0}))
+    Ok(json!({
+        "text": String::from_utf8_lossy(&bytes),
+        "truncated": start > 0,
+        "file_len": len,
+        "unchanged": false,
+    }))
 }
 
 fn read_request(stream: &UnixStream) -> Result<Request> {
@@ -1138,27 +1172,7 @@ fn write_reply(stream: &mut UnixStream, result: Result<Value>) -> Result<()> {
     Ok(())
 }
 
-fn private_dir(path: &Path) -> Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    builder.mode(0o700);
-    builder.recursive(true).create(path)?;
-    let meta = fs::symlink_metadata(path)?;
-    ensure!(meta.is_dir(), "不是目录 {}", path.display());
-    #[cfg(unix)]
-    {
-        // SAFETY: geteuid has no preconditions.
-        ensure!(
-            meta.uid() == unsafe { libc::geteuid() },
-            "不安全的目录 {}",
-            path.display()
-        );
-        if meta.mode() & 0o7777 != 0o700 {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-        }
-    }
-    Ok(())
-}
+pub(crate) use platform::private_dir;
 
 /// Run the per-user IPC server in the current process.
 pub fn run() -> Result<()> {
@@ -1227,4 +1241,34 @@ pub fn run() -> Result<()> {
     drop(lock);
     drop(listener);
     write_reply(&mut reply, Ok(json!({"pid": std::process::id()})))
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn tail_skips_disk_read_when_known_len_matches_and_reads_on_growth() {
+        let mut tmp = tempfile::tempfile().unwrap();
+        tmp.write_all(b"hello world\n").unwrap();
+        tmp.flush().unwrap();
+
+        let first = tail(tmp.try_clone().unwrap(), None).unwrap();
+        assert_eq!(first["unchanged"], false);
+        assert_eq!(first["file_len"], 12);
+        assert_eq!(first["text"], "hello world\n");
+
+        let skipped = tail(tmp.try_clone().unwrap(), Some(12)).unwrap();
+        assert_eq!(skipped["unchanged"], true);
+        assert_eq!(skipped["file_len"], 12);
+        assert_eq!(skipped["text"], "");
+
+        tmp.write_all(b"line 2\n").unwrap();
+        tmp.flush().unwrap();
+        let grown = tail(tmp, Some(12)).unwrap();
+        assert_eq!(grown["unchanged"], false);
+        assert_eq!(grown["file_len"], 19);
+        assert_eq!(grown["text"], "hello world\nline 2\n");
+    }
 }

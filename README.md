@@ -9,7 +9,7 @@
 
 Quaker 基于 **Rust** 与 **GPUI** 构建，通过 **桌面端 + 单文件 CLI + Skill**，让开发者与 AI 助手都能按源码路径定位同组前后端项目、启停服务并排查日志。
 
-[官方网站](https://quaker.izhimu.cn/) · [0.1.6 更新日志](CHANGELOG.md) · [功能特性](#主要功能) · [支持的项目](#支持的项目) · [安装与运行](#安装与运行) · [AI 接入](#ai-接入) · [从源码开发](#从源码开发) · [路线图](#路线图) · [赞助支持](#赞助支持)
+[官方网站](https://quaker.izhimu.cn/) · [0.1.7 更新日志](CHANGELOG.md) · [功能特性](#主要功能) · [支持的项目](#支持的项目) · [安装与运行](#安装与运行) · [AI 接入](#ai-接入) · [从源码开发](#从源码开发) · [路线图](#路线图) · [赞助支持](#赞助支持)
 
 > [!NOTE]
 > Quaker 正在积极开发中。当前已支持 Maven（Java / Kotlin / Spring Boot）、Cargo 和 Node.js 前端脚本的发现、构建、启停、分层参数配置、运行看板、历史日志管理及 AI CLI 全流程控制；Gradle、JVM HotSwap 与自动热重启能力见[路线图](#路线图)。
@@ -128,16 +128,17 @@ quaker check          # 检查本机后台连接与已登记项目数
 
 ### 启动桌面端与后台
 
-在图形会话中从仓库根目录运行桌面端：
+在图形会话中从仓库根目录运行桌面端（单一根包默认开启 `gui` 特性）：
 
 ```sh
-cargo run --locked --manifest-path desktop/Cargo.toml --bin quaker
+cargo run --locked
 ```
 
-仓库根目录为后台与 CLI crate（`quakerd`），`desktop/` 为桌面端 crate（`quaker`）。如需单独调试后台，可执行：
+如需单独在前台调试本机 IPC 后台或编译纯无头 CLI 版本（`--no-default-features`），可执行：
 
 ```sh
-cargo run --locked --bin quakerd
+cargo run --locked -- serve
+cargo build --locked --no-default-features
 ```
 
 随后启动的桌面端会复用该后台实例。各平台状态目录与 IPC 端点如下：
@@ -159,15 +160,16 @@ QUAKER_TEST_SYSTEMD=1 python3 tests/backend.py -v
 
 请在目标平台上执行对应打包脚本，产物生成于 `target/dist/`：
 
-- **macOS**：安装 Xcode Command Line Tools 或 Xcode 后运行 `./scripts/package-macos.sh`（本地 ad-hoc 签名）。
-- **Windows x64**：安装 MSVC、Windows SDK 与 WiX CLI 4.0.6，执行 `wix extension add --global WixToolset.Bal.wixext/4.0.6` 后在 PowerShell 运行 `.\scripts\package-windows.ps1`。
-- **Linux**：默认生成 `.tar.gz`，也可按需生成 DEB（需 `dpkg-dev`）、RPM（需 `rpm`）与 AppImage（需 `curl`、`patchelf`、`squashfs-tools`）：
+- **macOS**：安装 Xcode Command Line Tools 或 Xcode 后运行 `./packaging/macos/bundle-macos.sh`（本地 ad-hoc 签名）。
+- **Windows x64**：安装 MSVC、Windows SDK 与 WiX CLI 4.0.6，执行 `wix extension add --global WixToolset.Bal.wixext/4.0.6` 后在 PowerShell 运行 `.\packaging\windows\package-windows.ps1`。
+- **Linux**：默认生成 `.tar.gz`，也可按需生成 DEB（需 `dpkg-dev`）、RPM（需 `rpm`）、AppImage（需 `curl`、`patchelf`、`squashfs-tools`）或无头包 `--headless`：
 
 ```sh
-./scripts/package-linux.sh
-./scripts/package-linux.sh --deb
-./scripts/package-linux.sh --rpm
-./scripts/package-linux.sh --appimage
+./packaging/linux/package-linux.sh
+./packaging/linux/package-linux.sh --deb
+./packaging/linux/package-linux.sh --rpm
+./packaging/linux/package-linux.sh --appimage
+./packaging/linux/package-linux.sh --headless
 ```
 
 运行桌面端需要兼容的图形库与驱动；在 Linux 上启动托管服务需要支持 `--expand-environment=no` 的 `systemd` 用户服务。推送 `vMAJOR.MINOR.PATCH` 标签会触发 GitHub Actions 构建并验证 8 种格式共 13 个发行附件，详情见[发行与升级流程](docs/release-updates.md)。

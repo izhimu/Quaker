@@ -461,7 +461,12 @@ fn read_run(row: &Row<'_>) -> rusqlite::Result<Run> {
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let mut db = Connection::open(path)?;
-        db.execute_batch("PRAGMA foreign_keys=ON")?;
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA busy_timeout=5000;
+             PRAGMA foreign_keys=ON;",
+        )?;
         let tx = db.transaction()?;
         let version: u32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         anyhow::ensure!(version <= 4, "数据库版本 {version} 超出当前程序支持范围");
@@ -646,6 +651,21 @@ impl Store {
 
     pub fn config(&self, id: &str) -> Result<Config> {
         let db = self.0.lock().unwrap();
+        type ConfigQueryRow = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
         let (
             root,
             package,
@@ -660,21 +680,7 @@ impl Store {
             type_env,
             project_env,
             target_env,
-        ): (
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        ) = db
+        ): ConfigQueryRow = db
             .query_row(
                 "SELECT c.root,c.package,c.bin,c.manifest,p.id,p.kind,COALESCE(c.args,p.args,d.args,'[]'),
                     CASE WHEN c.args IS NOT NULL THEN 'target' WHEN p.args IS NOT NULL THEN 'project'
@@ -1255,6 +1261,7 @@ impl Store {
         Ok(result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_stack(
         &self,
         stack_id: &str,

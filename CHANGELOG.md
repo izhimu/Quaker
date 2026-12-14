@@ -1,5 +1,17 @@
 # Quaker 更新日志
 
+## 0.1.7 · 2026-12-14
+
+### 单包架构与跨平台脚手架升级
+
+- 合并后台、命令行与 GPUI 桌面端为单一根级 `quaker` 包（默认开启 `gui` 特性，`--no-default-features` 可构建纯无头版本），统一 `src/{cli,platform,update,gui}` 与 `packaging/{linux,macos,windows}` 跨平台打包与 CI 流水线。
+- 命令行引入 `clap` 顶层子命令（`quaker gui`、`quaker serve`、`quaker stdio`、`quaker update [--check|-y]`），并完整兼容全部原有 JSON IPC 子命令、`--daemon` 与 `quaker mcp --stdio`。
+
+### 窗口外壳、默认主题与动态光晕
+
+- 统一 macOS 原生窗口按钮与 Linux / Windows 无边框自定义窗口控制栏，支持合成器背景高斯模糊自动探测（DirectComposition / CoreAnimation / Wayland KWin / GNOME `Blur my Shell`）与无模糊环境自动纯色回退，并在「设置 → 外观与交互」中新增「窗口背景高斯模糊」开关，同时修复窗口右侧上下内圆角裁剪。
+- 升级默认主题（**Obsidian · 曜石蓝宝深色** 与 **Porcelain · 凝脂钴蓝浅色**）及多语言项目类型徽标色相分离；主体 Hero 卡片切换为与 Waldo 同源的双层斜向呼吸光晕与扩散涟漪细弧，并修复服务编排蓝图胶囊在窄宽下的折行重叠。
+
 ## 0.1.6 · 2026-12-10
 
 ### 桌面与编排
