@@ -691,7 +691,7 @@ impl Store {
                     e.args, p.env, c.env
                  FROM configs c JOIN projects p ON p.id=c.project_id
                  LEFT JOIN defaults d ON d.kind=p.kind
-                 LEFT JOIN defaults j ON p.kind='maven' AND j.kind='maven:jvm'
+                 LEFT JOIN defaults j ON p.kind IN ('maven','gradle') AND j.kind=(p.kind || ':jvm')
                  LEFT JOIN defaults e ON e.kind=(p.kind || ':env') WHERE c.id=?",
                 [id],
                 |r| {
@@ -894,6 +894,52 @@ impl Store {
         Ok(q.query_map([config_id], read_run)?
             .collect::<rusqlite::Result<_>>()?)
     }
+
+    /// Returns `(run_id, config_id, status)` for every run ordered oldest-first (`rowid ASC`).
+    pub fn list_runs_for_retention(&self) -> Result<Vec<(String, String, String)>> {
+        let db = self.0.lock().unwrap();
+        let mut q = db.prepare("SELECT id, config_id, status FROM runs ORDER BY rowid ASC")?;
+        Ok(q.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Transactionally deletes finished (`exited` / `failed`) runs matching `run_ids`
+    /// across any config and stages their log directories. Active runs are never touched.
+    pub fn delete_finished_runs_by_ids(
+        &self,
+        run_ids: &[String],
+        stage_logs: impl FnOnce(&[String]) -> Result<()>,
+    ) -> Result<Vec<String>> {
+        if run_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let selection = serde_json::to_string(run_ids)?;
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut ids = Vec::new();
+        {
+            let mut query = tx.prepare(
+                "SELECT id FROM runs WHERE status IN ('exited','failed')
+                 AND id IN (SELECT value FROM json_each(?))",
+            )?;
+            let mut rows = query.query([&selection])?;
+            while let Some(row) = rows.next()? {
+                ids.push(row.get::<_, String>(0)?);
+            }
+        }
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids_json = serde_json::to_string(&ids)?;
+        tx.execute(
+            "DELETE FROM runs WHERE status IN ('exited','failed')
+             AND id IN (SELECT value FROM json_each(?))",
+            [&ids_json],
+        )?;
+        stage_logs(&ids)?;
+        tx.commit()?;
+        Ok(ids)
+    }
 }
 
 fn register(
@@ -920,13 +966,13 @@ pub struct Project {
     pub path: String,
     pub name: String,
     pub kind: String,
-    targets: Vec<Entry>,
+    pub(crate) targets: Vec<Entry>,
 }
 
 #[derive(Serialize)]
-struct Entry {
-    config_id: String,
-    name: String,
+pub(crate) struct Entry {
+    pub(crate) config_id: String,
+    pub(crate) name: String,
 }
 
 #[derive(Serialize)]

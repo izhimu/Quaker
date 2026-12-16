@@ -384,3 +384,39 @@ fn disabled_smooth_scroll_snaps_directly_while_preserving_follow_pause_and_resum
     assert_eq!(y_snapped, -1100.0);
     assert!(!anim);
 }
+
+#[test]
+fn log_search_matches_case_metacharacters_and_unicode_safely() {
+    let mut lines = SourceLines::default();
+    lines.replace(
+        "2026-12-16 10:00:00 [ERROR] failed to bind [8080]\n\
+         2026-12-16 10:00:01 [INFO] 中文测试 error and ERROR again\n"
+            .into(),
+    );
+    let view = lines.project(LogLevelFilter::All);
+
+    // Case-insensitive search finds all 3 occurrences across 2 rows.
+    let insensitive = find_search_matches(&view, "error", false);
+    assert_eq!(insensitive.len(), 3);
+    assert_eq!(insensitive[0].row_ix, 0);
+    assert_eq!(&view.rows[0].line.text[insensitive[0].range.clone()], "ERROR");
+    assert_eq!(insensitive[1].row_ix, 1);
+    assert_eq!(&view.rows[1].line.text[insensitive[1].range.clone()], "error");
+    assert_eq!(insensitive[2].row_ix, 1);
+    assert_eq!(&view.rows[1].line.text[insensitive[2].range.clone()], "ERROR");
+
+    // Case-sensitive search narrows to exact casing.
+    let sensitive = find_search_matches(&view, "error", true);
+    assert_eq!(sensitive.len(), 1);
+    assert_eq!(sensitive[0].row_ix, 1);
+
+    // Regex metacharacters are treated literally.
+    let literal = find_search_matches(&view, "[8080]", false);
+    assert_eq!(literal.len(), 1);
+    assert_eq!(&view.rows[0].line.text[literal[0].range.clone()], "[8080]");
+
+    // Unicode substring matches at valid UTF-8 boundaries.
+    let zh = find_search_matches(&view, "中文测试", false);
+    assert_eq!(zh.len(), 1);
+    assert_eq!(&view.rows[1].line.text[zh[0].range.clone()], "中文测试");
+}

@@ -5,8 +5,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, ClickEvent, ElementId, Hsla, SharedString, Window, WindowControlArea, div, hsla,
-    prelude::*, px, rgb, svg,
+    App, ClickEvent, ElementId, Hsla, SharedString, Window, div, hsla, prelude::*, px, rgb,
 };
 pub use perch_ui::components::text_tooltip;
 use perch_ui::{
@@ -18,7 +17,7 @@ use perch_ui::{
 };
 
 use crate::gui::theme::{
-    ThemeMode, is_active_status, kind_color, kind_label, mix_hex, palette, ui_length, with_opacity,
+    is_active_status, kind_color, kind_label, mix_hex, palette, ui_length, with_opacity,
 };
 
 #[inline]
@@ -35,82 +34,6 @@ pub fn waldo_hero_card_with_glow(
 ) -> gpui::Div {
     let p = perch_ui::theme::palette();
     perch_ui::components::hero_card_with_glow(&p, glow_time_secs, active, 15.0, content)
-}
-
-#[derive(Clone, Copy)]
-pub enum WindowControlKind {
-    Minimize,
-    Maximize,
-    Close,
-}
-
-/// Waldo-suite 34x28 unified window control button (solid `#e04f54` crimson + white icon on Close hover).
-pub fn window_control_button(
-    id: impl Into<ElementId>,
-    area: WindowControlArea,
-    kind: WindowControlKind,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let c = palette();
-    let neutral_hover: Hsla = match c.mode {
-        ThemeMode::Dark => with_opacity(0xffffff, 0.08),
-        ThemeMode::Light => with_opacity(0x0f1a14, 0.075),
-    };
-    let (icon_path, hover_bg, hover_text, tooltip, group_name): (
-        &str,
-        Hsla,
-        u32,
-        &'static str,
-        &'static str,
-    ) = match kind {
-        WindowControlKind::Minimize => (
-            "icons/win-min.svg",
-            neutral_hover,
-            c.text,
-            "最小化",
-            "win-ctrl-min",
-        ),
-        WindowControlKind::Maximize => (
-            "icons/win-max.svg",
-            neutral_hover,
-            c.text,
-            "最大化",
-            "win-ctrl-max",
-        ),
-        WindowControlKind::Close => (
-            "icons/win-close.svg",
-            rgb(0xe04f54).into(),
-            0xffffff,
-            "关闭",
-            "win-ctrl-close",
-        ),
-    };
-
-    div()
-        .id(id)
-        .group(group_name)
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(ui_length(34.))
-        .h(ui_length(28.))
-        .rounded(ui_length(7.))
-        .cursor_pointer()
-        .window_control_area(area)
-        .tooltip(text_tooltip(tooltip))
-        .text_color(rgb(c.muted))
-        .on_click(on_click)
-        .hover(move |style| style.bg(hover_bg).text_color(rgb(hover_text)))
-        .active(|style| style.opacity(0.82))
-        .child(
-            svg()
-                .path(icon_path)
-                .w(ui_length(12.5))
-                .h(ui_length(12.5))
-                .flex_none()
-                .text_color(rgb(c.muted))
-                .group_hover(group_name, move |style| style.text_color(rgb(hover_text))),
-        )
 }
 
 pub fn menu_item(

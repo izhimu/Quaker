@@ -22,13 +22,13 @@ use perch_ui::motion::{
     DURATION_FAST, DURATION_MICRO, animated_presence, is_keyboard_focus_visible, is_reduced,
     lerp_px, with_focus_visible,
 };
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use reqwest::Url;
 
 use crate::gui::{
     components::svg_icon,
     ipc::LogOutput,
-    theme::{ActiveTheme, ThemePalette, palette, ui_length},
+    theme::{ActiveTheme, ThemePalette, palette, ui_length, with_opacity},
 };
 
 actions!(log_console, [Copy, SelectAll]);
@@ -358,6 +358,36 @@ struct ScrollDriverRuntime {
     was_showing_jump: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct SearchMatch {
+    pub row_ix: usize,
+    pub range: Range<usize>,
+}
+
+fn find_search_matches(view: &Projection, query: &str, case_sensitive: bool) -> Vec<SearchMatch> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let Ok(re) = RegexBuilder::new(&regex::escape(query))
+        .case_insensitive(!case_sensitive)
+        .build()
+    else {
+        return Vec::new();
+    };
+    let mut matches = Vec::new();
+    for (row_ix, row) in view.rows.iter().enumerate() {
+        for m in re.find_iter(row.line.text.as_ref()) {
+            if !m.is_empty() {
+                matches.push(SearchMatch {
+                    row_ix,
+                    range: m.start()..m.end(),
+                });
+            }
+        }
+    }
+    matches
+}
+
 pub(super) struct LogConsole {
     focus: FocusHandle,
     jump_to_latest_focus: FocusHandle,
@@ -371,6 +401,10 @@ pub(super) struct LogConsole {
     drag: Option<SelectionDrag>,
     hovering_link: bool,
     resume_preference_requested: Rc<Cell<bool>>,
+    search_query: String,
+    search_case_sensitive: bool,
+    search_matches: Rc<Vec<SearchMatch>>,
+    active_match_idx: Option<usize>,
 }
 
 impl EventEmitter<LogFollowChanged> for LogConsole {}
@@ -403,6 +437,10 @@ impl LogConsole {
             drag: None,
             hovering_link: false,
             resume_preference_requested: Rc::new(Cell::new(false)),
+            search_query: String::new(),
+            search_case_sensitive: false,
+            search_matches: Rc::new(Vec::new()),
+            active_match_idx: None,
         };
         console.set_output(output, filter, follow_enabled, cx);
         console
@@ -535,7 +573,109 @@ impl LogConsole {
         // the previous projection and may not even be UTF-8 boundaries in this one.
         *self.frame.borrow_mut() = PaintedRows::default();
         self.view = Rc::new(next);
+        self.recompute_search_matches(false);
         true
+    }
+
+    fn recompute_search_matches(&mut self, reset_active: bool) {
+        let matches = find_search_matches(&self.view, &self.search_query, self.search_case_sensitive);
+        self.active_match_idx = if matches.is_empty() {
+            None
+        } else if reset_active {
+            Some(0)
+        } else {
+            Some(self.active_match_idx.unwrap_or(0).min(matches.len() - 1))
+        };
+        self.search_matches = Rc::new(matches);
+    }
+
+    pub(super) fn set_search(
+        &mut self,
+        query: String,
+        case_sensitive: bool,
+        jump: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.search_query != query || self.search_case_sensitive != case_sensitive;
+        if !changed && !jump {
+            return;
+        }
+        self.search_query = query;
+        self.search_case_sensitive = case_sensitive;
+        self.recompute_search_matches(true);
+        if jump && self.active_match_idx.is_some() {
+            self.scroll_to_active_match(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn next_search_match(&mut self, cx: &mut Context<Self>) {
+        let len = self.search_matches.len();
+        if len == 0 {
+            return;
+        }
+        self.active_match_idx = Some(match self.active_match_idx {
+            Some(i) => (i + 1) % len,
+            None => 0,
+        });
+        self.scroll_to_active_match(cx);
+        cx.notify();
+    }
+
+    pub(super) fn prev_search_match(&mut self, cx: &mut Context<Self>) {
+        let len = self.search_matches.len();
+        if len == 0 {
+            return;
+        }
+        self.active_match_idx = Some(match self.active_match_idx {
+            Some(0) | None => len - 1,
+            Some(i) => i - 1,
+        });
+        self.scroll_to_active_match(cx);
+        cx.notify();
+    }
+
+    pub(super) fn search_match_summary(&self) -> (usize, usize) {
+        let total = self.search_matches.len();
+        let active = self.active_match_idx.map_or(0, |i| i + 1);
+        (active, total)
+    }
+
+    fn scroll_to_active_match(&mut self, cx: &mut Context<Self>) {
+        let Some(idx) = self.active_match_idx else {
+            return;
+        };
+        let Some(m) = self.search_matches.get(idx) else {
+            return;
+        };
+        let target_row = m.row_ix.saturating_sub(2);
+        self.list.scroll_to(ListOffset {
+            item_ix: target_row,
+            offset_in_item: px(0.),
+        });
+        let changed = {
+            let mut runtime = self.scroll_runtime.borrow_mut();
+            let prev = (
+                runtime.machine.follow_paused,
+                runtime.machine.show_jump_to_latest,
+            );
+            runtime.last_tick = None;
+            runtime.machine.need_initial_snap = false;
+            runtime.machine.scroll_to_bottom_active = false;
+            runtime.machine.last_scroll_was_up = true;
+            if runtime.machine.follow_enabled {
+                runtime.machine.follow_paused = true;
+            }
+            runtime.machine.at_bottom = false;
+            runtime.machine.refresh_jump_visibility();
+            prev != (
+                runtime.machine.follow_paused,
+                runtime.machine.show_jump_to_latest,
+            )
+        };
+        if changed {
+            cx.emit(LogFollowChanged);
+        }
     }
 
     pub(super) fn set_follow_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -803,6 +943,8 @@ impl Render for LogConsole {
             self.list.clone(),
             self.view.clone(),
             self.selection.clone(),
+            self.search_matches.clone(),
+            self.active_match_idx,
             frame.clone(),
         );
         let show_jump_to_latest = self.scroll_runtime.borrow().machine.show_jump_to_latest;

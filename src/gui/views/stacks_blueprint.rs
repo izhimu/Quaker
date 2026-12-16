@@ -4,16 +4,17 @@ use std::{
 };
 
 use gpui::{
-    ClipboardItem, Context, Entity, FocusHandle, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PathBuilder, Pixels, Point, SharedString, Window, canvas, div, point, prelude::*,
-    px, rgb, rgba,
+    ClipboardItem, Context, Entity, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, SharedString, Window, canvas, div,
+    point, prelude::*, px, rgb, rgba,
 };
 use crate::{
-    ReadinessProbe, Stack, StackEdge, StackEnvVar, StackItem, StackItemInput, compute_layers,
+    BlueprintLocalTarget, ReadinessProbe, Stack, StackEdge, StackEnvVar, StackItem,
+    StackItemInput, compute_layers, parse_and_resolve_blueprint,
 };
 
 use super::{QuakerApp, Tab, TabPrev, navigate_modal, stacks::parse_dotenv_lines};
-use perch_ui::TextInput;
+use perch_ui::{InputChanged, TextInput};
 use crate::gui::{
     components::{
         icon_button, kind_badge, primary_button, secondary_button, segmented_bar, segmented_tab,
@@ -77,6 +78,16 @@ pub(super) struct StackExportModal {
     pub(super) json_text: String,
     pub(super) focus: FocusHandle,
     pub(super) previous_focus: Option<FocusHandle>,
+}
+
+pub(super) struct StackImportModal {
+    pub(super) name_input: Entity<TextInput>,
+    pub(super) json_input: Entity<TextInput>,
+    pub(super) focus: FocusHandle,
+    pub(super) previous_focus: Option<FocusHandle>,
+    pub(super) pending: bool,
+    pub(super) error: Option<String>,
+    pub(super) _subs: Vec<gpui::Subscription>,
 }
 
 pub(super) fn stack_to_item_inputs(stack: &Stack) -> Vec<StackItemInput> {
@@ -641,6 +652,183 @@ impl QuakerApp {
             window.focus(modal.previous_focus.as_ref().unwrap_or(&self.tree_focus));
             cx.notify();
         }
+    }
+
+    pub(super) fn open_stack_import_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let initial_json = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .filter(|text| {
+                let trimmed = text.trim();
+                trimmed.starts_with('{') && trimmed.contains("quaker.orchestration")
+            })
+            .unwrap_or_default();
+        let name_input = cx.new(|cx| TextInput::new(cx, "", "留空则沿用蓝图中的编排组名称"));
+        let json_input = cx.new(|cx| {
+            TextInput::new(
+                cx,
+                &initial_json,
+                "粘贴 quaker.orchestration/v2-blueprint JSON 内容…",
+            )
+        });
+        let sub_name = cx.subscribe(&name_input, |this, _, _: &InputChanged, cx| {
+            if let Some(modal) = &mut this.stacks_ui.import_modal {
+                modal.error = None;
+            }
+            cx.notify();
+        });
+        let sub_json = cx.subscribe(&json_input, |this, _, _: &InputChanged, cx| {
+            if let Some(modal) = &mut this.stacks_ui.import_modal {
+                modal.error = None;
+            }
+            cx.notify();
+        });
+        let previous_focus = window.focused(cx);
+        let focus = cx.focus_handle();
+        let input_focus = json_input.focus_handle(cx);
+        self.stacks_ui.import_modal = Some(StackImportModal {
+            name_input,
+            json_input,
+            focus,
+            previous_focus,
+            pending: false,
+            error: None,
+            _subs: vec![sub_name, sub_json],
+        });
+        window.focus(&input_focus);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_stack_import_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(modal) = self.stacks_ui.import_modal.take() {
+            window.focus(modal.previous_focus.as_ref().unwrap_or(&self.tree_focus));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn paste_blueprint_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            if let Some(modal) = &mut self.stacks_ui.import_modal {
+                modal.error = Some("剪贴板中没有文本内容".to_owned());
+                cx.notify();
+            }
+            return;
+        };
+        if let Some(modal) = &mut self.stacks_ui.import_modal {
+            modal.error = None;
+            modal
+                .json_input
+                .update(cx, |input, cx| input.set_text(text.trim(), cx));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn local_blueprint_targets(&self) -> Vec<BlueprintLocalTarget> {
+        self.projects
+            .iter()
+            .flat_map(|proj| {
+                let project_name = proj.name.clone();
+                let kind = proj.kind.clone();
+                proj.targets.iter().map(move |t| BlueprintLocalTarget {
+                    config_id: t.config_id.clone(),
+                    project_name: project_name.clone(),
+                    target_name: t.name.clone(),
+                    kind: kind.clone(),
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn submit_stack_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let (raw_json, name_override) = {
+            let Some(modal) = &mut self.stacks_ui.import_modal else {
+                return;
+            };
+            if modal.pending {
+                return;
+            }
+            let raw = modal.json_input.read(cx).text();
+            if raw.trim().is_empty() {
+                modal.error = Some("请先粘贴编排蓝图 JSON".to_owned());
+                cx.notify();
+                return;
+            }
+            let name = modal.name_input.read(cx).text().trim().to_owned();
+            let name_opt = (!name.is_empty()).then_some(name);
+            (raw, name_opt)
+        };
+        let parsed_value: serde_json::Value = match serde_json::from_str(raw_json.trim()) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(modal) = &mut self.stacks_ui.import_modal {
+                    modal.error = Some(format!("JSON 格式无效：{e}"));
+                }
+                cx.notify();
+                return;
+            }
+        };
+        if let Some(modal) = &mut self.stacks_ui.import_modal {
+            modal.pending = true;
+            modal.error = None;
+        }
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { client.import_stack(parsed_value, name_override) });
+        let prev_focus = self
+            .stacks_ui
+            .import_modal
+            .as_ref()
+            .and_then(|m| m.previous_focus.clone());
+        let tree_focus = self.tree_focus.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = cx.update(|window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(imported) => {
+                            this.connected = true;
+                            this.stacks_ui.import_modal = None;
+                            this.stacks_ui.selected_stack_id = Some(imported.stack.id.clone());
+                            this.stacks_ui.active_stack_context_id = None;
+                            this.selected_config_id = None;
+                            this.selected_project_id = None;
+                            this.set_sidebar_tab(crate::gui::state::SidebarTab::Stacks, cx);
+                            let notice = if imported.unmatched_nodes.is_empty() {
+                                format!(
+                                    "已导入编排组「{}」（{} 个节点，{} 条依赖）",
+                                    imported.stack.name,
+                                    imported.matched_nodes,
+                                    imported.imported_edges
+                                )
+                            } else {
+                                format!(
+                                    "已导入编排组「{}」（匹配 {} 个节点，{} 个本机未找到：{}）",
+                                    imported.stack.name,
+                                    imported.matched_nodes,
+                                    imported.unmatched_nodes.len(),
+                                    imported.unmatched_nodes.join("、")
+                                )
+                            };
+                            this.set_notice(notice, cx);
+                            this.refresh_quiet(cx);
+                            window.focus(prev_focus.as_ref().unwrap_or(&tree_focus));
+                        }
+                        Err(error) => {
+                            if let Some(modal) = &mut this.stacks_ui.import_modal {
+                                modal.pending = false;
+                                modal.error = Some(error.message);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     /// Renders the interactive GPUI Blueprint DAG canvas aligned with docs/ui-design.md.
@@ -1972,8 +2160,7 @@ impl QuakerApp {
             div().id("stack-export-modal-backdrop").absolute().inset_0(),
             self.window_inner_corners,
         )
-            .track_focus(&modal.focus)
-            .key_context("Modal")
+            .occlude()
             .bg(rgba(0x00000088))
             .flex()
             .items_center()
@@ -1987,6 +2174,21 @@ impl QuakerApp {
             )
             .child(
                 div()
+                    .id("stack-export-dialog")
+                    .track_focus(&modal.focus)
+                    .key_context("Modal")
+                    .tab_group()
+                    .tab_stop(false)
+                    .on_action(cx.listener(|this, _: &Tab, w, cx| {
+                        if let Some(m) = &this.stacks_ui.export_modal {
+                            navigate_modal(&m.focus, w, cx, false);
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &TabPrev, w, cx| {
+                        if let Some(m) = &this.stacks_ui.export_modal {
+                            navigate_modal(&m.focus, w, cx, true);
+                        }
+                    }))
                     .w(ui_length(600.0))
                     .max_w_full()
                     .max_h(ui_length(560.0))
@@ -2096,5 +2298,277 @@ impl QuakerApp {
                     ),
             )
             .into_any_element()
+    }
+
+    pub(super) fn render_stack_import_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(modal) = self.stacks_ui.import_modal.as_ref() else {
+            return div().into_any_element();
+        };
+        let p = palette();
+        let raw_text = modal.json_input.read(cx).text();
+        let name_text = modal.name_input.read(cx).text();
+        let preview = if raw_text.trim().is_empty() {
+            None
+        } else {
+            let local = self.local_blueprint_targets();
+            let name_opt = (!name_text.trim().is_empty()).then_some(name_text.trim());
+            Some(
+                serde_json::from_str::<serde_json::Value>(raw_text.trim())
+                    .map_err(|e| format!("JSON 格式无效：{e}"))
+                    .and_then(|v| {
+                        parse_and_resolve_blueprint(&v, name_opt, &local)
+                            .map_err(|e| format!("{e:#}"))
+                    }),
+            )
+        };
+        let can_submit = !modal.pending && matches!(preview, Some(Ok(_)));
+
+        perch_ui::components::apply_stateful_corners(
+            div().id("stack-import-modal-backdrop").absolute().inset_0(),
+            self.window_inner_corners,
+        )
+        .occlude()
+        .bg(rgba(0x00000088))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_5()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, w, cx| {
+                if this
+                    .stacks_ui
+                    .import_modal
+                    .as_ref()
+                    .is_none_or(|m| !m.pending)
+                {
+                    this.cancel_stack_import_modal(w, cx);
+                }
+            }),
+        )
+        .child(
+            div()
+                .id("stack-import-dialog")
+                .track_focus(&modal.focus)
+                .key_context("Modal")
+                .tab_group()
+                .tab_stop(false)
+                .on_action(cx.listener(|this, _: &Tab, w, cx| {
+                    if let Some(m) = &this.stacks_ui.import_modal {
+                        navigate_modal(&m.focus, w, cx, false);
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &TabPrev, w, cx| {
+                    if let Some(m) = &this.stacks_ui.import_modal {
+                        navigate_modal(&m.focus, w, cx, true);
+                    }
+                }))
+                .w(ui_length(600.0))
+                .max_w_full()
+                .max_h(ui_length(600.0))
+                .bg(rgb(p.panel))
+                .border_1()
+                .border_color(rgb(p.border))
+                .rounded_xl()
+                .shadow_lg()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .h(ui_length(52.0))
+                        .px_4()
+                        .border_b_1()
+                        .border_color(rgb(p.border))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2p5()
+                                .child(
+                                    div()
+                                        .w(ui_length(26.0))
+                                        .h(ui_length(26.0))
+                                        .rounded_md()
+                                        .bg(with_opacity(p.accent, 0.16))
+                                        .border_1()
+                                        .border_color(with_opacity(p.accent, 0.34))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(svg_icon("icons/layers.svg", 13., p.accent)),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.text))
+                                        .child("导入编排蓝图 JSON"),
+                                ),
+                        )
+                        .child(icon_button(
+                            "close-import-modal",
+                            "icons/x.svg",
+                            "关闭",
+                            true,
+                            cx.listener(|this, _, w, cx| {
+                                this.cancel_stack_import_modal(w, cx);
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .p_4()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgb(p.muted))
+                                        .child("自定义名称（可选）"),
+                                )
+                                .child(modal.name_input.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(rgb(p.muted))
+                                                .child("蓝图 JSON（支持跨机按项目/入口名自动匹配）"),
+                                        )
+                                        .child(secondary_button(
+                                            "paste-blueprint-json",
+                                            Some("icons/copy.svg"),
+                                            "从剪贴板粘贴".into(),
+                                            !modal.pending,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.paste_blueprint_from_clipboard(cx);
+                                            }),
+                                        )),
+                                )
+                                .child(modal.json_input.clone()),
+                        )
+                        .when_some(preview, |body, res| match res {
+                            Ok(resolved) => {
+                                let has_unmatched = !resolved.unmatched_nodes.is_empty();
+                                body.child(
+                                    div()
+                                        .p_3()
+                                        .rounded_md()
+                                        .bg(rgb(p.surface))
+                                        .border_1()
+                                        .border_color(if has_unmatched {
+                                            with_opacity(p.warning, 0.45)
+                                        } else {
+                                            with_opacity(p.success, 0.45)
+                                        })
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(p.text))
+                                                .child(format!(
+                                                    "预览：「{}」· 匹配 {} 个本地节点 · {} 条依赖 · {} 个环境变量",
+                                                    resolved.name,
+                                                    resolved.matched_nodes,
+                                                    resolved.edges.len(),
+                                                    resolved.env.len(),
+                                                )),
+                                        )
+                                        .when(has_unmatched, |box_el| {
+                                            box_el.child(
+                                                div()
+                                                    .text_size(ui_length(11.))
+                                                    .text_color(rgb(p.warning))
+                                                    .child(format!(
+                                                        "本机未找到 {} 个节点（将跳过并忽略其关联连线）：{}",
+                                                        resolved.unmatched_nodes.len(),
+                                                        resolved.unmatched_nodes.join("、"),
+                                                    )),
+                                            )
+                                        }),
+                                )
+                            }
+                            Err(msg) => body.child(
+                                div()
+                                    .p_2p5()
+                                    .rounded_md()
+                                    .bg(with_opacity(p.danger, 0.12))
+                                    .border_1()
+                                    .border_color(with_opacity(p.danger, 0.36))
+                                    .text_xs()
+                                    .text_color(rgb(p.danger))
+                                    .child(msg),
+                            ),
+                        })
+                        .when_some(modal.error.clone(), |body, err| {
+                            body.child(
+                                div()
+                                    .p_2p5()
+                                    .rounded_md()
+                                    .bg(with_opacity(p.danger, 0.12))
+                                    .border_1()
+                                    .border_color(with_opacity(p.danger, 0.36))
+                                    .text_xs()
+                                    .text_color(rgb(p.danger))
+                                    .child(err),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .px_4()
+                        .py_3()
+                        .border_t_1()
+                        .border_color(rgb(p.border))
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .child(secondary_button(
+                            "cancel-import-json",
+                            None,
+                            "取消".into(),
+                            !modal.pending,
+                            cx.listener(|this, _, w, cx| {
+                                this.cancel_stack_import_modal(w, cx);
+                            }),
+                        ))
+                        .child(primary_button(
+                            "confirm-import-json",
+                            Some("icons/layers.svg"),
+                            if modal.pending { "正在导入…" } else { "导入蓝图" }.into(),
+                            can_submit,
+                            cx.listener(|this, _, w, cx| {
+                                this.submit_stack_import(w, cx);
+                            }),
+                        )),
+                ),
+        )
+        .into_any_element()
     }
 }

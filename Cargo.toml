@@ -1,6 +1,6 @@
 [package]
 name = "quaker"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 rust-version = "1.89"
 description = "Quaker local polyglot service launcher and orchestration workbench"
@@ -29,7 +29,7 @@ futures-lite = { version = "2", optional = true }
 globset = "0.4"
 gpui = { version = "=0.2.2", optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
-perch-ui = { git = "https://github.com/izhimu/perch-ui", rev = "ef120bafeffb68bbc914867eeab882705303c08a", optional = true }
+perch-ui = { git = "https://github.com/izhimu/perch-ui", rev = "b1b0a332c821b7c73522489e4ed083593654f1fc", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }

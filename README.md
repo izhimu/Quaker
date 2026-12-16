@@ -5,14 +5,14 @@
 [![发行附件总下载量](https://img.shields.io/github/downloads/izhimu/Quaker/total?label=Downloads)](https://github.com/izhimu/Quaker/releases)
 [![支持 Linux、macOS 和 Windows](https://img.shields.io/badge/Platforms-Linux%20%7C%20macOS%20%7C%20Windows-455a64)](#安装与运行)
 
-集中启动和停止分散在不同仓库的 **Java / Kotlin 应用（含 Spring Boot）**、**Rust 程序** 与 **Vue / React 等前端开发服务**，在同一桌面窗口实时查看日志与运行状态。
+集中启动和停止分散在不同仓库的 **Java / Kotlin 应用（Spring Boot / Ktor / Quarkus / Micronaut 等，支持 Maven 与 Gradle）**、**Rust 程序** 与 **Node.js / Bun 全栈前端开发服务**，在同一桌面窗口实时查看日志、编排依赖与运行状态。
 
-Quaker 基于 **Rust** 与 **GPUI** 构建，通过 **桌面端 + 单文件 CLI + Skill**，让开发者与 AI 助手都能按源码路径定位同组前后端项目、启停服务并排查日志。
+Quaker 基于 **Rust** 与 **GPUI** 构建，通过 **桌面端 + 单文件 CLI + 20 工具原生 Stdio MCP 服务 + Skill**，让开发者与 AI 助手都能按源码路径定位同组前后端项目、按 DAG 编排启停服务并排查日志。
 
-[官方网站](https://quaker.izhimu.cn/) · [0.1.7 更新日志](CHANGELOG.md) · [功能特性](#主要功能) · [支持的项目](#支持的项目) · [安装与运行](#安装与运行) · [AI 接入](#ai-接入) · [从源码开发](#从源码开发) · [路线图](#路线图) · [赞助支持](#赞助支持)
+[官方网站](https://quaker.izhimu.cn/) · [0.1.8 更新日志](CHANGELOG.md) · [功能特性](#主要功能) · [支持的项目](#支持的项目) · [安装与运行](#安装与运行) · [AI 接入](#ai-接入) · [从源码开发](#从源码开发) · [路线图](#路线图) · [赞助支持](#赞助支持)
 
 > [!NOTE]
-> Quaker 正在积极开发中。当前已支持 Maven（Java / Kotlin / Spring Boot）、Cargo 和 Node.js 前端脚本的发现、构建、启停、分层参数配置、运行看板、历史日志管理及 AI CLI 全流程控制；Gradle、JVM HotSwap 与自动热重启能力见[路线图](#路线图)。
+> Quaker 正在积极开发中。当前已支持 Maven 与 Gradle（Java / Kotlin / Spring Boot / Ktor / Quarkus / Micronaut）、Cargo，以及 Node.js / Bun 全栈脚本的发现、构建、启停、三层参数覆盖、DAG 服务编排蓝图（含跨机 JSON 导入导出与就绪探针）、实时运行看板、日志关键词搜索与保留期限自动清理，以及 CLI + 原生 Stdio MCP 全流程控制；JVM HotSwap 与自动文件监听热重启能力见[路线图](#路线图)。
 
 ![Quaker 桌面主工作台](docs/screenshots/workspace.png)
 
@@ -22,15 +22,18 @@ Quaker 基于 **Rust** 与 **GPUI** 构建，通过 **桌面端 + 单文件 CLI 
   - 支持单目录导入、扫描父目录自动建组，以及多选已登记项目加入同一项目组；同一个项目可同时属于多个组。
   - 左侧项目树支持关键字过滤、一键折叠/展开、`Ctrl+B` 快捷收起侧栏及拖拽调节宽度。
 - **分层保存与预览启动参数**
-  - 为 Maven、Cargo、Node 设置「类型默认 → 项目 → 启动入口」三层参数覆盖；Maven 支持独立配置 **JVM 参数**（支持剪贴板批量粘贴）与**应用参数**。
+  - 为 Maven、Gradle、Cargo、Node 设置「类型默认 → 项目 → 启动入口」三层参数覆盖；Maven 与 Gradle 均支持独立配置 **JVM 参数**（支持剪贴板批量粘贴）与**应用参数**。
   - 区分「显式空列表 `[]`」与「恢复继承」，实时标注草稿未保存状态与参数生效来源。
-- **按次管理进程与分流日志**
-  - 每次运行独立记录**构建输出（`build`）**、**标准输出（`stdout`）**与**标准错误（`stderr`）**，支持实时跟随开关与历史记录清理。
-  - 同一 `quaker` 可执行文件同时提供桌面端、CLI 与按用户隔离的后台守护进程（Linux 使用 `systemd` 用户服务，macOS 使用 `launchd`，Windows 使用 Job Object）；关闭桌面窗口后，已启动的服务继续在后台运行。
+- **可视化 DAG 服务编排与跨机蓝图**
+  - 在「编排组」按有向无环图（DAG）分层编排多服务启动顺序，支持 `started`、`tcp`、`http` 与 `log_regex` 就绪探针、组级/节点级环境变量注入及失败回滚策略。
+  - 支持将编排组导出为 `quaker.stack.v2-blueprint` JSON 并在其他机器按项目名、入口名与类型自动匹配导入。
+- **按次管理进程、日志搜索与自动清理**
+  - 每次运行独立记录**构建输出（`build`）**、**标准输出（`stdout`）**与**标准错误（`stderr`）**，支持 `Ctrl/Cmd+F` 关键词高亮检索（`Enter` / `Shift+Enter` 跳转、大小写切换）与按保留天数、单入口运行条数及磁盘上限自动回收历史日志。
+  - 同一 `quaker` 可执行文件同时提供桌面端、CLI、原生 Stdio MCP 服务与按用户隔离的后台守护进程（Linux 使用 `systemd` 用户服务，macOS 使用 `launchd`，Windows 使用 Job Object）；关闭桌面窗口后，已启动的服务继续在后台运行。
   - 在「日志级别」选择最低级别。例如选 `INFO` 可查看 INFO、WARN、ERROR 和 FATAL 及其堆栈。「全部」包含未标级别的输出。点击运行 ID 可复制标识，点击日志复制按钮可复制当前筛选结果。
   - 长日志按可见行渲染。手动上翻可暂停跟随，点击「回到最新」继续跟随输出。
 - **运行环境检查与管理**
-  - 在「设置 → 运行环境」查看项目缺失的工具链、检测到的版本和路径，并安装或卸载支持托管的工具。命令行可运行 `quaker env check` 获取同类信息。
+  - 在「设置 → 运行环境」查看项目缺失的工具链（JDK、Maven、mvnd、Gradle、Rust、Node.js、pnpm、Yarn、Bun）、检测到的版本和路径，支持官方/国内镜像或自定义 HTTPS 镜像前缀一键托管安装与卸载。命令行可运行 `quaker env check` 获取同类信息。
 - **实时运行看板与端口监控**
   - 标题栏一键打开运行看板，每 2 秒采样展示实例 CPU、常驻内存、磁盘 I/O 与本机网络吞吐，以及每个托管实例的 PID、进程数与 TCP/UDP 监听端口；点击实例可直接跳转至对应日志视图。
 - **外观定制与键盘工作流**
@@ -67,9 +70,10 @@ Quaker 基于 **Rust** 与 **GPUI** 构建，通过 **桌面端 + 单文件 CLI 
 
 | 项目类型 | 导入目录 | 启动入口识别与运行方式 |
 | --- | --- | --- |
-| **Java / Kotlin**（含 Spring Boot） | 含 `pom.xml` 的 Maven 模块或聚合根 | 读取 POM 声明的主类及源码中识别的 `@SpringBootApplication` 主类；Quaker 编译选定模块及其依赖后直接启动 JVM。 |
-| **Rust** | 含 `Cargo.toml` 的包或工作区 | 自动解析 `cargo metadata` 报告的可执行 `bin` 目标，编译并托管产物。 |
-| **Vue / React 等前端** | 含 `package.json` 的包、npm / Yarn workspace 或 pnpm 工作区根目录 | 识别 `dev`、`serve`、`start`、`preview` 及命名变体（如 `dev:test`）；热更新由所选开发服务器提供。 |
+| **Java / Kotlin（Maven）** | 含 `pom.xml` 的 Maven 模块或聚合根 | 解析 POM 主类声明、Quarkus `quarkus-maven-plugin` fast-jar 及源码主入口（Spring Boot、Ktor、Quarkus `@QuarkusMain`、Micronaut、Vert.x、Netty、Kotlin 顶层 `fun main` 与 `@JvmStatic`）；编译后直接启动 `java`。 |
+| **Java / Kotlin（Gradle）** | 含 `build.gradle` / `build.gradle.kts` / `settings.gradle(.kts)` 的单工程或多子模块工作区 | 解析 Groovy / Kotlin DSL 的 `mainClass`、Quarkus 插件及源码主入口；提取运行时 classpath 或 `quarkus-run.jar` 后直接启动 `java`，完整支持三层 JVM 与应用参数覆盖。 |
+| **Rust（Cargo）** | 含 `Cargo.toml` 的包或工作区 | 自动解析 `cargo metadata` 报告的可执行 `bin` 目标，编译并托管产物。 |
+| **Node.js / Bun 全栈** | 含 `package.json` 的包，或 npm / Yarn（含 Berry PnP `.pnp.cjs`）/ pnpm / Bun 工作区根目录 | 自动识别 `packageManager`（含 Corepack `^`）与锁文件（`bun.lock` / `bun.lockb` / `pnpm-lock.yaml` / `yarn.lock`），发现 `dev`、`serve`、`start`、`preview` 及 Next.js、Nuxt、Astro、Remix、React Router、SvelteKit、NestJS、Wrangler、Tauri、Storybook 等全栈开发脚本。 |
 
 <details>
 <summary>Maven 与前端运行环境说明</summary>
@@ -116,13 +120,13 @@ quaker check          # 检查本机后台连接与已登记项目数
 | 能力分类 | 常用命令 | 说明 |
 | --- | --- | --- |
 | **项目与组查询** | `resolve-path`、`groups`、`group-projects`、`projects`、`list` | 按源码路径定位所属项目与同组前后端入口 |
-| **运行环境** | `env check`、`env install`、`env status`、`env cancel`、`env uninstall` | 检查缺失工具链，管理安装任务与托管版本 |
+| **运行环境** | `env check`、`env install`、`env status`、`env cancel`、`env uninstall`、`env mirror` | 检查缺失工具链，配置镜像源并管理托管工具版本 |
 | **运行态监控** | `dashboard`、`status <config-id>` | 获取托管实例状态、PID、监听端口及资源占用 |
-| **启停与重启** | `start`、`stop`、`restart` | 构建并启停指定配置（`stop` / `restart` 支持传入 `run_id`） |
-| **日志与历史** | `runs <config-id>`、`logs <run-id> [--stream build\|stdout\|stderr]`、`delete-run` | 排查构建或运行时日志，清理已结束运行记录 |
-| **导入与参数** | `import`、`scan-group`、`create-group`、`configure`、`project-configure`、`type-configure` | 导入项目、维护分组并管理三层启动参数 |
+| **启停与服务编排** | `start`、`stop`、`restart`、`stacks`、`start-stack`、`stop-stack`、`export-stack`、`import-stack` | 单实例或按 DAG 编排组启停服务，导入导出跨机编排蓝图 |
+| **日志与保留策略** | `runs <config-id>`、`logs <run-id>`、`delete-run`、`log-retention`、`set-log-retention`、`cleanup-logs` | 排查构建或运行时日志，查询与自动清理过期运行日志 |
+| **导入与参数** | `import`、`scan-group`、`create-group`、`configure`、`project-configure`、`type-configure` | 导入项目、维护分组并管理三层启动参数（`app` / `jvm` / `env`） |
 
-所有 CLI 命令成功时向 `stdout` 输出 JSON（`quaker skill` 输出原始 `SKILL.md`），失败时向 `stderr` 输出原因并以非零状态码退出；首次调用会按需自动启动本机后台。已有的 `quaker mcp --stdio` 配置可继续用于项目组查询。
+所有 CLI 命令成功时向 `stdout` 输出 JSON（`quaker skill` 输出原始 `SKILL.md`），失败时向 `stderr` 输出原因并以非零状态码退出；首次调用会按需自动启动本机后台。同时支持在 Claude Code、Cursor、Windsurf、Codex 等客户端配置 `quaker stdio`（或 `quaker mcp --stdio`）接入内置的 **20 工具原生 Stdio MCP 服务**（可在「设置 → AI 接入」一键复制 JSON 配置）。
 
 ## 从源码开发
 
@@ -183,9 +187,10 @@ QUAKER_TEST_SYSTEMD=1 python3 tests/backend.py -v
 - [x] 接入桌面多选入组、分层参数编辑、草稿保存和故障日志定位
 - [x] 接入 Maven Java/Kotlin（含 Spring Boot）及前端工作区
 - [x] 上线实时运行看板（资源占用与监听端口）与 AI CLI 进程控制
-- [ ] 接入 Gradle 的 Java/Kotlin 应用
-- [ ] 实现 JVM HotSwap、Rust 文件监听重启，以及 Vue/React 开发服务器的热更新状态展示
-- [ ] 完善 AI 接入的细粒度权限确认策略、故障恢复与日志保留期限管理
+- [x] 接入 Gradle Java/Kotlin（Spring Boot / Ktor / Quarkus / Micronaut）与 Bun 全栈工作区
+- [x] 上线可视化 DAG 服务编排蓝图（跨机导入导出与就绪探针）、日志搜索与保留期限自动清理、20 工具原生 Stdio MCP 服务
+- [ ] 实现 JVM HotSwap、Rust 文件监听重启，以及前端开发服务器的热更新状态展示
+- [ ] 完善 AI 接入的细粒度权限确认策略与异常自愈编排
 
 ## 参与贡献
 

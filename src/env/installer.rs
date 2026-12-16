@@ -1091,6 +1091,115 @@ pub fn resolve_maven_archive(
     })
 }
 
+pub const GRADLE_DEFAULT_VERSION: &str = "8.12.1";
+
+pub fn resolve_gradle_archive(
+    version: Option<&str>,
+    mirror: MirrorPreset,
+    custom_mirror_url: Option<&str>,
+    _client: &Client,
+) -> Result<ResolvedArchive> {
+    let ver = version
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(GRADLE_DEFAULT_VERSION);
+    validate_version(ver)?;
+    let filename = format!("gradle-{ver}-bin.zip");
+    let url = match mirror {
+        MirrorPreset::Official => format!("https://services.gradle.org/distributions/{filename}"),
+        MirrorPreset::Cn => format!("https://mirrors.cloud.tencent.com/gradle/{filename}"),
+        MirrorPreset::Custom => {
+            let base = custom_mirror_url.context("缺少自定义镜像 URL")?;
+            format!("{base}/gradle/{filename}")
+        }
+    };
+    let checksum_url = format!("https://services.gradle.org/distributions/{filename}.sha256");
+    Ok(ResolvedArchive {
+        version: ver.to_owned(),
+        url,
+        checksum_url_or_hex: ChecksumSource::Url {
+            url: checksum_url,
+            filename: None,
+        },
+        checksum_kind: ChecksumKind::Sha256,
+        format: ArchiveFormat::Zip,
+        total_bytes: None,
+        strip_top_dir: true,
+        macos_jdk_home: false,
+        executable_rel: if cfg!(windows) {
+            "bin/gradle.bat".into()
+        } else {
+            "bin/gradle".into()
+        },
+    })
+}
+
+pub const BUN_DEFAULT_VERSION: &str = "1.2.4";
+pub const BUN_INSTALLABLE: bool = cfg!(any(
+    all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(windows, target_arch = "x86_64")
+));
+
+pub fn resolve_bun_archive(
+    version: Option<&str>,
+    mirror: MirrorPreset,
+    custom_mirror_url: Option<&str>,
+    _client: &Client,
+) -> Result<ResolvedArchive> {
+    ensure!(BUN_INSTALLABLE, "当前平台暂不支持自动安装官方 Bun 归档");
+    let raw_ver = version
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(BUN_DEFAULT_VERSION);
+    let ver = raw_ver.strip_prefix('v').unwrap_or(raw_ver);
+    validate_version(ver)?;
+    let os = if cfg!(target_os = "macos") {
+        "darwin"
+    } else if cfg!(windows) {
+        "windows"
+    } else {
+        "linux"
+    };
+    let arch = if cfg!(target_arch = "x86_64") {
+        "x64"
+    } else {
+        "aarch64"
+    };
+    let filename = format!("bun-{os}-{arch}.zip");
+    let release_base = match mirror {
+        MirrorPreset::Official | MirrorPreset::Cn => {
+            format!("https://github.com/oven-sh/bun/releases/download/bun-v{ver}")
+        }
+        MirrorPreset::Custom => {
+            let base = custom_mirror_url.context("缺少自定义镜像 URL")?;
+            format!("{base}/bun/bun-v{ver}")
+        }
+    };
+    Ok(ResolvedArchive {
+        version: ver.to_owned(),
+        url: format!("{release_base}/{filename}"),
+        checksum_url_or_hex: ChecksumSource::Url {
+            url: format!(
+                "https://github.com/oven-sh/bun/releases/download/bun-v{ver}/SHASUMS256.txt"
+            ),
+            filename: Some(filename),
+        },
+        checksum_kind: ChecksumKind::Sha256,
+        format: ArchiveFormat::Zip,
+        total_bytes: None,
+        strip_top_dir: true,
+        macos_jdk_home: false,
+        executable_rel: if cfg!(windows) {
+            "bun.exe".into()
+        } else {
+            "bun".into()
+        },
+    })
+}
+
 #[derive(Deserialize)]
 struct NodeDistEntry {
     version: String,

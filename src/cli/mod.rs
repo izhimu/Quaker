@@ -176,7 +176,11 @@ pub const HELP: &str = concat!(
     "  logs <run-id> [--stream S]    Read logs (stream: stdout | stderr | build)\n",
     "  delete-run <config-id> <run-id>\n",
     "                                Delete an exited or failed run and its logs\n",
-    "  import <absolute-path>        Import a Maven, Cargo, or Node project directory\n",
+    "  log-retention                 Show log retention policy and disk usage stats\n",
+    "  set-log-retention [--auto true|false] [--max-age-days N] [--max-total-mb N]\n",
+    "                                Update log retention policy (0 disables a limit)\n",
+    "  cleanup-logs [--all]          Clean expired logs (or all finished runs with --all)\n",
+    "  import <absolute-path>        Import a Maven, Gradle, Cargo, or Node/Bun project directory\n",
     "  delete-project <project-id>   Delete a registered project, its launch configs, and run history\n",
     "  scan-group <absolute-path>    Scan a parent directory and create/update a group\n",
     "  create-group <name> [id...]   Create a project group\n",
@@ -189,6 +193,9 @@ pub const HELP: &str = concat!(
     "  create-stack <name> [--desc D] [--config C]... [--env K=V]...\n",
     "                                Create an orchestration stack\n",
     "  delete-stack <stack-id>       Delete an orchestration stack\n",
+    "  export-stack <stack-id>       Export a stack as v2 blueprint JSON\n",
+    "  import-stack <file-or-json> [--name N]\n",
+    "                                Import a v2 blueprint JSON into a new stack\n",
     "  start-stack <stack-id>        Start all enabled targets in a stack\n",
     "  stop-stack <stack-id>         Stop all running targets in a stack\n",
     "  restart-stack <stack-id>      Restart all enabled targets in a stack\n",
@@ -199,7 +206,7 @@ pub const HELP: &str = concat!(
     "  project-configure <project-id> [--jvm|--env] (--inherit | --empty | -- [arg...])\n",
     "                                Configure or reset project-level arguments or env\n",
     "  type-settings <kind> [--jvm|--env]\n",
-    "                                Read type-level argument or env overrides (maven|cargo|node)\n",
+    "                                Read type-level argument or env overrides (maven|gradle|cargo|node)\n",
     "  type-configure <kind> [--jvm|--env] (--inherit | --empty | -- [arg...])\n",
     "                                Configure or reset type-level arguments or env\n",
     "  check                         Check the local backend connection\n",
@@ -381,9 +388,11 @@ pub fn dispatch(args: &[OsString]) -> Option<Result<()>> {
     let command = args.first()?.to_str()?;
     match command {
         "resolve-path" | "group-projects" | "groups" | "projects" | "list" | "dashboard"
-        | "status" | "start" | "stop" | "restart" | "runs" | "logs" | "delete-run" | "import"
+        | "status" | "start" | "stop" | "restart" | "runs" | "logs" | "delete-run"
+        | "log-retention" | "set-log-retention" | "cleanup-logs" | "import"
         | "delete-project" | "scan-group" | "create-group" | "add-to-group"
         | "remove-from-group" | "stacks" | "stack" | "create-stack" | "delete-stack"
+        | "export-stack" | "import-stack"
         | "start-stack" | "stop-stack" | "restart-stack" | "configure" | "project-settings"
         | "project-configure" | "type-settings" | "type-configure" | "check" | "env" | "skill" => {
             Some(run_ipc_command(command, &args[1..]))
@@ -621,6 +630,55 @@ fn run_ipc_command(command: &str, args: &[OsString]) -> Result<()> {
                 "run_id": utf8_arg(run_id, "run_id")?,
             }),
         )?,
+        ("log-retention", []) => lookup("log_retention_status", &json!({}))?,
+        ("set-log-retention", rest) => {
+            let current: crate::LogStorageStats =
+                serde_json::from_value(lookup("log_retention_status", &json!({}))?)?;
+            let mut policy = current.policy;
+            let mut idx = 0;
+            while idx < rest.len() {
+                let flag = rest[idx]
+                    .to_str()
+                    .context("INVALID: 参数必须是有效的 UTF-8")?;
+                let next_val = |idx: usize, name: &str| -> Result<&str> {
+                    rest.get(idx + 1)
+                        .and_then(|v| v.to_str())
+                        .with_context(|| format!("INVALID: {name} 需要参数值"))
+                };
+                match flag {
+                    "--auto" => {
+                        policy.auto_cleanup = match next_val(idx, "--auto")? {
+                            "true" | "1" | "yes" | "on" => true,
+                            "false" | "0" | "no" | "off" => false,
+                            other => bail!("INVALID: 无效的 --auto 值 {other}"),
+                        };
+                        idx += 2;
+                    }
+                    "--max-age-days" => {
+                        policy.max_age_days = next_val(idx, "--max-age-days")?
+                            .parse()
+                            .context("INVALID: --max-age-days 需要非负整数")?;
+                        idx += 2;
+                    }
+                    "--max-total-mb" => {
+                        policy.max_total_mb = next_val(idx, "--max-total-mb")?
+                            .parse()
+                            .context("INVALID: --max-total-mb 需要非负整数")?;
+                        idx += 2;
+                    }
+                    other => bail!("INVALID: 未知参数 {other}"),
+                }
+            }
+            lookup("set_log_retention", &serde_json::to_value(&policy)?)?
+        }
+        ("cleanup-logs", rest) => {
+            let force_all = match rest {
+                [] => false,
+                [flag] if flag == "--all" => true,
+                _ => bail!("INVALID: 用法: cleanup-logs [--all]"),
+            };
+            lookup("cleanup_logs", &json!({ "force_all": force_all }))?
+        }
         ("import", [path]) => lookup("import", &json!({"path": absolute_utf8_path(path)?}))?,
         ("delete-project", [project_id]) => lookup(
             "delete_project",
@@ -710,6 +768,43 @@ fn run_ipc_command(command: &str, args: &[OsString]) -> Result<()> {
             "delete_stack",
             &json!({"stack_id": utf8_arg(stack_id, "stack_id")?}),
         )?,
+        ("export-stack", [stack_id]) => lookup(
+            "export_stack",
+            &json!({"stack_id": utf8_arg(stack_id, "stack_id")?}),
+        )?,
+        ("import-stack", [source, rest @ ..]) => {
+            let source_str = utf8_arg(source, "蓝图文件或 JSON")?;
+            let mut name_override: Option<String> = None;
+            match rest {
+                [] => {}
+                [flag, name] if flag == "--name" => {
+                    name_override = Some(utf8_arg(name, "编排组名称")?.to_owned());
+                }
+                _ => bail!("INVALID: 用法: import-stack <file-or-json> [--name N]"),
+            }
+            let raw_text = if Path::new(source_str).is_file() {
+                const MAX_BLUEPRINT_BYTES: u64 = 2 * 1024 * 1024;
+                let file = std::fs::File::open(source_str)
+                    .with_context(|| format!("无法读取蓝图文件 {source_str}"))?;
+                let mut buf = Vec::new();
+                std::io::Read::take(file, MAX_BLUEPRINT_BYTES + 1)
+                    .read_to_end(&mut buf)
+                    .with_context(|| format!("无法读取蓝图文件 {source_str}"))?;
+                ensure!(
+                    (buf.len() as u64) <= MAX_BLUEPRINT_BYTES,
+                    "INVALID: 蓝图文件超出 2 MiB 大小限制: {source_str}"
+                );
+                String::from_utf8(buf).context("INVALID: 蓝图文件必须为 UTF-8 编码")?
+            } else {
+                source_str.to_owned()
+            };
+            let blueprint: Value =
+                serde_json::from_str(&raw_text).context("INVALID: 蓝图 JSON 格式无效")?;
+            lookup(
+                "import_stack",
+                &json!({ "blueprint": blueprint, "name": name_override }),
+            )?
+        }
         ("start-stack", [stack_id]) => lookup(
             "start_stack",
             &json!({"stack_id": utf8_arg(stack_id, "stack_id")?}),

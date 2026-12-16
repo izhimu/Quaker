@@ -83,6 +83,7 @@ pub fn search_directories(scan_user_managers: bool) -> Vec<(PathBuf, EnvSource)>
     if let Ok(home) = crate::platform::home_dir() {
         for rel in [
             ".cargo/bin",
+            ".bun/bin",
             ".sdkman/candidates/java/current/bin",
             ".sdkman/candidates/maven/current/bin",
             ".sdkman/candidates/mvnd/current/bin",

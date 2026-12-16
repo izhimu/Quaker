@@ -1,118 +1,519 @@
-//! Quaker theme bridge projecting `perch-ui`'s unified RGBA `ThemePalette` into `u32` hex tokens
-//! and exposing Quaker's tuned Obsidian-Sapphire default themes, IDE presets, and polyglot color helpers.
+//! Quaker upper-layer theme system (`ThemeId: perch_ui::ThemeDescriptor`), Obsidian-Sapphire
+//! brand palettes, neutral IDE presets, `u32` hex token projection, and polyglot color helpers.
+//!
+//! Keeps Quaker's brand colors strictly in Quaker's application layer while consuming `perch-ui`'s
+//! pure theme abstraction, RGBA crossfade engine, frosted backdrop derivation, and WCAG validation.
 
 use std::sync::LazyLock;
 
 use gpui::App;
-use perch_ui::Color;
+use perch_ui::{HexPaletteSpec, ThemeDescriptor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 pub use perch_ui::{
-    ActiveTheme, ThemeId, ThemeMode,
+    ActiveTheme, ThemeMode,
     color::{mix_hex, with_opacity},
     theme::BASE_REM_SIZE,
     ui_length,
 };
 
-const fn quaker_dark_perch_palette() -> perch_ui::ThemePalette {
-    perch_ui::ThemePalette {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum ThemeId {
+    #[default]
+    QuakerDark,
+    QuakerLight,
+    IdeaDarcula,
+    IdeaLight,
+    VscodeDark,
+    VscodeLight,
+    GithubDark,
+    GithubLight,
+    OneDark,
+    Nord,
+}
+
+impl ThemeId {
+    pub const ALL: [Self; 10] = [
+        Self::QuakerDark,
+        Self::QuakerLight,
+        Self::IdeaDarcula,
+        Self::IdeaLight,
+        Self::VscodeDark,
+        Self::VscodeLight,
+        Self::GithubDark,
+        Self::GithubLight,
+        Self::OneDark,
+        Self::Nord,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::QuakerDark => "quaker-dark",
+            Self::QuakerLight => "quaker-light",
+            Self::IdeaDarcula => "idea-darcula",
+            Self::IdeaLight => "idea-light",
+            Self::VscodeDark => "vscode-dark",
+            Self::VscodeLight => "vscode-light",
+            Self::GithubDark => "github-dark",
+            Self::GithubLight => "github-light",
+            Self::OneDark => "one-dark",
+            Self::Nord => "nord",
+        }
+    }
+
+    /// Parses a persisted theme identifier, including Quaker's legacy `"default-dark"` / `"default-light"` IDs.
+    pub fn from_id(value: &str) -> Option<Self> {
+        let normalized = value.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "default-dark" => Some(Self::QuakerDark),
+            "default-light" => Some(Self::QuakerLight),
+            _ => Self::ALL.into_iter().find(|t| t.as_str() == normalized),
+        }
+    }
+
+    /// Parses a persisted theme identifier, falling back to `fallback` when missing or unrecognized.
+    pub fn from_id_or(value: Option<&str>, fallback: Self) -> Self {
+        value.and_then(Self::from_id).unwrap_or(fallback)
+    }
+
+    /// Returns the paired Light/Dark counterpart, falling back to `QuakerLight` for dark-only IDE presets.
+    pub const fn toggled_mode_pair_for(self, _app_default: Self) -> Self {
+        match self {
+            Self::QuakerDark => Self::QuakerLight,
+            Self::QuakerLight => Self::QuakerDark,
+            Self::IdeaDarcula => Self::IdeaLight,
+            Self::IdeaLight => Self::IdeaDarcula,
+            Self::VscodeDark => Self::VscodeLight,
+            Self::VscodeLight => Self::VscodeDark,
+            Self::GithubDark => Self::GithubLight,
+            Self::GithubLight => Self::GithubDark,
+            Self::OneDark | Self::Nord => Self::QuakerLight,
+        }
+    }
+}
+
+impl Serialize for ThemeId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ThemeId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Option::<String>::deserialize(deserializer)?;
+        Ok(Self::from_id_or(raw.as_deref(), Self::QuakerDark))
+    }
+}
+
+const QUAKER_DARK_PALETTE: perch_ui::ThemePalette =
+    perch_ui::ThemePalette::from_hex_spec(HexPaletteSpec {
         mode: ThemeMode::Dark,
-        console_bg: Color::hex(0x0b0e14),
-        panel: Color::hex(0x0f131b),
-        background: Color::hex(0x131822),
-        surface: Color::hex(0x19202d),
-        elevated: Color::hex(0x212a3b),
-        input_bg: Color::hex(0x0d1118),
-        input_focus_bg: Color::hex(0x121824),
-        hero_bg: Color::hex(0x172133),
-        hero_border: Color::hex(0x293c5c),
-        border_subtle: Color::hex(0x1d2534),
-        border: Color::hex(0x263145),
-        border_strong: Color::hex(0x364660),
-        selection: Color::hex(0x1a3158),
-        hover: Color::hex(0x1f2838),
-        ring: Color::hex_alpha(0x5ea2ff, 0.38),
-        shadow: Color::hex_alpha(0x000000, 0.28),
-        scrim: Color::hex_alpha(0x05080f, 0.68),
-        tooltip: Color::hex(0x212a3b),
-        tooltip_foreground: Color::hex(0xf0f4fa),
-        text: Color::hex(0xf0f4fa),
-        muted: Color::hex(0x94a3b8),
-        subtle_text: Color::hex(0x64748b),
-        white: Color::WHITE,
-        on_accent: Color::hex(0x06152d),
-        on_danger: Color::hex(0x240808),
-        accent: Color::hex(0x5ea2ff),
-        accent_hover: Color::hex(0x78b4ff),
-        accent_active: Color::hex(0x438bf0),
-        secondary: Color::hex(0x1c2536),
-        secondary_foreground: Color::hex(0xd6e1f0),
-        success: Color::hex(0x34c78a),
-        success_bright: Color::hex(0x4ade9e),
-        warning: Color::hex(0xf0ab48),
-        danger: Color::hex(0xf06868),
-        danger_hover: Color::hex(0xe05252),
-        danger_active: Color::hex(0xc43c3c),
-        radius_sm: 7.0,
-        radius: 9.0,
-        radius_lg: 15.0,
-        window_radius: 14.0,
-    }
-}
+        console_bg: 0x0b0e14,
+        panel: 0x0f131b,
+        background: 0x131822,
+        surface: 0x19202d,
+        elevated: 0x212a3b,
+        input_bg: 0x0d1118,
+        input_focus_bg: 0x121824,
+        hero_bg: Some(0x172133),
+        hero_border: Some(0x293c5c),
+        border_subtle: 0x1d2534,
+        border: 0x263145,
+        border_strong: 0x364660,
+        selection: 0x1a3158,
+        hover: 0x1f2838,
+        text: 0xf0f4fa,
+        muted: 0x94a3b8,
+        subtle_text: 0x64748b,
+        on_accent: 0x06152d,
+        on_danger: 0x240808,
+        accent: 0x5ea2ff,
+        accent_hover: 0x78b4ff,
+        accent_active: 0x438bf0,
+        secondary: 0x1c2536,
+        secondary_foreground: 0xd6e1f0,
+        success: 0x34c78a,
+        success_bright: 0x4ade9e,
+        warning: 0xf0ab48,
+        danger: 0xf06868,
+        danger_hover: 0xe05252,
+        danger_active: 0xc43c3c,
+    });
 
-const fn quaker_light_perch_palette() -> perch_ui::ThemePalette {
-    perch_ui::ThemePalette {
+const QUAKER_LIGHT_PALETTE: perch_ui::ThemePalette =
+    perch_ui::ThemePalette::from_hex_spec(HexPaletteSpec {
         mode: ThemeMode::Light,
-        console_bg: Color::hex(0xf2f5f9),
-        panel: Color::hex(0xeef2f7),
-        background: Color::hex(0xf7f9fc),
-        surface: Color::hex(0xffffff),
-        elevated: Color::hex(0xffffff),
-        input_bg: Color::hex(0xffffff),
-        input_focus_bg: Color::hex(0xffffff),
-        hero_bg: Color::hex(0xedf3fd),
-        hero_border: Color::hex(0xc8daf7),
-        border_subtle: Color::hex(0xe2e8f0),
-        border: Color::hex(0xcfd8e3),
-        border_strong: Color::hex(0xb8c5d6),
-        selection: Color::hex(0xdceafe),
-        hover: Color::hex(0xe7eef6),
-        ring: Color::hex_alpha(0x2563eb, 0.24),
-        shadow: Color::hex_alpha(0x0f172a, 0.06),
-        scrim: Color::hex_alpha(0x0f172a, 0.42),
-        tooltip: Color::hex(0xffffff),
-        tooltip_foreground: Color::hex(0x141d2b),
-        text: Color::hex(0x141d2b),
-        muted: Color::hex(0x55657a),
-        subtle_text: Color::hex(0x738399),
-        white: Color::WHITE,
-        on_accent: Color::hex(0xf8fbff),
-        on_danger: Color::WHITE,
-        accent: Color::hex(0x2563eb),
-        accent_hover: Color::hex(0x1d4ed8),
-        accent_active: Color::hex(0x1e40af),
-        secondary: Color::hex(0xe8eef6),
-        secondary_foreground: Color::hex(0x1e4799),
-        success: Color::hex(0x188659),
-        success_bright: Color::hex(0x169461),
-        warning: Color::hex(0xb87324),
-        danger: Color::hex(0xd14343),
-        danger_hover: Color::hex(0xb93232),
-        danger_active: Color::hex(0x992626),
-        radius_sm: 7.0,
-        radius: 9.0,
-        radius_lg: 15.0,
-        window_radius: 14.0,
+        console_bg: 0xf2f5f9,
+        panel: 0xeef2f7,
+        background: 0xf7f9fc,
+        surface: 0xffffff,
+        elevated: 0xffffff,
+        input_bg: 0xffffff,
+        input_focus_bg: 0xffffff,
+        hero_bg: Some(0xedf3fd),
+        hero_border: Some(0xc8daf7),
+        border_subtle: 0xe2e8f0,
+        border: 0xcfd8e3,
+        border_strong: 0xb8c5d6,
+        selection: 0xdceafe,
+        hover: 0xe7eef6,
+        text: 0x141d2b,
+        muted: 0x55657a,
+        subtle_text: 0x738399,
+        on_accent: 0xf8fbff,
+        on_danger: 0xffffff,
+        accent: 0x2563eb,
+        accent_hover: 0x1d4ed8,
+        accent_active: 0x1e40af,
+        secondary: 0xe8eef6,
+        secondary_foreground: 0x1e4799,
+        success: 0x188659,
+        success_bright: 0x169461,
+        warning: 0xb87324,
+        danger: 0xd14343,
+        danger_hover: 0xb93232,
+        danger_active: 0x992626,
+    });
+
+const IDEA_DARCULA_PALETTE: perch_ui::ThemePalette =
+    perch_ui::ThemePalette::from_hex_spec(HexPaletteSpec {
+        mode: ThemeMode::Dark,
+        console_bg: 0x16181c,
+        panel: 0x1b1d21,
+        background: 0x1e1f22,
+        surface: 0x26282d,
+        elevated: 0x30333a,
+        input_bg: 0x191b1f,
+        input_focus_bg: 0x212328,
+        hero_bg: None,
+        hero_border: None,
+        border_subtle: 0x2b2e34,
+        border: 0x383b42,
+        border_strong: 0x464a54,
+        selection: 0x233554,
+        hover: 0x30333a,
+        text: 0xdfe1e5,
+        muted: 0x9da1ab,
+        subtle_text: 0x727782,
+        on_accent: 0x091326,
+        on_danger: 0x240a0d,
+        accent: 0x548af7,
+        accent_hover: 0x6b9bfa,
+        accent_active: 0x3f78eb,
+        secondary: 0x282b31,
+        secondary_foreground: 0xcfd2d9,
+        success: 0x4ca965,
+        success_bright: 0x66c27d,
+        warning: 0xe5a94c,
+        danger: 0xf06870,
+        danger_hover: 0xf57f86,
+        danger_active: 0xd94e57,
+    });
+
+const IDEA_LIGHT_PALETTE: perch_ui::ThemePalette =
+    perch_ui::ThemePalette::from_hex_spec(HexPaletteSpec {
+        mode: ThemeMode::Light,
+        console_bg: 0xf2f4f8,
+        panel: 0xebedf2,
+        background: 0xf7f8fa,
+        surface: 0xffffff,
+        elevated: 0xffffff,
+        input_bg: 0xffffff,
+        input_focus_bg: 0xffffff,
+        hero_bg: None,
+        hero_border: None,
+        border_subtle: 0xe1e4ec,
+        border: 0xcbd0dc,
+        border_strong: 0xb7becd,
+        selection: 0xd8e4ff,
+        hover: 0xe6e9f0,
+        text: 0x1e1f22,
+        muted: 0x5a5f6e,
+        subtle_text: 0x7a808f,
+        on_accent: 0xffffff,
+        on_danger: 0xffffff,
+        accent: 0x3574f0,
+        accent_hover: 0x2662dc,
+        accent_active: 0x1d52bf,
+        secondary: 0xe6e9f0,
+        secondary_foreground: 0x2756b8,
+        success: 0x268544,
+        success_bright: 0x268544,
+        warning: 0xb86e11,
+        danger: 0xd63646,
+        danger_hover: 0xbd2837,
+        danger_active: 0xa11e2b,
+    });
+
+const VSCODE_DARK_PALETTE: perch_ui::ThemePalette =
+    perch_ui::ThemePalette::from_hex_spec(HexPaletteSpec {
+        mode: ThemeMode::Dark,
+        console_bg: 0x141416,
+        panel: 0x18181a,
+        background: 0x1e1e20,
+        surface: 0x252528,
+        elevated: 0x2e2f33,
+        input_bg: 0x171719,
+        input_focus_bg: 0x1f1f22,
+        hero_bg: None,
+        hero_border: None,
+        border_subtle: 0x2a2a2e,
+        border: 0x3a3a3f,
+        border_strong: 0x4a4a50,
+        selection: 0x163a5f,
+        hover: 0x2e2f33,
+        text: 0xdcdce0,
+        muted: 0x9d9da6,
+        subtle_text: 0x72747d,
+        on_accent: 0x07192e,
+        on_danger: 0x240909,
+        accent: 0x3794ff,
+        accent_hover: 0x52a3ff,
+        accent_active: 0x2280eb,
+        secondary: 0x27272b,
+        secondary_foreground: 0xceced4,
+        success: 0x4fa85a,
+        success_bright: 0x63c06f,
+        warning: 0xd9a838,
+        danger: 0xf15b5b,
+        danger_hover: 0xf57373,
+        danger_active: 0xd94343,
+    });
+
+const VSCODE_LIGHT_PALETTE: perch_ui::ThemePalette =
+    perch_ui::ThemePalette::from_hex_spec(HexPaletteSpec {
+        mode: ThemeMode::Light,
+        console_bg: 0xf3f3f6,
+        panel: 0xededf0,
+        background: 0xf7f7f9,
+        surface: 0xffffff,
+        elevated: 0xffffff,
+        input_bg: 0xffffff,
+        input_focus_bg: 0xffffff,
+        hero_bg: None,
+        hero_border: None,
+        border_subtle: 0xe2e2e6,
+        border: 0xceced4,
+        border_strong: 0xbabac2,
+        selection: 0xd6ebff,
+        hover: 0xe8e8ed,
+        text: 0x242429,
+        muted: 0x5f5f69,
+        subtle_text: 0x82828c,
+        on_accent: 0xffffff,
+        on_danger: 0xffffff,
+        accent: 0x005fb8,
+        accent_hover: 0x004c94,
+        accent_active: 0x003c75,
+        secondary: 0xe8e8ed,
+        secondary_foreground: 0x004c94,
+        success: 0x2e7d32,
+        success_bright: 0x2e7d32,
+        warning: 0xb57d05,
+        danger: 0xc93232,
+        danger_hover: 0xb02525,
+        danger_active: 0x941c1c,
+    });
+
+const GITHUB_DARK_PALETTE: perch_ui::ThemePalette =
+    perch_ui::ThemePalette::from_hex_spec(HexPaletteSpec {
+        mode: ThemeMode::Dark,
+        console_bg: 0x090d12,
+        panel: 0x0d1117,
+        background: 0x11161d,
+        surface: 0x161c24,
+        elevated: 0x1e2530,
+        input_bg: 0x0d1117,
+        input_focus_bg: 0x141a22,
+        hero_bg: None,
+        hero_border: None,
+        border_subtle: 0x212832,
+        border: 0x303843,
+        border_strong: 0x414b59,
+        selection: 0x1b3659,
+        hover: 0x1e2530,
+        text: 0xe6edf3,
+        muted: 0x8b949e,
+        subtle_text: 0x6e7681,
+        on_accent: 0x08192e,
+        on_danger: 0x260807,
+        accent: 0x58a6ff,
+        accent_hover: 0x79b8ff,
+        accent_active: 0x3d91f2,
+        secondary: 0x19202a,
+        secondary_foreground: 0xc9d1d9,
+        success: 0x2ea043,
+        success_bright: 0x3fb950,
+        warning: 0xd29922,
+        danger: 0xf85149,
+        danger_hover: 0xff6a63,
+        danger_active: 0xda3633,
+    });
+
+const GITHUB_LIGHT_PALETTE: perch_ui::ThemePalette =
+    perch_ui::ThemePalette::from_hex_spec(HexPaletteSpec {
+        mode: ThemeMode::Light,
+        console_bg: 0xf3f5f8,
+        panel: 0xeef1f4,
+        background: 0xf6f8fa,
+        surface: 0xffffff,
+        elevated: 0xffffff,
+        input_bg: 0xffffff,
+        input_focus_bg: 0xffffff,
+        hero_bg: None,
+        hero_border: None,
+        border_subtle: 0xe1e6eb,
+        border: 0xd0d7de,
+        border_strong: 0xbac3cc,
+        selection: 0xddf4ff,
+        hover: 0xe8edf2,
+        text: 0x1f2328,
+        muted: 0x59636e,
+        subtle_text: 0x79828e,
+        on_accent: 0xffffff,
+        on_danger: 0xffffff,
+        accent: 0x0969da,
+        accent_hover: 0x0550ae,
+        accent_active: 0x033d8b,
+        secondary: 0xe8edf2,
+        secondary_foreground: 0x0550ae,
+        success: 0x1a7f37,
+        success_bright: 0x1a7f37,
+        warning: 0x9a6700,
+        danger: 0xcf222e,
+        danger_hover: 0xa40e26,
+        danger_active: 0x82071e,
+    });
+
+const ONE_DARK_PALETTE: perch_ui::ThemePalette =
+    perch_ui::ThemePalette::from_hex_spec(HexPaletteSpec {
+        mode: ThemeMode::Dark,
+        console_bg: 0x181b20,
+        panel: 0x1d2026,
+        background: 0x21252b,
+        surface: 0x282c34,
+        elevated: 0x313640,
+        input_bg: 0x1b1e24,
+        input_focus_bg: 0x23272f,
+        hero_bg: None,
+        hero_border: None,
+        border_subtle: 0x2d323c,
+        border: 0x3b414d,
+        border_strong: 0x4b5261,
+        selection: 0x273a59,
+        hover: 0x313640,
+        text: 0xd7dae0,
+        muted: 0x9198a6,
+        subtle_text: 0x6b727f,
+        on_accent: 0x091c2b,
+        on_danger: 0x240c0e,
+        accent: 0x61afef,
+        accent_hover: 0x78bcf2,
+        accent_active: 0x4a9ee3,
+        secondary: 0x2a2f38,
+        secondary_foreground: 0xc8ccd4,
+        success: 0x689d6a,
+        success_bright: 0x8ec07c,
+        warning: 0xe0a96d,
+        danger: 0xe06c75,
+        danger_hover: 0xe8838b,
+        danger_active: 0xc9555e,
+    });
+
+const NORD_PALETTE: perch_ui::ThemePalette =
+    perch_ui::ThemePalette::from_hex_spec(HexPaletteSpec {
+        mode: ThemeMode::Dark,
+        console_bg: 0x1f242d,
+        panel: 0x242933,
+        background: 0x292f3a,
+        surface: 0x303744,
+        elevated: 0x3b4353,
+        input_bg: 0x222730,
+        input_focus_bg: 0x2b313d,
+        hero_bg: None,
+        hero_border: None,
+        border_subtle: 0x363e4d,
+        border: 0x454f62,
+        border_strong: 0x546078,
+        selection: 0x354a66,
+        hover: 0x3b4353,
+        text: 0xeceff4,
+        muted: 0xa5b1c2,
+        subtle_text: 0x7e8ba3,
+        on_accent: 0x0e2026,
+        on_danger: 0x240c0f,
+        accent: 0x88c0d0,
+        accent_hover: 0x9accd9,
+        accent_active: 0x71b0c2,
+        secondary: 0x323947,
+        secondary_foreground: 0xd8dee9,
+        success: 0x78a16b,
+        success_bright: 0xa3be8c,
+        warning: 0xebcb8b,
+        danger: 0xd06f79,
+        danger_hover: 0xdc858e,
+        danger_active: 0xba5963,
+    });
+
+impl ThemeDescriptor for ThemeId {
+    fn id(self) -> &'static str {
+        self.as_str()
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::QuakerDark => "默认深色",
+            Self::QuakerLight => "默认浅色",
+            Self::IdeaDarcula => "IDEA Darcula",
+            Self::IdeaLight => "IDEA Light",
+            Self::VscodeDark => "VS Code Dark+",
+            Self::VscodeLight => "VS Code Light+",
+            Self::GithubDark => "GitHub Dark",
+            Self::GithubLight => "GitHub Light",
+            Self::OneDark => "One Dark Pro",
+            Self::Nord => "Nord",
+        }
+    }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            Self::QuakerDark => "Obsidian · 曜石蓝宝深色",
+            Self::QuakerLight => "Porcelain · 凝脂钴蓝浅色",
+            Self::IdeaDarcula => "JetBrains New UI · 深色",
+            Self::IdeaLight => "JetBrains New UI · 浅色",
+            Self::VscodeDark => "VS Code · 深色",
+            Self::VscodeLight => "VS Code · 浅色",
+            Self::GithubDark => "GitHub · 深色",
+            Self::GithubLight => "GitHub · 浅色",
+            Self::OneDark => "Atom / VS Code · 深色",
+            Self::Nord => "Arctic · 深色",
+        }
+    }
+
+    fn palette(self) -> perch_ui::ThemePalette {
+        match self {
+            Self::QuakerDark => QUAKER_DARK_PALETTE,
+            Self::QuakerLight => QUAKER_LIGHT_PALETTE,
+            Self::IdeaDarcula => IDEA_DARCULA_PALETTE,
+            Self::IdeaLight => IDEA_LIGHT_PALETTE,
+            Self::VscodeDark => VSCODE_DARK_PALETTE,
+            Self::VscodeLight => VSCODE_LIGHT_PALETTE,
+            Self::GithubDark => GITHUB_DARK_PALETTE,
+            Self::GithubLight => GITHUB_LIGHT_PALETTE,
+            Self::OneDark => ONE_DARK_PALETTE,
+            Self::Nord => NORD_PALETTE,
+        }
+    }
+
+    fn toggled_mode_pair(self) -> Self {
+        self.toggled_mode_pair_for(Self::QuakerDark)
     }
 }
 
-/// Resolves the canonical `perch_ui::ThemePalette` for Quaker, applying Quaker's tuned
-/// Obsidian-Sapphire dark and Porcelain-Cobalt light palettes for the default pair.
+/// Resolves the canonical `perch_ui::ThemePalette` for a Quaker [`ThemeId`].
 #[inline]
 pub fn perch_palette(id: ThemeId) -> perch_ui::ThemePalette {
-    match id {
-        ThemeId::QuakerDark => quaker_dark_perch_palette(),
-        ThemeId::QuakerLight => quaker_light_perch_palette(),
-        _ => id.palette(),
-    }
+    id.palette()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -214,33 +615,12 @@ pub struct ThemeDefinition {
     pub palette: ThemePalette,
 }
 
-const QUAKER_THEME_IDS: [ThemeId; 10] = [
-    ThemeId::QuakerDark,
-    ThemeId::QuakerLight,
-    ThemeId::IdeaDarcula,
-    ThemeId::IdeaLight,
-    ThemeId::VscodeDark,
-    ThemeId::VscodeLight,
-    ThemeId::GithubDark,
-    ThemeId::GithubLight,
-    ThemeId::OneDark,
-    ThemeId::Nord,
-];
-
 static QUAKER_THEMES: LazyLock<[ThemeDefinition; 10]> = LazyLock::new(|| {
-    QUAKER_THEME_IDS.map(|id| {
-        let def = id.definition();
-        let (name, subtitle) = match id {
-            ThemeId::QuakerDark => ("默认深色", "Obsidian · 曜石蓝宝深色"),
-            ThemeId::QuakerLight => ("默认浅色", "Porcelain · 凝脂钴蓝浅色"),
-            _ => (def.name, def.subtitle),
-        };
-        ThemeDefinition {
-            id,
-            name,
-            subtitle,
-            palette: ThemePalette::from_perch(perch_palette(id)),
-        }
+    ThemeId::ALL.map(|id| ThemeDefinition {
+        id,
+        name: id.name(),
+        subtitle: id.subtitle(),
+        palette: ThemePalette::from_perch(perch_palette(id)),
     })
 });
 
@@ -253,14 +633,11 @@ pub fn theme_definition(id: ThemeId) -> ThemeDefinition {
         .iter()
         .copied()
         .find(|t| t.id == id)
-        .unwrap_or_else(|| {
-            let def = id.definition();
-            ThemeDefinition {
-                id,
-                name: def.name,
-                subtitle: def.subtitle,
-                palette: ThemePalette::from_perch(perch_palette(id)),
-            }
+        .unwrap_or_else(|| ThemeDefinition {
+            id,
+            name: id.name(),
+            subtitle: id.subtitle(),
+            palette: ThemePalette::from_perch(perch_palette(id)),
         })
 }
 
@@ -279,7 +656,6 @@ pub fn palette() -> ThemePalette {
 
 pub fn set_theme(cx: &mut App, id: ThemeId) {
     perch_ui::theme::set_theme(cx, id);
-    perch_ui::theme::set_blended_palette(cx, Some(perch_palette(id)));
 }
 
 pub fn project_initials(name: &str) -> String {
@@ -308,6 +684,7 @@ pub fn kind_label(kind: &str) -> &'static str {
     match kind {
         "cargo" => "Cargo",
         "maven" => "Maven",
+        "gradle" => "Gradle",
         "node" => "Node",
         _ => "Project",
     }
@@ -320,6 +697,8 @@ pub fn kind_color(kind: &str) -> u32 {
         ("cargo", ThemeMode::Light) => 0xa8501c,
         ("maven", ThemeMode::Dark) => 0xa992ff,
         ("maven", ThemeMode::Light) => 0x6338c9,
+        ("gradle", ThemeMode::Dark) => 0x4cc9f0,
+        ("gradle", ThemeMode::Light) => 0x0e7490,
         ("node", ThemeMode::Dark) => 0x5ee0b5,
         ("node", ThemeMode::Light) => 0x167858,
         _ => p.muted,
@@ -336,6 +715,8 @@ pub fn kind_avatar_colors(kind: &str) -> (u32, u32) {
         ("cargo", ThemeMode::Light) => (mix_hex(p.surface, 0xc25e22, 0.12), 0xa8501c),
         ("maven", ThemeMode::Dark) => (mix_hex(p.surface, 0x9b7ff8, 0.17), 0xb7a4ff),
         ("maven", ThemeMode::Light) => (mix_hex(p.surface, 0x6338c9, 0.11), 0x6338c9),
+        ("gradle", ThemeMode::Dark) => (mix_hex(p.surface, 0x38bdf8, 0.16), 0x7dd3fc),
+        ("gradle", ThemeMode::Light) => (mix_hex(p.surface, 0x0e7490, 0.12), 0x0e7490),
         (_, ThemeMode::Dark) => (mix_hex(p.surface, p.accent, 0.15), p.accent),
         (_, ThemeMode::Light) => (mix_hex(p.surface, p.accent, 0.11), p.accent),
     }
@@ -372,27 +753,8 @@ pub fn is_active_status(status: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn relative_luminance(c: Color) -> f64 {
-        fn channel(v: f32) -> f64 {
-            let v = f64::from(v.clamp(0.0, 1.0));
-            if v <= 0.03928 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        }
-        0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
-    }
-
-    fn contrast_ratio(a: Color, b: Color) -> f64 {
-        let la = relative_luminance(a);
-        let lb = relative_luminance(b);
-        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-        (hi + 0.05) / (lo + 0.05)
-    }
-
     #[test]
-    fn quaker_theme_bridge_preserves_obsidian_sapphire_wcag_and_legacy_ids() {
+    fn quaker_theme_descriptor_catalog_passes_perch_palette_gates_and_legacy_ids() {
         assert_eq!(all_themes().len(), 10);
         assert_eq!(ThemeId::from_id("default-dark"), Some(ThemeId::QuakerDark));
         assert_eq!(
@@ -412,35 +774,13 @@ mod tests {
         assert_eq!(light.panel, 0xeef2f7);
         assert_eq!(light.accent, 0x2563eb);
 
-        for id in QUAKER_THEME_IDS {
+        for id in ThemeId::ALL {
             let p = perch_palette(id);
-            for surface in [
-                p.background,
-                p.panel,
-                p.surface,
-                p.elevated,
-                p.console_bg,
-                p.selection,
-                p.hero_bg,
-            ] {
-                assert!(
-                    contrast_ratio(p.text, surface) >= 4.5,
-                    "theme {} text contrast too low",
-                    id.as_str()
-                );
-            }
-            assert!(contrast_ratio(p.on_accent, p.accent) >= 3.5);
-            assert!(contrast_ratio(p.on_danger, p.danger) >= 3.5);
-            if p.is_dark() {
-                assert!(relative_luminance(p.console_bg) < relative_luminance(p.panel));
-                assert!(relative_luminance(p.panel) < relative_luminance(p.background));
-                assert!(relative_luminance(p.background) < relative_luminance(p.surface));
-                assert!(relative_luminance(p.surface) < relative_luminance(p.elevated));
-            } else {
-                assert!(relative_luminance(p.panel) < relative_luminance(p.background));
-                assert!(relative_luminance(p.background) < relative_luminance(p.surface));
-                assert!(relative_luminance(p.surface) <= relative_luminance(p.elevated));
-            }
+            perch_ui::validate_palette(&p)
+                .unwrap_or_else(|err| panic!("theme {} failed palette gate: {err}", id.as_str()));
+            let frosted = p.frosted_backdrop();
+            assert!(frosted.panel.a < 1.0 && frosted.background.a < 1.0);
+            assert_eq!(frosted.text.a, 1.0);
         }
 
         assert_eq!(

@@ -2,20 +2,20 @@
 use crate::{
     catalog::{Target, utf8},
     env::EnvResolver,
+    gradle::QUARKUS_FAST_JAR_BIN,
+    jvm::{class_exists_in_classpath, discover_jvm_source_mains, is_valid_jvm_class_name},
     service::Launch,
     store::Config,
 };
 use anyhow::{Context, Result, ensure};
-use regex::Regex;
 use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, HashSet},
     env, fs,
     io::{ErrorKind, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::LazyLock,
 };
 
 fn child_text<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
@@ -68,66 +68,11 @@ fn reactor(module: &Path) -> Result<PathBuf> {
     Ok(root.to_owned())
 }
 
-static PACKAGE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^\s*package\s+([\w.]+)").unwrap());
-static JAVA_MAIN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bstatic\s+void\s+main\s*\(").unwrap());
-static KOTLIN_MAIN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^fun\s+main\s*\(").unwrap());
-static BOOT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\s*@(?:org\.springframework\.boot\.autoconfigure\.)?SpringBootApplication\b")
-        .unwrap()
-});
-static JVM_NAME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"@file:JvmName\("([\w$]+)"\)"#).unwrap());
-
-fn boot_classes(module: &Path) -> Result<BTreeSet<String>> {
-    let mut classes = BTreeSet::new();
-    for (folder, extension) in [("java", "java"), ("kotlin", "kt")] {
-        let source = module.join("src/main").join(folder);
-        if !source.is_dir() || crate::platform::canonicalize(&source)? != source {
-            continue;
-        }
-        let mut stack = vec![source];
-        while let Some(dir) = stack.pop() {
-            for entry in fs::read_dir(dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                let ty = entry.file_type()?;
-                if ty.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-                if !ty.is_file() || path.extension().and_then(|e| e.to_str()) != Some(extension) {
-                    continue;
-                }
-                let body = fs::read_to_string(&path)?;
-                if !BOOT.is_match(&body) {
-                    continue;
-                }
-                let stem = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .context("无效源码文件名")?;
-                let name = if extension == "java" && JAVA_MAIN.is_match(&body) {
-                    stem.to_owned()
-                } else if extension == "kt" && KOTLIN_MAIN.is_match(&body) {
-                    JVM_NAME
-                        .captures(&body)
-                        .map(|m| m[1].to_owned())
-                        .unwrap_or_else(|| format!("{stem}Kt"))
-                } else {
-                    continue;
-                };
-                let class = PACKAGE
-                    .captures(&body)
-                    .map(|m| format!("{}.{}", &m[1], name))
-                    .unwrap_or(name);
-                classes.insert(class);
-            }
-        }
-    }
-    Ok(classes)
+fn has_quarkus_maven_plugin(project: Node<'_, '_>) -> bool {
+    project.descendants().any(|n| {
+        n.has_tag_name("plugin")
+            && child_text(n, "artifactId") == Some("quarkus-maven-plugin")
+    })
 }
 
 pub fn discover(dir: &Path, descend_modules: bool) -> Result<Vec<Target>> {
@@ -158,7 +103,7 @@ pub fn discover(dir: &Path, descend_modules: bool) -> Result<Vec<Target>> {
         if child_text(project, "packaging") == Some("pom") {
             continue;
         }
-        let mut mains = boot_classes(&module)?;
+        let mut mains = discover_jvm_source_mains(&module)?;
         let properties = project.children().find(|n| n.has_tag_name("properties"));
         for node in project
             .descendants()
@@ -173,14 +118,12 @@ pub fn discover(dir: &Path, descend_modules: bool) -> Result<Vec<Target>> {
                 };
                 name = value;
             }
-            if name.split('.').all(|part| {
-                !part.is_empty()
-                    && part
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
-            }) {
+            if is_valid_jvm_class_name(name) {
                 mains.insert(name.to_owned());
             }
+        }
+        if mains.is_empty() && has_quarkus_maven_plugin(project) {
+            mains.insert(QUARKUS_FAST_JAR_BIN.to_owned());
         }
         if mains.is_empty() {
             continue;
@@ -615,6 +558,36 @@ pub fn build(
         .write(true)
         .open(root.join("target/.quaker-maven.lock"))?;
     lock.try_lock().context("Maven 工作区正在构建")?;
+    if cfg.bin == QUARKUS_FAST_JAR_BIN {
+        let status = mvn
+            .arg(format!("-Dquarkus.profile={profile}"))
+            .args(["compile", "quarkus:build"])
+            .status()
+            .with_context(|| format!("调用 Maven 构建程序 {}", mvn_program.display()))?;
+        ensure!(
+            status.success(),
+            "Maven Quarkus 构建失败（{status}），请查看构建输出"
+        );
+        let fast_jar = module.join("target/quarkus-app/quarkus-run.jar");
+        ensure!(
+            fast_jar.is_file(),
+            "未找到 Quarkus 构建产物 {}",
+            fast_jar.display()
+        );
+        let mut argv = cfg.jvm_args.clone();
+        argv.extend([
+            format!("-Dquarkus.profile={profile}"),
+            "-jar".into(),
+            utf8(&fast_jar)?.to_owned(),
+        ]);
+        argv.extend(cfg.args.iter().cloned());
+        return Ok(Launch {
+            executable: java,
+            args: argv,
+            cwd: root.to_owned(),
+            env: opts.env,
+        });
+    }
     let status = mvn
         .arg(format!("-Dprofiles.active={profile}"))
         .args([
@@ -631,19 +604,17 @@ pub fn build(
         "Maven 编译失败（{status}），请查看构建输出"
     );
     let classes = module.join("target/classes");
-    let main = PathBuf::from(cfg.bin.replace('.', "/")).with_extension("class");
+    let deps = fs::read_to_string(module.join("target/quaker-classpath.txt"))
+        .context("读取 Maven 运行时 classpath")?;
+    let entries: Vec<PathBuf> = std::iter::once(classes)
+        .chain(env::split_paths(deps.trim()).filter(|p| !p.as_os_str().is_empty()))
+        .collect();
     ensure!(
-        main.components().all(|c| matches!(c, Component::Normal(_)))
-            && classes.join(&main).is_file(),
+        class_exists_in_classpath(&cfg.bin, &entries),
         "未编译出主类 {}，请检查模块的 mainClass",
         cfg.bin
     );
-    let deps = fs::read_to_string(module.join("target/quaker-classpath.txt"))
-        .context("读取 Maven 运行时 classpath")?;
-    let cp = env::join_paths(
-        std::iter::once(classes)
-            .chain(env::split_paths(deps.trim()).filter(|p| !p.as_os_str().is_empty())),
-    )?;
+    let cp = env::join_paths(&entries)?;
     let mut argv = cfg.jvm_args.clone();
     argv.extend([
         format!("-Dspring.profiles.active={profile}"),

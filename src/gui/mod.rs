@@ -34,9 +34,9 @@ pub(crate) const APP_NAME: &str = "Quaker";
 pub(crate) const APP_ID: &str = "dev.quaker.desktop";
 /// macOS traffic-light origin `(13, 15)`: horizontally centered inside the `80px` macOS Slim Rail
 /// (`13 + 54 + 13 = 80px`) and vertically centered inside `44px` headers (`15 + 14 + 15 = 44px`).
-pub(crate) const MACOS_TRAFFIC_LIGHT_POS: (f32, f32) = (13.0, 15.0);
-pub(crate) const MACOS_SLIM_RAIL_MIN_WIDTH: f32 = 80.0;
-pub(crate) const MACOS_HEADER_MIN_HEIGHT: f32 = 44.0;
+pub(crate) const MACOS_TRAFFIC_LIGHT_POS: (f32, f32) = perch_ui::shell::MACOS_SLIM_TRAFFIC_LIGHT_POS;
+pub(crate) const MACOS_SLIM_RAIL_MIN_WIDTH: f32 = perch_ui::shell::SLIM_RAIL_WIDTH;
+pub(crate) const MACOS_HEADER_MIN_HEIGHT: f32 = perch_ui::shell::UNIFIED_HEADER_HEIGHT;
 
 pub fn run_gui() -> Result<()> {
     #[cfg(target_os = "linux")]
@@ -55,7 +55,10 @@ fn bind_quaker_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("tab", views::Tab, None),
         KeyBinding::new("shift-tab", views::TabPrev, None),
+        KeyBinding::new("secondary-,", views::OpenSettings, None),
         KeyBinding::new("secondary-b", views::ToggleSidebar, None),
+        KeyBinding::new("secondary-k", views::FocusSearch, None),
+        KeyBinding::new("secondary-f", views::FindLogs, None),
         KeyBinding::new("secondary-a", views::LogSelectAll, Some("LogConsole")),
         KeyBinding::new("secondary-c", views::LogCopy, Some("LogConsole")),
     ]);
@@ -151,7 +154,7 @@ fn run_desktop_session(instance: instance::Instance) {
         if let Some(ref mut tray_owner) = *tray_for_run.borrow_mut() {
             tray_owner.ensure_initialized_on_ui_thread();
         }
-        perch_ui::init(cx, perch_ui::ThemeId::QuakerDark);
+        perch_ui::init(cx, crate::gui::theme::ThemeId::QuakerDark);
         bind_quaker_keys(cx);
         open_quaker_window(
             cx,
@@ -222,7 +225,7 @@ fn run_desktop_session(instance: instance::Instance) {
             .with_assets(quaker_assets())
             .run(move |cx: &mut App| {
                 tray_for_run.borrow_mut().ensure_initialized_on_ui_thread();
-                perch_ui::init(cx, perch_ui::ThemeId::QuakerDark);
+                perch_ui::init(cx, crate::gui::theme::ThemeId::QuakerDark);
                 bind_quaker_keys(cx);
                 open_quaker_window(cx, tx_for_run, next_resume, req_for_run, ctrl_for_run);
             });

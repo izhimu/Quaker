@@ -59,27 +59,60 @@ pub(super) fn render_rows(
     state: ListState,
     view: Rc<Projection>,
     selection: Range<usize>,
+    search_matches: Rc<Vec<SearchMatch>>,
+    active_match_idx: Option<usize>,
     frame: Rc<RefCell<PaintedRows>>,
 ) -> impl IntoElement {
     let c = palette();
     list(state, move |ix, window, _| {
         let row = &view.rows[ix];
         let line = &row.line;
-        let highlights = line.highlights.iter().map(|(r, k)| (r.clone(), k.style(&c)));
+        let base_highlights: Vec<(Range<usize>, HighlightStyle)> = line
+            .highlights
+            .iter()
+            .map(|(r, k)| (r.clone(), k.style(&c)))
+            .collect();
+        let match_start = search_matches.partition_point(|m| m.row_ix < ix);
+        let mut match_highlights = Vec::new();
+        for (offset, m) in search_matches[match_start..].iter().enumerate() {
+            if m.row_ix != ix {
+                break;
+            }
+            let global_idx = match_start + offset;
+            let is_active = active_match_idx == Some(global_idx);
+            let style = if is_active {
+                HighlightStyle {
+                    background_color: Some(with_opacity(c.warning, 0.72)),
+                    color: Some(rgb(c.background).into()),
+                    ..Default::default()
+                }
+            } else {
+                HighlightStyle {
+                    background_color: Some(with_opacity(c.warning, 0.28)),
+                    ..Default::default()
+                }
+            };
+            match_highlights.push((m.range.clone(), style));
+        }
         let lo = selection
             .start
             .saturating_sub(row.start)
             .min(line.text.len());
         let hi = selection.end.saturating_sub(row.start).min(line.text.len());
         let text = StyledText::new(line.text.clone());
+        let combined = if match_highlights.is_empty() {
+            base_highlights
+        } else {
+            combine_highlights(base_highlights, match_highlights).collect()
+        };
         let text = if lo < hi {
             let selected = HighlightStyle {
                 background_color: Some(rgb(c.selection).into()),
                 ..Default::default()
             };
-            text.with_highlights(combine_highlights(highlights, [(lo..hi, selected)]))
+            text.with_highlights(combine_highlights(combined, [(lo..hi, selected)]))
         } else {
-            text.with_highlights(highlights)
+            text.with_highlights(combined)
         };
         let layout = text.layout().clone();
         let frame = frame.clone();

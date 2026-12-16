@@ -197,10 +197,32 @@ class CargoIPC(unittest.TestCase):
         self.assertNotIn("private-test-value", proc.stdout)
         replies = [json.loads(line) for line in proc.stdout.splitlines()]
         self.assertEqual([r["id"] for r in replies], [1, 2, 3, 4, 5])
-        self.assertEqual(len(replies[1]["result"]["tools"]), 2)
+        self.assertEqual(len(replies[1]["result"]["tools"]), 20)
         self.assertEqual(replies[2]["result"]["structuredContent"], ctx)
         self.assertEqual(replies[3]["result"]["structuredContent"], team)
         self.assertEqual(replies[4]["error"]["code"], -32602)
+
+        ext_messages = [
+            {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                                                         "clientInfo": {"name": "integration", "version": "1"}}},
+            {"method": "notifications/initialized"},
+            {"id": 2, "method": "tools/call", "params": {"name": "quaker_workspace", "arguments": {}}},
+            {"id": 3, "method": "tools/call", "params": {"name": "quaker_status", "arguments": {"config_id": api["id"]}}},
+            {"id": 4, "method": "tools/call", "params": {"name": "quaker_log_retention"}},
+            {"id": 5, "method": "tools/call", "params": {"name": "quaker_configure", "arguments": {
+                "scope": "target", "target_id": api["id"], "mode": "set", "args": ["--mcp-configured"]
+            }}},
+        ]
+        ext_proc = subprocess.run([binary, "stdio"], env=dict(os.environ, XDG_RUNTIME_DIR=str(self.runtime)),
+                                  input="".join(json.dumps(dict(jsonrpc="2.0", **m)) + "\n" for m in ext_messages),
+                                  text=True, capture_output=True, timeout=15, check=True)
+        ext_replies = [json.loads(line) for line in ext_proc.stdout.splitlines()]
+        self.assertEqual([r["id"] for r in ext_replies], [1, 2, 3, 4, 5])
+        self.assertEqual(len(ext_replies[1]["result"]["structuredContent"]["projects"]), 2)
+        self.assertEqual(ext_replies[2]["result"]["structuredContent"]["config"]["id"], api["id"])
+        self.assertIsNone(ext_replies[2]["result"]["structuredContent"]["instance"])
+        self.assertIn("policy", ext_replies[3]["result"]["structuredContent"])
+        self.assertEqual(ext_replies[4]["result"]["structuredContent"]["args"], ["--mcp-configured"])
         self.call("remove_from_group", group_id=gid, project_ids=[members[1]])
         self.end_daemon(self.daemon)
         self.launch_daemon()
@@ -1316,6 +1338,110 @@ QUAKER_APP_ENV = "from module"
         self.assertFalse(err["ok"])
         self.assertEqual(err["error"]["code"], "TOOLCHAIN_MISSING")
         self.assertIn("[pnpm]", err["error"]["message"])
+
+    def test_gradle_jvm_and_bun_fullstack_support(self):
+        # 1. Gradle multi-project (Ktor + Quarkus) & gradle:jvm settings inheritance
+        groot = self.root / "gradle-workspace"
+        api = groot / "services/api"
+        (api / "src/main/kotlin/demo").mkdir(parents=True)
+        (groot / "settings.gradle.kts").write_text(
+            'rootProject.name = "jvm-suite"\ninclude(":services:api")\n'
+        )
+        (api / "build.gradle.kts").write_text(
+            'plugins { kotlin("jvm"); application }\n'
+            'application { mainClass.set("io.ktor.server.netty.EngineMain") }\n'
+        )
+        (api / "src/main/kotlin/demo/App.kt").write_text(
+            'package demo\nfun main(args: Array<String>) {}\n'
+        )
+        gconfigs = self.call("import", path=str(groot))
+        self.assertEqual(
+            [(c["kind"], c["package"], c["bin"]) for c in gconfigs],
+            [
+                ("gradle", "api", "demo.AppKt"),
+                ("gradle", "api", "io.ktor.server.netty.EngineMain"),
+            ],
+        )
+        self.call("type_configure", kind="gradle", argument_kind="jvm", args=["-Xmx1g"])
+        self.assertEqual(
+            self.call("type_settings", kind="gradle", argument_kind="jvm")["args"],
+            ["-Xmx1g"],
+        )
+        refreshed = [c for c in self.call("list") if c["kind"] == "gradle"]
+        self.assertTrue(
+            all((c["jvm_args"], c["jvm_args_source"]) == (["-Xmx1g"], "type") for c in refreshed)
+        )
+        # Verify gradlew wrapper invocation & build log capture
+        jdk = self.root / "gradle-jdk"
+        (jdk / "bin").mkdir(parents=True)
+        (jdk / "bin/java").touch()
+        gradlew = groot / "gradlew"
+        gradlew.write_text('#!/bin/sh\necho "gradlew invoked: $*"\nexit 1\n')
+        gradlew.chmod(0o755)
+        self.call("configure", config_id=gconfigs[0]["id"], argument_kind="env", args=[f"JAVA_HOME={jdk}"])
+        g_err = self.rpc("start", config_id=gconfigs[0]["id"])
+        self.assertEqual(g_err["error"]["code"], "BUILD_FAILED")
+        g_run = self.call("runs", config_id=gconfigs[0]["id"])[0]
+        g_log = self.call("logs", run_id=g_run["id"], stream="build")["text"]
+        self.assertIn(":services:api:quakerRuntimeClasspath", g_log)
+        self.assertNotIn("-x test", g_log)
+
+        # Explicit invalid JAVA_HOME must fail loudly instead of silently falling back
+        self.call(
+            "configure",
+            config_id=gconfigs[0]["id"],
+            argument_kind="env",
+            args=[f"JAVA_HOME={self.root / 'missing-jdk'}"],
+        )
+        bad_jdk = self.rpc("start", config_id=gconfigs[0]["id"])
+        self.assertFalse(bad_jdk["ok"])
+        self.assertIn("无效的 Java Home", bad_jdk["error"]["message"])
+
+        # 2. Bun + Next.js / Wrangler full-stack JS project without requiring Node.js
+        bun_proj = self.root / "bun-fullstack"
+        bun_proj.mkdir()
+        (bun_proj / "package.json").write_text(json.dumps({
+            "name": "bun-edge",
+            "packageManager": "bun@1.2.4",
+            "scripts": {
+                "web": "next dev --turbopack",
+                "worker": "wrangler dev",
+                "build": "next build",
+                "typecheck": "tsc --noEmit",
+            },
+        }))
+        bconfigs = self.call("import", path=str(bun_proj))
+        self.assertEqual([c["bin"] for c in bconfigs], ["web", "worker"])
+
+        # 3. Auto-probing project-required toolchains (bun & gradle when gradlew is removed)
+        gradlew.unlink()
+        snap = self.call("env_check", refresh=True)
+        by_id = {item["id"]: item for item in snap["environments"]}
+        self.assertTrue(by_id["bun"]["enabled"])
+        self.assertNotEqual(by_id["bun"]["status"], "disabled")
+        self.assertEqual(by_id["bun"]["related_projects"], 1)
+        self.assertTrue(by_id["gradle"]["enabled"])
+        self.assertNotEqual(by_id["gradle"]["status"], "disabled")
+
+        # 4. Blueprint import rejects non-empty blueprints when 0 nodes match locally
+        bad_bp = self.rpc(
+            "import_stack",
+            blueprint={
+                "schema": "quaker.stack.v2-blueprint",
+                "name": "unmatched-stack",
+                "nodes": [
+                    {
+                        "config_id": "non-existent-id",
+                        "project_name": "no-such-project",
+                        "target_name": "no-such-target",
+                        "kind": "cargo",
+                    }
+                ],
+                "edges": [],
+            },
+        )
+        self.assertFalse(bad_bp["ok"])
+        self.assertEqual(bad_bp["error"]["code"], "INVALID")
 
 
 if __name__ == "__main__":

@@ -5,8 +5,10 @@ pub mod cli;
 #[cfg(all(target_os = "linux", feature = "gui"))]
 pub use platform::desktop_entry;
 pub mod env;
+mod gradle;
 #[cfg(feature = "gui")]
 pub mod gui;
+mod jvm;
 pub mod launcher;
 mod maven;
 pub use maven::{BuildChange, BuildPreferences, BuildPreferencesView, KotlinMode, Runner};
@@ -18,7 +20,10 @@ pub mod runtime;
 mod service;
 mod store;
 pub mod update;
-pub use orchestration::{OrchestrationNodeState, OrchestrationSnapshot, compute_layers};
+pub use orchestration::{
+    BlueprintLocalTarget, ImportStackResult, OrchestrationNodeState, OrchestrationSnapshot,
+    ResolvedBlueprint, compute_layers, parse_and_resolve_blueprint,
+};
 pub use store::{
     ReadinessProbe, Stack, StackEdge, StackEnvVar, StackItem, StackItemInput,
     effective_stack_member_env, resolve_env_interpolation,
@@ -37,7 +42,7 @@ use std::{
     io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, RwLock, mpsc},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use store::{Config, Run, Store};
 
@@ -97,12 +102,9 @@ pub enum ArgumentKind {
 
 impl ArgumentKind {
     fn check_project_kind(self, kind: &str) -> Result<()> {
-        let supports_jvm = adapter::AdapterRegistry::builtin()
-            .get(kind)
-            .is_some_and(|a| a.metadata().supports_jvm_args);
         ensure!(
-            self != Self::Jvm || supports_jvm,
-            invalid("JVM 参数仅支持 Maven 项目")
+            self != Self::Jvm || adapter::supports_jvm_args(kind),
+            invalid("JVM 参数仅支持 Maven 或 Gradle 项目")
         );
         Ok(())
     }
@@ -112,7 +114,7 @@ impl ArgumentKind {
         self.check_project_kind(kind)?;
         Ok(match self {
             Self::App => kind.to_owned(),
-            Self::Jvm => "maven:jvm".to_owned(),
+            Self::Jvm => format!("{kind}:jvm"),
             Self::Env => format!("{kind}:env"),
         })
     }
@@ -302,6 +304,85 @@ struct EnvInstallStatusParams {
 struct EnvByJobParams {
     job_id: String,
 }
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogRetentionPolicy {
+    #[serde(default = "default_retention_auto")]
+    pub auto_cleanup: bool,
+    /// Maximum age in days for finished run logs (`0` disables age-based pruning).
+    #[serde(default = "default_retention_days")]
+    pub max_age_days: u32,
+    /// Maximum total size in MiB across finished run logs (`0` disables size-based pruning).
+    #[serde(default = "default_retention_mb")]
+    pub max_total_mb: u64,
+}
+
+fn default_retention_auto() -> bool {
+    true
+}
+
+fn default_retention_days() -> u32 {
+    7
+}
+
+fn default_retention_mb() -> u64 {
+    1024
+}
+
+impl Default for LogRetentionPolicy {
+    fn default() -> Self {
+        Self {
+            auto_cleanup: default_retention_auto(),
+            max_age_days: default_retention_days(),
+            max_total_mb: default_retention_mb(),
+        }
+    }
+}
+
+impl LogRetentionPolicy {
+    pub fn normalized(self) -> Self {
+        Self {
+            auto_cleanup: self.auto_cleanup,
+            max_age_days: self.max_age_days.min(365),
+            max_total_mb: self.max_total_mb.min(102_400),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LogStorageStats {
+    pub total_bytes: u64,
+    pub cleanable_bytes: u64,
+    pub finished_runs: usize,
+    pub active_runs: usize,
+    pub expired_runs: usize,
+    pub expired_bytes: u64,
+    pub policy: LogRetentionPolicy,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LogCleanupReport {
+    pub deleted_runs: usize,
+    pub freed_bytes: u64,
+    pub cleanup_pending: bool,
+    pub stats: LogStorageStats,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportStackParams {
+    blueprint: Value,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CleanupLogsParams {
+    #[serde(default)]
+    force_all: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EnvByIdParams {
@@ -348,6 +429,7 @@ pub(crate) struct Backend {
     pub(crate) db: Store,
     pub(crate) runs: PathBuf,
     pending_log_deletions: PathBuf,
+    retention_path: PathBuf,
     busy: Mutex<HashSet<String>>,
     cpu_history: Mutex<runtime::CpuHistory>,
     adapters: adapter::AdapterRegistry,
@@ -732,6 +814,121 @@ impl Backend {
         Ok(())
     }
 
+    fn load_log_retention(&self) -> LogRetentionPolicy {
+        fs::read_to_string(&self.retention_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<LogRetentionPolicy>(&raw).ok())
+            .map(LogRetentionPolicy::normalized)
+            .unwrap_or_default()
+    }
+
+    fn save_log_retention(&self, policy: LogRetentionPolicy) -> Result<LogRetentionPolicy> {
+        let normalized = policy.normalized();
+        let data = serde_json::to_string_pretty(&normalized)?;
+        let parent = self
+            .retention_path
+            .parent()
+            .context("无效的日志保留策略目录")?;
+        fs::create_dir_all(parent)?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        std::io::Write::write_all(&mut temp, data.as_bytes())?;
+        temp.persist(&self.retention_path)?;
+        Ok(normalized)
+    }
+
+    fn inspect_runs_for_retention(&self) -> Result<(Vec<RetentionCandidate>, usize, u64)> {
+        let rows = self.db.list_runs_for_retention()?;
+        let mut finished = Vec::new();
+        let mut active_runs = 0usize;
+        let mut active_bytes = 0u64;
+        for (order, (run_id, config_id, status)) in rows.into_iter().enumerate() {
+            let (bytes, modified) = inspect_log_dir(&self.runs.join(&run_id));
+            if matches!(status.as_str(), "exited" | "failed") {
+                finished.push(RetentionCandidate {
+                    run_id,
+                    config_id,
+                    bytes,
+                    modified,
+                    order,
+                });
+            } else {
+                active_runs += 1;
+                active_bytes = active_bytes.saturating_add(bytes);
+            }
+        }
+        Ok((finished, active_runs, active_bytes))
+    }
+
+    fn log_storage_stats(&self) -> Result<LogStorageStats> {
+        let policy = self.load_log_retention();
+        let (finished, active_runs, active_bytes) = self.inspect_runs_for_retention()?;
+        let cleanable_bytes: u64 = finished
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(r.bytes));
+        let total_bytes = active_bytes.saturating_add(cleanable_bytes);
+        let expired = select_runs_for_retention(&finished, &policy, SystemTime::now());
+        let expired_bytes = expired
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(r.bytes));
+        Ok(LogStorageStats {
+            total_bytes,
+            cleanable_bytes,
+            finished_runs: finished.len(),
+            active_runs,
+            expired_runs: expired.len(),
+            expired_bytes,
+            policy,
+        })
+    }
+
+    fn cleanup_logs(&self, force_all: bool) -> Result<LogCleanupReport> {
+        let policy = self.load_log_retention();
+        let (finished, _, _) = self.inspect_runs_for_retention()?;
+        let selected: Vec<RetentionCandidate> = if force_all {
+            finished
+        } else {
+            select_runs_for_retention(&finished, &policy, SystemTime::now())
+        };
+        let busy_configs: HashSet<String> = self.busy.lock().unwrap().clone();
+        let mut candidates = Vec::new();
+        let mut expected_bytes = 0u64;
+        for item in selected {
+            if !busy_configs.contains(&item.config_id) {
+                expected_bytes = expected_bytes.saturating_add(item.bytes);
+                candidates.push(item);
+            }
+        }
+        let ids: Vec<String> = candidates.iter().map(|c| c.run_id.clone()).collect();
+        let mut moved = Vec::new();
+        let deleted = match self
+            .db
+            .delete_finished_runs_by_ids(&ids, |ids| self.stage_run_logs(ids, &mut moved))
+        {
+            Ok(deleted) => deleted,
+            Err(error) => {
+                Self::restore_staged_logs(moved);
+                return Err(error);
+            }
+        };
+        let deleted_set: HashSet<&str> = deleted.iter().map(String::as_str).collect();
+        let freed_bytes = if deleted.len() == candidates.len() {
+            expected_bytes
+        } else {
+            candidates
+                .iter()
+                .filter(|c| deleted_set.contains(c.run_id.as_str()))
+                .fold(0u64, |acc, c| acc.saturating_add(c.bytes))
+        };
+        let cleanup_pending = self.cleanup_staged_logs(&deleted);
+        let stats = self.log_storage_stats()?;
+        Ok(LogCleanupReport {
+            deleted_runs: deleted.len(),
+            freed_bytes,
+            cleanup_pending,
+            stats,
+        })
+    }
+
     fn handle(&self, req: Request) -> Result<Value> {
         let p = req.params;
         Ok(match req.method.as_str() {
@@ -900,6 +1097,44 @@ impl Backend {
                 let stack = self.db.stack(&input.stack_id)?;
                 orchestration::export_stack_blueprint(&stack)
             }
+            "import_stack" => {
+                let input: ImportStackParams = decode(p)?;
+                let projects = self.db.projects()?;
+                let local_targets: Vec<BlueprintLocalTarget> = projects
+                    .into_iter()
+                    .flat_map(|proj| {
+                        let project_name = proj.name;
+                        let kind = proj.kind;
+                        proj.targets.into_iter().map(move |t| BlueprintLocalTarget {
+                            config_id: t.config_id,
+                            project_name: project_name.clone(),
+                            target_name: t.name,
+                            kind: kind.clone(),
+                        })
+                    })
+                    .collect();
+                let resolved = parse_and_resolve_blueprint(
+                    &input.blueprint,
+                    input.name.as_deref(),
+                    &local_targets,
+                )?;
+                let imported_edges = resolved.edges.len();
+                let stack = self.db.create_stack(
+                    &resolved.name,
+                    &resolved.description,
+                    &resolved.items,
+                    &resolved.env,
+                    Some(&resolved.failure_policy),
+                    Some(&resolved.edges),
+                )?;
+                json!(ImportStackResult {
+                    stack,
+                    matched_nodes: resolved.matched_nodes,
+                    unmatched_nodes: resolved.unmatched_nodes,
+                    imported_edges,
+                    skipped_edges: resolved.skipped_edges,
+                })
+            }
             "stack_orchestration_status" => {
                 let input: ByStack = decode(p)?;
                 json!(self.orchestration.status(&input.stack_id))
@@ -946,6 +1181,19 @@ impl Backend {
             "delete_runs" => {
                 let input: ByRuns = decode(p)?;
                 json!(self.delete_runs(&input.config_id, &input.run_ids)?)
+            }
+            "log_retention_status" => {
+                let _: Empty = decode(p)?;
+                json!(self.log_storage_stats()?)
+            }
+            "set_log_retention" => {
+                let policy: LogRetentionPolicy = decode(p)?;
+                let _ = self.save_log_retention(policy)?;
+                json!(self.log_storage_stats()?)
+            }
+            "cleanup_logs" => {
+                let input: CleanupLogsParams = decode(p)?;
+                json!(self.cleanup_logs(input.force_all)?)
             }
             "runs" => {
                 let id = decode::<ByConfig>(p)?.config_id;
@@ -1202,6 +1450,7 @@ pub fn run() -> Result<()> {
         db: Store::open(&state.join("state.db"))?,
         runs,
         pending_log_deletions,
+        retention_path: state.join("log-retention.json"),
         busy: Mutex::default(),
         cpu_history: Mutex::default(),
         adapters: adapter::AdapterRegistry::builtin(),
@@ -1211,6 +1460,29 @@ pub fn run() -> Result<()> {
     });
     if let Err(error) = backend.recover_log_deletions() {
         eprintln!("恢复运行日志删除失败：{error:#}");
+    }
+    if backend.load_log_retention().auto_cleanup
+        && let Err(error) = backend.cleanup_logs(false)
+    {
+        eprintln!("启动自动清理过期日志失败：{error:#}");
+    }
+    {
+        let bg = backend.clone();
+        let _ = std::thread::Builder::new()
+            .name("quaker-log-retention".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(6 * 3600));
+                    if bg.restart_reply.read().unwrap().is_none() {
+                        break;
+                    }
+                    if bg.load_log_retention().auto_cleanup
+                        && let Err(error) = bg.cleanup_logs(false)
+                    {
+                        eprintln!("定时清理过期日志失败：{error:#}");
+                    }
+                }
+            });
     }
     match fs::remove_file(&socket) {
         Ok(()) => {}
@@ -1243,6 +1515,80 @@ pub fn run() -> Result<()> {
     write_reply(&mut reply, Ok(json!({"pid": std::process::id()})))
 }
 
+#[derive(Clone, Debug)]
+struct RetentionCandidate {
+    run_id: String,
+    config_id: String,
+    bytes: u64,
+    modified: Option<SystemTime>,
+    order: usize,
+}
+
+fn inspect_log_dir(dir: &Path) -> (u64, Option<SystemTime>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (0, None);
+    };
+    let mut total = 0u64;
+    let mut newest: Option<SystemTime> = fs::metadata(dir).ok().and_then(|m| m.modified().ok());
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+            if let Ok(mtime) = meta.modified()
+                && newest.is_none_or(|prev| mtime > prev)
+            {
+                newest = Some(mtime);
+            }
+        }
+    }
+    (total, newest)
+}
+
+fn select_runs_for_retention(
+    finished: &[RetentionCandidate],
+    policy: &LogRetentionPolicy,
+    now: SystemTime,
+) -> Vec<RetentionCandidate> {
+    let mut remove = vec![false; finished.len()];
+    if policy.max_age_days > 0 {
+        let max_age = Duration::from_secs(u64::from(policy.max_age_days) * 86_400);
+        for (idx, item) in finished.iter().enumerate() {
+            if let Some(mtime) = item.modified
+                && now.duration_since(mtime).unwrap_or_default() >= max_age
+            {
+                remove[idx] = true;
+            }
+        }
+    }
+    if policy.max_total_mb > 0 {
+        let limit_bytes = policy.max_total_mb.saturating_mul(1024 * 1024);
+        let mut remaining: Vec<usize> = (0..finished.len()).filter(|&i| !remove[i]).collect();
+        remaining.sort_by(|&a, &b| {
+            finished[a]
+                .modified
+                .cmp(&finished[b].modified)
+                .then_with(|| finished[a].order.cmp(&finished[b].order))
+        });
+        let mut total_remaining: u64 = remaining
+            .iter()
+            .fold(0u64, |acc, &i| acc.saturating_add(finished[i].bytes));
+        for idx in remaining {
+            if total_remaining <= limit_bytes {
+                break;
+            }
+            remove[idx] = true;
+            total_remaining = total_remaining.saturating_sub(finished[idx].bytes);
+        }
+    }
+    finished
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| remove[i].then_some(item.clone()))
+        .collect()
+}
+
 #[cfg(test)]
 mod perf_tests {
     use super::*;
@@ -1270,5 +1616,53 @@ mod perf_tests {
         assert_eq!(grown["unchanged"], false);
         assert_eq!(grown["file_len"], 19);
         assert_eq!(grown["text"], "hello world\nline 2\n");
+    }
+
+    #[test]
+    fn log_retention_selects_expired_and_oversized_oldest_runs_only() {
+        let now = SystemTime::now();
+        let day = Duration::from_secs(86_400);
+        let mb = 1024 * 1024;
+        let candidates = vec![
+            RetentionCandidate {
+                run_id: "old-age".into(),
+                config_id: "c1".into(),
+                bytes: 2 * mb,
+                modified: Some(now - day * 10),
+                order: 0,
+            },
+            RetentionCandidate {
+                run_id: "recent-oldest".into(),
+                config_id: "c1".into(),
+                bytes: 3 * mb,
+                modified: Some(now - day * 2),
+                order: 1,
+            },
+            RetentionCandidate {
+                run_id: "recent-newest".into(),
+                config_id: "c2".into(),
+                bytes: 2 * mb,
+                modified: Some(now - Duration::from_secs(60)),
+                order: 2,
+            },
+        ];
+
+        // Age > 7d removes `old-age`; remaining 5 MiB > 3 MiB limit evicts `recent-oldest`.
+        let policy = LogRetentionPolicy {
+            auto_cleanup: true,
+            max_age_days: 7,
+            max_total_mb: 3,
+        };
+        let picked = select_runs_for_retention(&candidates, &policy, now);
+        let ids: Vec<&str> = picked.iter().map(|c| c.run_id.as_str()).collect();
+        assert_eq!(ids, vec!["old-age", "recent-oldest"]);
+
+        // Zero disables both limits.
+        let unlimited = LogRetentionPolicy {
+            auto_cleanup: true,
+            max_age_days: 0,
+            max_total_mb: 0,
+        };
+        assert!(select_runs_for_retention(&candidates, &unlimited, now).is_empty());
     }
 }

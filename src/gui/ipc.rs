@@ -233,6 +233,7 @@ impl IpcError {
                     | "delete_stack"
                     | "clone_stack"
                     | "export_stack"
+                    | "import_stack"
                     | "stack_orchestration_status"
                     | "cancel_stack_orchestration"
                     | "start_stack"
@@ -250,6 +251,12 @@ impl IpcError {
                 Some("当前后台版本不支持删除运行记录。请使用新版 Quaker 重启后台后重试。")
             } else if method == "delete_runs" && error.message == "未知方法" {
                 Some("当前后台版本不支持批量删除运行记录。请使用新版 Quaker 重启后台后重试。")
+            } else if matches!(
+                method,
+                "log_retention_status" | "set_log_retention" | "cleanup_logs"
+            ) && error.message == "未知方法"
+            {
+                Some("当前后台版本不支持日志保留策略与自动清理。请使用新版 Quaker 重启后台后重试。")
             } else if method == "delete_project" && error.message == "未知方法" {
                 Some("当前后台版本不支持删除项目。请使用新版 Quaker 重启后台后重试。")
             } else if method == "prepare_daemon_restart" && error.message == "未知方法" {
@@ -593,6 +600,17 @@ impl IpcClient {
         self.call("export_stack", json!({ "stack_id": stack_id }))
     }
 
+    pub fn import_stack(
+        &self,
+        blueprint: Value,
+        name: Option<String>,
+    ) -> Result<crate::ImportStackResult, IpcError> {
+        self.call(
+            "import_stack",
+            json!({ "blueprint": blueprint, "name": name }),
+        )
+    }
+
     pub fn stack_orchestration_status(
         &self,
         stack_id: &str,
@@ -648,6 +666,21 @@ impl IpcClient {
             "delete_runs",
             json!({ "config_id": config_id, "run_ids": run_ids }),
         )
+    }
+
+    pub fn log_retention_status(&self) -> Result<crate::LogStorageStats, IpcError> {
+        self.call("log_retention_status", json!({}))
+    }
+
+    pub fn set_log_retention(
+        &self,
+        policy: &crate::LogRetentionPolicy,
+    ) -> Result<crate::LogStorageStats, IpcError> {
+        self.call("set_log_retention", serde_json::to_value(policy).unwrap_or_else(|_| json!({})))
+    }
+
+    pub fn cleanup_logs(&self, force_all: bool) -> Result<crate::LogCleanupReport, IpcError> {
+        self.call("cleanup_logs", json!({ "force_all": force_all }))
     }
 
     pub fn logs(&self, run_id: String, stream: LogStream) -> Result<LogOutput, IpcError> {

@@ -23,9 +23,9 @@ use super::{
 };
 use crate::gui::{
     components::{
-        icon_button, key_hint, kind_badge, primary_button, save_button, secondary_button,
-        segmented_bar, segmented_tab, spinning_secondary_button, status_badge, svg_icon,
-        toggle_switch,
+        danger_button, icon_button, key_hint, kind_badge, primary_button, save_button,
+        secondary_button, segmented_bar, segmented_tab, spinning_secondary_button, status_badge,
+        svg_icon,
     },
     state::{self, AppearancePreferences},
     theme::{
@@ -306,6 +306,8 @@ impl QuakerApp {
         } else if tab == SettingsTab::Environments {
             self.check_environments(false, cx);
             self.load_maven_build_settings(cx);
+        } else if tab == SettingsTab::RuntimeLogs {
+            self.load_log_retention_stats(cx);
         } else if tab == SettingsTab::Ai {
             self.check_skill_status(cx);
         }
@@ -537,7 +539,7 @@ impl QuakerApp {
                             .min_w_0()
                             .text_xs()
                             .text_color(rgb(c.muted))
-                            .child("保留 10 套工作台主题，默认采用 Midnight Mint 指挥中心深/浅色配方，切换后立即生效。"),
+                            .child("保留 10 套工作台主题，默认采用曜石蓝宝 / 凝脂钴蓝（Obsidian Sapphire）深浅色配方，切换后立即生效。"),
                     )
                     .child(filter_bar),
             )
@@ -1864,7 +1866,7 @@ impl QuakerApp {
                             .justify_between()
                             .gap_3()
                             .child({
-                                let kinds = ["maven", "cargo", "node"];
+                                let kinds = crate::adapter::BUILTIN_KINDS;
                                 let selected_idx = kinds
                                     .iter()
                                     .position(|item| *item == self.settings_kind)
@@ -1874,7 +1876,8 @@ impl QuakerApp {
                                     selected_idx,
                                     c.background,
                                     kinds
-                                        .into_iter()
+                                        .iter()
+                                        .copied()
                                         .map(|item| {
                                             segmented_tab(
                                                 SharedString::from(format!("settings-kind-{item}")),
@@ -1884,7 +1887,7 @@ impl QuakerApp {
                                                 26.,
                                                 cx.listener(move |this, _, _, cx| {
                                                     this.settings_kind = item.into();
-                                                    if item != "maven" {
+                                                    if !crate::adapter::supports_jvm_args(item) {
                                                         this.settings_argument_kind = ArgumentKind::App;
                                                     }
                                                     this.settings_feedback = None;
@@ -1899,7 +1902,7 @@ impl QuakerApp {
                             })
                             .child(argument_kind_bar(
                                 "settings-argument-kind-bar",
-                                kind == "maven",
+                                crate::adapter::supports_jvm_args(&kind),
                                 self.settings_argument_kind,
                                 |this, kind, cx| {
                                     this.settings_argument_kind = kind;
@@ -2219,8 +2222,9 @@ impl QuakerApp {
                 "在主工作区选中启动入口后，这里会展示该入口最终生效的参数来源与参数列表。",
             ));
         };
-        if is_jvm && config.kind != "maven" {
-            return settings_card(label).child(settings_detail("请选择一个 Maven 启动入口。"));
+        if is_jvm && !crate::adapter::supports_jvm_args(&config.kind) {
+            return settings_card(label)
+                .child(settings_detail("请选择一个 Maven 或 Gradle 启动入口。"));
         }
         let (args, source) = config.arguments(self.settings_argument_kind);
         let card = settings_card(label).child(
@@ -2306,15 +2310,144 @@ impl QuakerApp {
         )
     }
 
+    pub(super) fn load_log_retention_stats(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if self.log_retention_busy {
+            return;
+        }
+        self.log_retention_busy = true;
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { client.log_retention_status() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.log_retention_busy = false;
+                match result {
+                    Ok(stats) => {
+                        this.connected = true;
+                        this.log_retention_stats = Some(stats);
+                    }
+                    Err(error) => {
+                        this.settings_feedback =
+                            Some((NotificationKind::Error, error.message));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn update_log_retention_policy(
+        &mut self,
+        policy: crate::LogRetentionPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if self.log_retention_busy {
+            return;
+        }
+        self.log_retention_busy = true;
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { client.set_log_retention(&policy) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.log_retention_busy = false;
+                match result {
+                    Ok(stats) => {
+                        this.connected = true;
+                        this.log_retention_stats = Some(stats);
+                        this.settings_feedback =
+                            Some((NotificationKind::Info, "日志保留策略已保存".into()));
+                    }
+                    Err(error) => {
+                        this.settings_feedback =
+                            Some((NotificationKind::Error, error.message));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn trigger_log_cleanup(&mut self, force_all: bool, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if self.log_retention_busy {
+            return;
+        }
+        self.log_retention_busy = true;
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { client.cleanup_logs(force_all) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.log_retention_busy = false;
+                match result {
+                    Ok(report) => {
+                        this.connected = true;
+                        this.log_retention_stats = Some(report.stats);
+                        let msg = if report.deleted_runs == 0 {
+                            "没有需要清理的历史运行日志".to_owned()
+                        } else {
+                            format!(
+                                "已清理 {} 条历史记录，释放 {}",
+                                report.deleted_runs,
+                                format_bytes(report.freed_bytes as f64),
+                            )
+                        };
+                        this.settings_feedback = Some((NotificationKind::Info, msg));
+                        this.refresh_quiet(cx);
+                    }
+                    Err(error) => {
+                        this.settings_feedback =
+                            Some((NotificationKind::Error, error.message));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn render_settings_runtime_logs(&self, cx: &mut Context<Self>) -> gpui::Div {
         let c = palette();
+        let stats = self.log_retention_stats.as_ref();
+        let policy = stats.map(|s| s.policy.clone()).unwrap_or_default();
+        let busy = self.log_retention_busy;
+        let age_options: &[(u32, &'static str)] =
+            &[(3, "3 天"), (7, "7 天"), (14, "14 天"), (30, "30 天"), (0, "不限")];
+        let size_options: &[(u64, &'static str)] = &[
+            (256, "256 MB"),
+            (512, "512 MB"),
+            (1024, "1 GB"),
+            (2048, "2 GB"),
+            (0, "不限"),
+        ];
+        let policy_auto = policy.clone();
+        let policy_for_age = policy.clone();
+        let policy_for_size = policy.clone();
+
         div()
             .flex()
             .flex_col()
             .gap_5()
             .child(settings_page_header(
                 "运行与日志",
-                "配置服务构建运行期间的状态同步频率与输出视图切换行为。",
+                "配置服务构建运行期间的状态同步频率、输出切换以及历史日志保留与自动清理策略。",
                 None,
             ))
             .child(
@@ -2346,6 +2479,227 @@ impl QuakerApp {
                         }),
                     )),
             )
+            .child(
+                settings_card("日志保留与自动清理")
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded_md()
+                            .bg(rgb(c.surface))
+                            .border_1()
+                            .border_color(rgb(c.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(c.text))
+                                            .child(match stats {
+                                                Some(s) => format!(
+                                                    "日志总占用 {} · 已结束 {} 条（运行中 {} 条）",
+                                                    format_bytes(s.total_bytes as f64),
+                                                    s.finished_runs,
+                                                    s.active_runs,
+                                                ),
+                                                None if busy => "正在统计运行日志磁盘占用…".to_owned(),
+                                                None => "尚未获取日志磁盘统计".to_owned(),
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(ui_length(11.))
+                                            .text_color(rgb(c.muted))
+                                            .child(match stats {
+                                                Some(s) if s.expired_runs > 0 => format!(
+                                                    "按当前策略可立即清理 {} 条过期记录，预计释放 {}",
+                                                    s.expired_runs,
+                                                    format_bytes(s.expired_bytes as f64),
+                                                ),
+                                                Some(_) => {
+                                                    "当前所有已结束运行日志均在保留范围内（仅清理已退出/失败记录，不影响运行中实例）。"
+                                                        .to_owned()
+                                                }
+                                                None => {
+                                                    "仅清理已退出或失败的历史运行记录，运行中实例的日志不会被删除。"
+                                                        .to_owned()
+                                                }
+                                            }),
+                                    ),
+                            )
+                            .child(secondary_button(
+                                "refresh-log-retention",
+                                Some("icons/refresh.svg"),
+                                "刷新用量".into(),
+                                !busy,
+                                cx.listener(|this, _, _, cx| this.load_log_retention_stats(cx)),
+                            )),
+                    )
+                    .child(settings_toggle_row(
+                        "toggle-log-auto-cleanup",
+                        "后台自动清理过期日志",
+                        "后台启动时及每 6 小时自动按保留天数与容量上限清理已结束的历史日志。",
+                        policy.auto_cleanup,
+                        !busy,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = policy_auto.clone();
+                            next.auto_cleanup = !next.auto_cleanup;
+                            this.update_log_retention_policy(next, cx);
+                        }),
+                    ))
+                    .child(div().h(px(1.)).bg(rgb(c.border_subtle)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(c.text))
+                                            .child("日志保留天数"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(ui_length(11.))
+                                            .text_color(rgb(c.muted))
+                                            .child("超过该天数的已结束运行记录及日志将被自动清理"),
+                                    ),
+                            )
+                            .child(div().flex().items_center().gap_1().children(
+                                age_options.iter().map(|&(days, label)| {
+                                    let active = policy.max_age_days == days;
+                                    let next_base = policy_for_age.clone();
+                                    div()
+                                        .id(("retention-age", u64::from(days)))
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(rgb(if active {
+                                            c.accent
+                                        } else {
+                                            c.border
+                                        }))
+                                        .bg(if active {
+                                            with_opacity(c.accent, 0.16)
+                                        } else {
+                                            rgb(c.surface).into()
+                                        })
+                                        .text_xs()
+                                        .text_color(rgb(if active { c.accent } else { c.text }))
+                                        .when(!busy, |el| {
+                                            el.cursor_pointer()
+                                                .hover(move |s| s.bg(rgb(c.hover)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let mut next = next_base.clone();
+                                                    next.max_age_days = days;
+                                                    this.update_log_retention_policy(next, cx);
+                                                }))
+                                        })
+                                        .child(label)
+                                }),
+                            )),
+                    )
+                    .child(div().h(px(1.)).bg(rgb(c.border_subtle)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(c.text))
+                                            .child("历史日志总容量上限"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(ui_length(11.))
+                                            .text_color(rgb(c.muted))
+                                            .child("超出上限时按时间从最旧的已结束运行开始淘汰"),
+                                    ),
+                            )
+                            .child(div().flex().items_center().gap_1().children(
+                                size_options.iter().map(|&(mb, label)| {
+                                    let active = policy.max_total_mb == mb;
+                                    let next_base = policy_for_size.clone();
+                                    div()
+                                        .id(("retention-size", mb))
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(rgb(if active {
+                                            c.accent
+                                        } else {
+                                            c.border
+                                        }))
+                                        .bg(if active {
+                                            with_opacity(c.accent, 0.16)
+                                        } else {
+                                            rgb(c.surface).into()
+                                        })
+                                        .text_xs()
+                                        .text_color(rgb(if active { c.accent } else { c.text }))
+                                        .when(!busy, |el| {
+                                            el.cursor_pointer()
+                                                .hover(move |s| s.bg(rgb(c.hover)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let mut next = next_base.clone();
+                                                    next.max_total_mb = mb;
+                                                    this.update_log_retention_policy(next, cx);
+                                                }))
+                                        })
+                                        .child(label)
+                                }),
+                            )),
+                    )
+                    .child(div().h(px(1.)).bg(rgb(c.border_subtle)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(secondary_button(
+                                "cleanup-expired-logs",
+                                Some("icons/trash.svg"),
+                                "立即清理过期日志".into(),
+                                !busy && stats.is_some_and(|s| s.expired_runs > 0),
+                                cx.listener(|this, _, _, cx| this.trigger_log_cleanup(false, cx)),
+                            ))
+                            .child(danger_button(
+                                "cleanup-all-finished-logs",
+                                "清空全部历史日志".into(),
+                                !busy && stats.is_some_and(|s| s.finished_runs > 0),
+                                cx.listener(|this, _, _, cx| this.trigger_log_cleanup(true, cx)),
+                            )),
+                    ),
+            )
     }
 
     pub(super) fn render_settings_ai(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -2356,10 +2710,22 @@ impl QuakerApp {
             .ok()
             .and_then(|path| path.to_str())
             .map(str::to_owned);
+        const _: () = assert!(crate::mcp::TOOL_COUNT == 20);
         let executable_display = match &executable {
             Ok(path) => path.display().to_string(),
             Err(error) => format!("无法定位：{error}"),
         };
+        let mcp_command = copy_path.as_deref().unwrap_or("quaker");
+        let mcp_config_json = serde_json::to_string_pretty(&serde_json::json!({
+            "mcpServers": {
+                "quaker": {
+                    "command": mcp_command,
+                    "args": ["stdio"]
+                }
+            }
+        }))
+        .unwrap_or_default();
+        let mcp_config_copy = mcp_config_json.clone();
         let checking = self.pending.contains("settings:cli-check");
         let checking_skill = self.pending.contains(SKILL_CHECK_KEY);
         let installing = self.pending.contains(SKILL_INSTALL_KEY);
@@ -2460,7 +2826,7 @@ impl QuakerApp {
             .gap_5()
             .child(settings_page_header(
                 "AI 接入",
-                "配置 quaker Skill 与本地 CLI，使 AI 助手能够查询项目组、监控运行状态、启停服务并排查日志。",
+                "配置 quaker Skill、原生 MCP 服务或本地 CLI，使 AI 助手能够查询项目组、监控运行状态、编排 DAG 服务并排查日志。",
                 None,
             ))
             .child(
@@ -2539,7 +2905,7 @@ impl QuakerApp {
             .child(
                 settings_card("Agent Skill（quaker/SKILL.md）")
                     .child(settings_detail(
-                        "默认安装到 ~/.agents/skills/quaker/SKILL.md。支持查询项目组与运行状态、启停/重启服务、读取构建与运行日志及管理参数。",
+                        "默认安装到 ~/.agents/skills/quaker/SKILL.md。完整覆盖项目组与实时状态查询、单服务与 DAG 编排组启停、蓝图导入导出、构建/运行日志读取与保留清理及参数管理。",
                     ))
                     .child(
                         div()
@@ -2631,6 +2997,45 @@ impl QuakerApp {
                             .text_xs()
                             .text_color(rgb(c.muted))
                             .child(SKILL),
+                    ),
+            )
+            .child(
+                settings_card("原生 MCP 服务（quaker stdio）")
+                    .child(settings_detail(
+                        "内置标准 Stdio MCP 服务端（亦兼容 quaker mcp --stdio），暴露 20 个结构化工具（11 个只读查询 + 9 个受控变更，分离标注 readOnlyHint），可直接接入 Claude Code、Cursor、Gemini CLI、Zed 等 MCP 客户端。",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(secondary_button(
+                                "settings-copy-mcp-json",
+                                Some("icons/copy.svg"),
+                                "复制 MCP 配置 JSON".into(),
+                                true,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.copy_setting(
+                                        mcp_config_copy.clone(),
+                                        "已复制 MCP 配置 JSON",
+                                        cx,
+                                    );
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("settings-mcp-preview")
+                            .p_3()
+                            .rounded_md()
+                            .bg(rgb(c.console_bg))
+                            .border_1()
+                            .border_color(rgb(c.border_subtle))
+                            .font_family("monospace")
+                            .text_xs()
+                            .text_color(rgb(c.muted))
+                            .child(mcp_config_json),
                     ),
             )
     }
@@ -3073,39 +3478,86 @@ pub(super) fn settings_toggle_row(
     interactive: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let p = perch_ui::theme::palette();
+    let el_id: gpui::ElementId = id.into();
+    let switch_id = (el_id.clone(), "switch");
     let c = palette();
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_4()
-        .py_1()
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(ui_length(13.))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(rgb(c.text))
-                        .child(title),
-                )
-                .child(div().text_xs().text_color(rgb(c.muted)).child(detail)),
-        )
-        .child(
-            div()
-                .flex_none()
-                .when(!interactive, |el| el.opacity(0.55))
-                .child(toggle_switch(id, enabled, move |event, window, cx| {
-                    if interactive {
-                        on_click(event, window, cx);
-                    }
-                })),
-        )
+    let idle_bg = crate::gui::theme::mix_hex(c.panel, c.surface, 0.55);
+    let active_bg = crate::gui::theme::mix_hex(c.surface, c.accent, 0.08);
+    let idle_border = c.border_subtle;
+    let active_border = crate::gui::theme::mix_hex(c.border, c.accent, 0.42);
+    let card_bg = if enabled { active_bg } else { idle_bg };
+    let card_border = if enabled { active_border } else { idle_border };
+    let hover_bg = c.hover;
+    let hover_border = c.border;
+    let accent = c.accent;
+    let on_click = Rc::new(on_click);
+    let on_card_click = Rc::clone(&on_click);
+
+    with_focus_visible(move |show_focus| {
+        let on_card_click = Rc::clone(&on_card_click);
+        let switch_el = perch_ui::components::toggle_switch(
+            switch_id.clone(),
+            &p,
+            enabled,
+            !interactive,
+            |_, _, _| {},
+        );
+        div()
+            .id(el_id.clone())
+            .tab_index(0)
+            .w_full()
+            .min_h(ui_length(52.))
+            .px(ui_length(14.))
+            .py(ui_length(10.))
+            .rounded(ui_length(11.))
+            .border_1()
+            .border_color(rgb(card_border))
+            .bg(rgb(card_bg))
+            .when(show_focus && interactive, |el| {
+                el.focus(move |style| style.border_color(rgb(accent)))
+            })
+            .when(!interactive, |el| el.opacity(0.52))
+            .when(interactive, |el| {
+                el.cursor_pointer()
+                    .hover(move |style| {
+                        if enabled {
+                            style.border_color(with_opacity(accent, 0.65))
+                        } else {
+                            style.bg(rgb(hover_bg)).border_color(rgb(hover_border))
+                        }
+                    })
+                    .on_click(move |event, window, cx| on_card_click(event, window, cx))
+            })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(ui_length(13.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(c.text))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(ui_length(17.5))
+                            .text_color(rgb(c.muted))
+                            .child(detail),
+                    ),
+            )
+            .child(div().flex_none().child(switch_el))
+            .into_any_element()
+    })
 }
 
 pub(super) fn kv_row(

@@ -1,5 +1,28 @@
 # Quaker 更新日志
 
+## 0.1.8 · 2026-12-16
+
+### JVM（Gradle / 多框架）与 Node / JS 全栈生态扩展
+
+- 新增 **Gradle 适配器（`gradle`）**：支持 Groovy（`build.gradle`）与 Kotlin DSL（`build.gradle.kts`）单项目及 `settings.gradle(.kts)` 多模块工作区（含自定义 `projectDir` 映射），优先调用项目 `gradlew` 并支持在「设置 → 运行环境」按需探测与一键托管安装 Gradle；通过临时只读初始化脚本解析 `main.runtimeClasspath` 后直接以 `java` 启动进程，支持完整的三层 JVM 参数（`--jvm`）与环境变量继承。
+- 升级 **Java / Kotlin 多框架入口发现**：抽取统一的注释剥离源码扫描器与类路径校验（支持校验依赖 JAR 中的启动主类），除 Spring Boot 外原生支持自动识别 **Ktor**（`fun main` 与 `EngineMain`）、**Quarkus**（`@QuarkusMain` 及无自定义主类的 `quarkus-app` Fast-Jar 模式）、**Micronaut**、Vert.x、Netty、Kotlin `object` / `companion object` `@JvmStatic fun main` 与标准 Java `main` 入口。
+- 升级 **Node / JS 全栈与 Bun 支持**：原生支持 **Bun** 运行时与包管理器（识别 `"packageManager": "bun@..."`、`bun.lock`、`bun.lockb` 及 `~/.bun/bin`，无需强依赖本机安装 Node.js，支持在「设置 → 运行环境」一键托管安装 Bun），兼容 Corepack `^` 版本前缀与 Yarn Berry PnP（`.pnp.cjs`）；扩展全栈脚本识别规则，自动发现 Next.js、Nuxt、NestJS、Astro、Remix / React Router、SvelteKit、Cloudflare Wrangler、Storybook、VitePress、Docusaurus、Rsbuild / Rspack、Electron-Vite、Tauri、`tsx watch`、`nodemon`、`bun --watch/--hot`、`node --watch` 等服务脚本并严格过滤构建/测试/检查钩子。
+
+### 日志搜索与自动清理
+
+- 日志控制台新增关键词搜索栏（`Ctrl/Cmd+F` 快捷打开，工具栏同步提供搜索按钮），支持大小写切换（`Aa`）、高亮全部匹配与当前焦点匹配、匹配总数计数及 `Enter` / `Shift+Enter` 上下跳转定位，跳转时自动暂停底部跟随并在 `Esc` 关闭时清除高亮。
+- 新增历史运行日志保留策略与自动清理能力：后台启动时及每 6 小时自动按保留天数（默认 7 天）与总容量上限（默认 1 GiB）淘汰最旧的已结束历史记录与日志文件，运行中实例不受影响；可在「设置 → 运行与日志」查看当前日志磁盘占用、调整策略或手动执行清理，CLI 新增 `log-retention`、`set-log-retention`、`cleanup-logs`。
+
+### 编排蓝图导入、侧栏筛选与 AI 接入升级
+
+- 补全编排组蓝图导入闭环：支持在桌面端「导入蓝图」弹窗（可一键从剪贴板粘贴并实时预览本地匹配结果与缺失节点）或 CLI `import-stack` / `export-stack` 导入导出 `quaker.orchestration/v2-blueprint` JSON，跨机器导入时自动按项目名、入口名与类型匹配本地启动配置并重映射 DAG 依赖连线。
+- 左侧项目树与服务编排栏新增状态筛选（全部 / 运行中 / 异常）与 `Ctrl/Cmd+K` 快捷聚焦搜索，筛选时自动展开匹配项目与入口并提供一键重置。
+- 同步升级内置 `quaker` AI Skill（`SKILL.md`）并扩充原生 Stdio MCP 服务端（`quaker stdio` / `quaker mcp --stdio`）：从原有的 2 个只读查询工具扩充至 20 个完整结构化工具（11 个只读查询 + 9 个受控变更，严格标注 `readOnlyHint` / `destructiveHint`），全面覆盖工作区快照、实时看板指标、单服务与 DAG 编排组启停、蓝图导入导出、分层参数配置、运行环境检测及日志读取与自动清理；「设置 → AI 接入」新增原生 MCP 配置预览与一键复制。
+
+### 修复
+
+- 修复 Linux GNOME 桌面下收起到系统托盘后台运行的 Quaker 在每次锁屏解锁后会意外重新弹出主窗口的问题：锁屏时 AppIndicator 扩展临时下线触发 `StatusNotifierWatcher` 离线回调，现改为仅保持 `ksni` 常驻监听并在解锁后自动恢复托盘图标，不再唤醒前台窗口。
+
 ## 0.1.7 · 2026-12-14
 
 ### 单包架构与跨平台脚手架升级

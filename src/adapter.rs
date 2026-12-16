@@ -2,7 +2,7 @@ use crate::{
     cargo,
     catalog::{Target, local_manifest},
     env::{EnvResolver, ProjectEnvIssue},
-    maven, node,
+    gradle, maven, node,
     service::Launch,
     store::{self, Config, ProjectPrereqs},
 };
@@ -155,6 +155,87 @@ impl ProjectAdapter for MavenAdapter {
     }
 }
 
+pub struct GradleAdapter;
+
+impl ProjectAdapter for GradleAdapter {
+    fn metadata(&self) -> AdapterMetadata {
+        AdapterMetadata {
+            kind: "gradle",
+            display_name: "Gradle",
+            manifest_name: "build.gradle.kts",
+            supports_jvm_args: true,
+            has_build_step: true,
+        }
+    }
+
+    fn discover(&self, dir: &Path, recursive: bool, _env: &EnvResolver) -> Result<Vec<Target>> {
+        if gradle::has_gradle_files(dir, !recursive) {
+            gradle::discover(dir, !recursive)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn env_requirements(&self, cfg: Option<&Config>) -> Vec<EnvRequirement> {
+        let tool = cfg.map_or(Some("gradle"), |cfg| gradle::required_tool(Path::new(&cfg.root)));
+        vec![
+            EnvRequirement {
+                env_id: "jdk",
+                required: true,
+            },
+            EnvRequirement {
+                env_id: tool.unwrap_or("gradle"),
+                required: tool.is_some(),
+            },
+        ]
+    }
+
+    fn check_prereqs(
+        &self,
+        cfg: &ProjectPrereqs,
+        checks: &ProjectChecks<'_>,
+    ) -> Vec<ProjectEnvIssue> {
+        let mut issues = Vec::new();
+        let has_global_java = checks
+            .maven
+            .as_ref()
+            .ok()
+            .and_then(|s| s.view(None).global.java_home)
+            .is_some();
+        if checks.missing.contains("jdk") && !has_global_java {
+            issues.push(ProjectEnvIssue {
+                project_id: cfg.project_id.clone(),
+                project_name: cfg.package.clone(),
+                kind: cfg.kind.clone(),
+                env_id: Some("jdk".into()),
+                message: format!("Gradle 项目 {} 缺少可用的 JDK（JAVA_HOME）", cfg.package),
+            });
+        }
+        if let Some(tool) = gradle::required_tool(Path::new(&cfg.root))
+            && checks.missing.contains(tool)
+        {
+            issues.push(ProjectEnvIssue {
+                project_id: cfg.project_id.clone(),
+                project_name: cfg.package.clone(),
+                kind: cfg.kind.clone(),
+                env_id: Some(tool.into()),
+                message: format!("Gradle 项目 {} 未包含 gradlew，且未检测到可用 gradle", cfg.package),
+            });
+        }
+        issues
+    }
+
+    fn prepare_launch(
+        &self,
+        cfg: &Config,
+        logs: &Path,
+        env: &EnvResolver,
+        extra_env: &BTreeMap<String, String>,
+    ) -> Result<Launch> {
+        gradle::build(cfg, logs, env, extra_env)
+    }
+}
+
 pub struct CargoAdapter;
 
 impl ProjectAdapter for CargoAdapter {
@@ -233,20 +314,31 @@ impl ProjectAdapter for NodeAdapter {
     }
 
     fn env_requirements(&self, cfg: Option<&Config>) -> Vec<EnvRequirement> {
-        let mut reqs = vec![EnvRequirement {
-            env_id: "node",
-            required: true,
-        }];
         if let Some(cfg) = cfg
             && let Ok(manager) = node::detect_manager(Path::new(&cfg.root))
-            && matches!(manager, "pnpm" | "yarn")
         {
-            reqs.push(EnvRequirement {
-                env_id: manager,
+            if manager == "bun" {
+                return vec![EnvRequirement {
+                    env_id: "bun",
+                    required: true,
+                }];
+            }
+            let mut reqs = vec![EnvRequirement {
+                env_id: "node",
                 required: true,
-            });
+            }];
+            if matches!(manager, "pnpm" | "yarn") {
+                reqs.push(EnvRequirement {
+                    env_id: manager,
+                    required: true,
+                });
+            }
+            return reqs;
         }
-        reqs
+        vec![EnvRequirement {
+            env_id: "node",
+            required: true,
+        }]
     }
 
     fn check_prereqs(
@@ -255,26 +347,36 @@ impl ProjectAdapter for NodeAdapter {
         checks: &ProjectChecks<'_>,
     ) -> Vec<ProjectEnvIssue> {
         let mut issues = Vec::new();
-        if checks.missing.contains("node") {
-            issues.push(ProjectEnvIssue {
-                project_id: cfg.project_id.clone(),
-                project_name: cfg.package.clone(),
-                kind: cfg.kind.clone(),
-                env_id: Some("node".into()),
-                message: format!("前端项目 {} 缺少 Node.js 运行环境", cfg.package),
-            });
-        }
-        if (checks.missing.contains("pnpm") || checks.missing.contains("yarn"))
-            && let Ok(manager) = node::detect_manager(Path::new(&cfg.root))
-            && checks.missing.contains(manager)
-        {
-            issues.push(ProjectEnvIssue {
-                project_id: cfg.project_id.clone(),
-                project_name: cfg.package.clone(),
-                kind: cfg.kind.clone(),
-                env_id: Some(manager.into()),
-                message: format!("前端项目 {} 使用 {}，但本地尚未安装", cfg.package, manager),
-            });
+        let manager = node::detect_manager(Path::new(&cfg.root)).unwrap_or("npm");
+        if manager == "bun" {
+            if checks.missing.contains("bun") {
+                issues.push(ProjectEnvIssue {
+                    project_id: cfg.project_id.clone(),
+                    project_name: cfg.package.clone(),
+                    kind: cfg.kind.clone(),
+                    env_id: Some("bun".into()),
+                    message: format!("JS/TS 项目 {} 使用 Bun，但本地尚未安装", cfg.package),
+                });
+            }
+        } else {
+            if checks.missing.contains("node") {
+                issues.push(ProjectEnvIssue {
+                    project_id: cfg.project_id.clone(),
+                    project_name: cfg.package.clone(),
+                    kind: cfg.kind.clone(),
+                    env_id: Some("node".into()),
+                    message: format!("前端项目 {} 缺少 Node.js 运行环境", cfg.package),
+                });
+            }
+            if matches!(manager, "pnpm" | "yarn") && checks.missing.contains(manager) {
+                issues.push(ProjectEnvIssue {
+                    project_id: cfg.project_id.clone(),
+                    project_name: cfg.package.clone(),
+                    kind: cfg.kind.clone(),
+                    env_id: Some(manager.into()),
+                    message: format!("前端项目 {} 使用 {}，但本地尚未安装", cfg.package, manager),
+                });
+            }
         }
         if !node::has_node_modules(Path::new(&cfg.root)) {
             issues.push(ProjectEnvIssue {
@@ -302,6 +404,13 @@ impl ProjectAdapter for NodeAdapter {
     }
 }
 
+pub const BUILTIN_KINDS: &[&str] = &["maven", "gradle", "cargo", "node"];
+
+#[inline]
+pub fn supports_jvm_args(kind: &str) -> bool {
+    matches!(kind, "maven" | "gradle")
+}
+
 /// Central registry of all project language adapters.
 pub struct AdapterRegistry {
     adapters: Vec<Box<dyn ProjectAdapter>>,
@@ -313,6 +422,7 @@ impl AdapterRegistry {
             adapters: vec![
                 Box::new(CargoAdapter),
                 Box::new(MavenAdapter),
+                Box::new(GradleAdapter),
                 Box::new(NodeAdapter),
             ],
         }
@@ -338,7 +448,14 @@ mod tests {
     fn adapter_registry_exposes_metadata_uniformly() {
         let reg = AdapterRegistry::builtin();
         assert!(reg.get("maven").unwrap().metadata().supports_jvm_args);
+        assert!(reg.get("gradle").unwrap().metadata().supports_jvm_args);
         assert!(!reg.get("cargo").unwrap().metadata().supports_jvm_args);
         assert!(!reg.get("node").unwrap().metadata().has_build_step);
+        for &kind in BUILTIN_KINDS {
+            assert_eq!(
+                reg.get(kind).unwrap().metadata().supports_jvm_args,
+                supports_jvm_args(kind)
+            );
+        }
     }
 }

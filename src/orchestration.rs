@@ -17,8 +17,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    Backend, StackActionItem, StackActionReport,
-    store::{ReadinessProbe, Stack, StackItem},
+    Backend, StackActionItem, StackActionReport, invalid,
+    store::{
+        ReadinessProbe, Stack, StackEdge, StackEnvVar, StackItem, StackItemInput,
+        validate_failure_policy, validate_probe, validate_stack_edges, validate_stack_env,
+    },
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -195,9 +198,11 @@ pub fn compute_layers(stack: &Stack) -> HashMap<String, usize> {
     layer
 }
 
+pub const BLUEPRINT_SCHEMA_V2: &str = "quaker.orchestration/v2-blueprint";
+
 pub fn export_stack_blueprint(stack: &Stack) -> Value {
     json!({
-        "schema": "quaker.orchestration/v2-blueprint",
+        "schema": BLUEPRINT_SCHEMA_V2,
         "id": stack.id,
         "name": stack.name,
         "description": stack.description,
@@ -216,6 +221,246 @@ pub fn export_stack_blueprint(stack: &Stack) -> Value {
             })
         }).collect::<Vec<_>>(),
         "edges": stack.edges,
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct BlueprintLocalTarget {
+    pub config_id: String,
+    pub project_name: String,
+    pub target_name: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedBlueprint {
+    pub name: String,
+    pub description: String,
+    pub failure_policy: String,
+    pub env: Vec<StackEnvVar>,
+    pub items: Vec<StackItemInput>,
+    pub edges: Vec<StackEdge>,
+    pub matched_nodes: usize,
+    pub unmatched_nodes: Vec<String>,
+    pub skipped_edges: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ImportStackResult {
+    pub stack: Stack,
+    pub matched_nodes: usize,
+    pub unmatched_nodes: Vec<String>,
+    pub imported_edges: usize,
+    pub skipped_edges: usize,
+}
+
+#[derive(Deserialize)]
+struct BlueprintPosition {
+    #[serde(default)]
+    x: Option<f64>,
+    #[serde(default)]
+    y: Option<f64>,
+}
+
+fn default_node_enabled() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct BlueprintNodePayload {
+    #[serde(default)]
+    config_id: String,
+    #[serde(default)]
+    project_name: String,
+    #[serde(default)]
+    target_name: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default = "default_node_enabled")]
+    enabled: bool,
+    #[serde(default)]
+    position: Option<BlueprintPosition>,
+    #[serde(default)]
+    probe: ReadinessProbe,
+    #[serde(default)]
+    env: Vec<StackEnvVar>,
+}
+
+#[derive(Deserialize)]
+struct BlueprintPayload {
+    #[serde(default)]
+    schema: Option<String>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    failure_policy: Option<String>,
+    #[serde(default)]
+    env: Vec<StackEnvVar>,
+    #[serde(default)]
+    nodes: Vec<BlueprintNodePayload>,
+    #[serde(default)]
+    edges: Vec<StackEdge>,
+}
+
+fn resolve_blueprint_node(
+    node: &BlueprintNodePayload,
+    local_targets: &[BlueprintLocalTarget],
+) -> Option<String> {
+    let cid = node.config_id.trim();
+    if !cid.is_empty()
+        && let Some(found) = local_targets.iter().find(|t| t.config_id == cid)
+    {
+        return Some(found.config_id.clone());
+    }
+    let proj = node.project_name.trim();
+    let target = node.target_name.trim();
+    let kind = node.kind.trim();
+    if !proj.is_empty() && !target.is_empty() {
+        if !kind.is_empty() {
+            let mut exact = local_targets.iter().filter(|t| {
+                t.project_name == proj && t.target_name == target && t.kind == kind
+            });
+            if let (Some(first), None) = (exact.next(), exact.next()) {
+                return Some(first.config_id.clone());
+            }
+        }
+        let mut by_name = local_targets
+            .iter()
+            .filter(|t| t.project_name == proj && t.target_name == target);
+        if let (Some(first), None) = (by_name.next(), by_name.next()) {
+            return Some(first.config_id.clone());
+        }
+    }
+    None
+}
+
+pub fn parse_and_resolve_blueprint(
+    raw: &Value,
+    name_override: Option<&str>,
+    local_targets: &[BlueprintLocalTarget],
+) -> Result<ResolvedBlueprint> {
+    let owned_value;
+    let payload_value = match raw {
+        Value::String(text) => {
+            owned_value = serde_json::from_str::<Value>(text)
+                .map_err(|e| invalid(format!("蓝图 JSON 解析失败：{e}")))?;
+            &owned_value
+        }
+        other => other,
+    };
+    anyhow::ensure!(
+        payload_value.is_object(),
+        invalid("蓝图 JSON 顶层必须是对象")
+    );
+    let payload: BlueprintPayload = serde_json::from_value(payload_value.clone())
+        .map_err(|e| invalid(format!("蓝图结构无效：{e}")))?;
+    if let Some(schema) = payload.schema.as_deref().map(str::trim)
+        && !schema.is_empty()
+    {
+        anyhow::ensure!(
+            schema == BLUEPRINT_SCHEMA_V2,
+            invalid(format!("不支持的蓝图协议版本：{schema}"))
+        );
+    }
+    let name = name_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| payload.name.trim())
+        .to_owned();
+    anyhow::ensure!(!name.is_empty(), invalid("编排组名称不能为空"));
+
+    let failure_policy =
+        validate_failure_policy(payload.failure_policy.as_deref().unwrap_or("abort"))?.to_owned();
+    let env = validate_stack_env(&payload.env)?;
+
+    let mut id_map: HashMap<String, String> = HashMap::new();
+    let mut used_ids: HashSet<String> = HashSet::new();
+    let mut items = Vec::new();
+    let mut unmatched_nodes = Vec::new();
+
+    for node in &payload.nodes {
+        match resolve_blueprint_node(node, local_targets) {
+            Some(local_id) => {
+                if !node.config_id.trim().is_empty() {
+                    id_map.insert(node.config_id.trim().to_owned(), local_id.clone());
+                }
+                if !used_ids.insert(local_id.clone()) {
+                    continue;
+                }
+                let probe = validate_probe(&node.probe)?;
+                let node_env = validate_stack_env(&node.env)?;
+                items.push(StackItemInput {
+                    config_id: local_id,
+                    enabled: node.enabled,
+                    probe,
+                    env: node_env,
+                    pos_x: node.position.as_ref().and_then(|p| p.x),
+                    pos_y: node.position.as_ref().and_then(|p| p.y),
+                });
+            }
+            None => {
+                let label = if !node.project_name.trim().is_empty()
+                    || !node.target_name.trim().is_empty()
+                {
+                    if node.kind.trim().is_empty() {
+                        format!("{} / {}", node.project_name.trim(), node.target_name.trim())
+                    } else {
+                        format!(
+                            "{} / {} ({})",
+                            node.project_name.trim(),
+                            node.target_name.trim(),
+                            node.kind.trim()
+                        )
+                    }
+                } else {
+                    node.config_id.trim().to_owned()
+                };
+                unmatched_nodes.push(label);
+            }
+        }
+    }
+
+    anyhow::ensure!(
+        payload.nodes.is_empty() || !items.is_empty(),
+        invalid("本机尚未登记蓝图中的任何启动入口，请先导入对应项目目录后再导入编排蓝图")
+    );
+
+    let valid_set: HashSet<&str> = items.iter().map(|i| i.config_id.as_str()).collect();
+    let mut mapped_edges = Vec::new();
+    let mut skipped_edges = 0usize;
+    for edge in &payload.edges {
+        let from_raw = edge.from_config_id.trim();
+        let to_raw = edge.to_config_id.trim();
+        let from = id_map
+            .get(from_raw)
+            .map(String::as_str)
+            .or_else(|| valid_set.contains(from_raw).then_some(from_raw));
+        let to = id_map
+            .get(to_raw)
+            .map(String::as_str)
+            .or_else(|| valid_set.contains(to_raw).then_some(to_raw));
+        match (from, to) {
+            (Some(f), Some(t)) if f != t => mapped_edges.push(StackEdge {
+                from_config_id: f.to_owned(),
+                to_config_id: t.to_owned(),
+            }),
+            _ => skipped_edges += 1,
+        }
+    }
+    let edges = validate_stack_edges(&valid_set, &mapped_edges)?;
+
+    Ok(ResolvedBlueprint {
+        name,
+        description: payload.description.trim().to_owned(),
+        failure_policy,
+        env,
+        matched_nodes: items.len(),
+        items,
+        edges,
+        unmatched_nodes,
+        skipped_edges,
     })
 }
 
@@ -916,5 +1161,108 @@ mod tests {
             eff.get("GW_ADDR").map(String::as_str),
             Some("http://127.0.0.1:8080")
         );
+    }
+
+    #[test]
+    fn blueprint_roundtrip_resolves_cross_machine_nodes_and_remaps_edges() {
+        let exported = export_stack_blueprint(&Stack {
+            id: "orig-stack".into(),
+            name: "核心微服务".into(),
+            description: "前后端联调".into(),
+            failure_policy: "rollback".into(),
+            env: vec![StackEnvVar {
+                key: "PROFILE".into(),
+                value: "dev".into(),
+                enabled: true,
+            }],
+            env_fingerprint: String::new(),
+            items: vec![
+                StackItem {
+                    project_id: "p1".into(),
+                    project_name: "auth-service".into(),
+                    project_path: "/tmp/auth".into(),
+                    kind: "maven".into(),
+                    config_id: "remote-auth-id".into(),
+                    target_name: "AuthApp".into(),
+                    enabled: true,
+                    probe: ReadinessProbe {
+                        kind: "tcp".into(),
+                        target: ":8081".into(),
+                        timeout_secs: 45,
+                        delay_secs: 1,
+                    },
+                    env: vec![],
+                    pos_x: Some(120.0),
+                    pos_y: Some(80.0),
+                },
+                StackItem {
+                    project_id: "p2".into(),
+                    project_name: "web-ui".into(),
+                    project_path: "/tmp/web".into(),
+                    kind: "node".into(),
+                    config_id: "remote-web-id".into(),
+                    target_name: "dev".into(),
+                    enabled: true,
+                    probe: ReadinessProbe::default(),
+                    env: vec![],
+                    pos_x: Some(460.0),
+                    pos_y: Some(80.0),
+                },
+                StackItem {
+                    project_id: "p3".into(),
+                    project_name: "missing-svc".into(),
+                    project_path: "/tmp/missing".into(),
+                    kind: "cargo".into(),
+                    config_id: "remote-missing-id".into(),
+                    target_name: "worker".into(),
+                    enabled: true,
+                    probe: ReadinessProbe::default(),
+                    env: vec![],
+                    pos_x: None,
+                    pos_y: None,
+                },
+            ],
+            edges: vec![
+                StackEdge {
+                    from_config_id: "remote-auth-id".into(),
+                    to_config_id: "remote-web-id".into(),
+                },
+                StackEdge {
+                    from_config_id: "remote-auth-id".into(),
+                    to_config_id: "remote-missing-id".into(),
+                },
+            ],
+        });
+
+        let local = vec![
+            BlueprintLocalTarget {
+                config_id: "local-auth-id".into(),
+                project_name: "auth-service".into(),
+                target_name: "AuthApp".into(),
+                kind: "maven".into(),
+            },
+            BlueprintLocalTarget {
+                config_id: "local-web-id".into(),
+                project_name: "web-ui".into(),
+                target_name: "dev".into(),
+                kind: "node".into(),
+            },
+        ];
+
+        let resolved = parse_and_resolve_blueprint(&exported, Some("导入副本"), &local).unwrap();
+        assert_eq!(resolved.name, "导入副本");
+        assert_eq!(resolved.failure_policy, "rollback");
+        assert_eq!(resolved.matched_nodes, 2);
+        assert_eq!(resolved.unmatched_nodes, vec!["missing-svc / worker (cargo)"]);
+        assert_eq!(resolved.edges.len(), 1);
+        assert_eq!(resolved.edges[0].from_config_id, "local-auth-id");
+        assert_eq!(resolved.edges[0].to_config_id, "local-web-id");
+        assert_eq!(resolved.skipped_edges, 1);
+        assert_eq!(resolved.items[0].probe.target, ":8081");
+        assert_eq!(resolved.items[0].pos_x, Some(120.0));
+
+        // Rejects non-empty blueprint when 0 nodes match any local registered project/target.
+        let err = parse_and_resolve_blueprint(&exported, Some("空匹配"), &[]).unwrap_err();
+        assert!(err.to_string().contains("本机尚未登记蓝图中的任何启动入口"));
     }
 }

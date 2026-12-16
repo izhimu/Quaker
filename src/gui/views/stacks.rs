@@ -16,7 +16,7 @@ use super::{
     QuakerApp, Tab, TabPrev, navigate_modal,
     stacks_blueprint::{
         BlueprintDragState, BlueprintPanState, BlueprintWireDraft, StackExportModal,
-        StackNodeConfigModal, StackViewTab, stack_to_item_inputs,
+        StackImportModal, StackNodeConfigModal, StackViewTab, stack_to_item_inputs,
     },
 };
 use perch_ui::{
@@ -92,6 +92,7 @@ pub(super) struct StacksUiState {
     pub(super) bp_pos_overrides: HashMap<String, HashMap<String, (f32, f32)>>,
     pub(super) node_config_modal: Option<StackNodeConfigModal>,
     pub(super) export_modal: Option<StackExportModal>,
+    pub(super) import_modal: Option<StackImportModal>,
     pub(super) orch_poll_tasks: HashMap<String, gpui::Task<()>>,
 }
 
@@ -117,6 +118,7 @@ impl Default for StacksUiState {
             bp_pos_overrides: HashMap::new(),
             node_config_modal: None,
             export_modal: None,
+            import_modal: None,
             orch_poll_tasks: HashMap::new(),
         }
     }
@@ -255,6 +257,26 @@ impl QuakerApp {
                 })
             })
             .count()
+    }
+
+    pub(super) fn stack_has_failed_run(&self, stack: &Stack) -> bool {
+        if self
+            .stacks_ui
+            .orchestration_snapshots
+            .get(&stack.id)
+            .is_some_and(|snap| matches!(snap.phase.as_str(), "failed" | "rolled_back"))
+        {
+            return true;
+        }
+        stack.items.iter().any(|item| {
+            self.configs.iter().any(|cfg| {
+                cfg.id == item.config_id
+                    && cfg
+                        .current_run
+                        .as_ref()
+                        .is_some_and(|run| matches!(run.status.as_str(), "failed" | "unknown"))
+            })
+        })
     }
 
     pub(super) fn sync_stacks_after_refresh(&mut self, stacks: Vec<Stack>, cx: &mut Context<Self>) {
@@ -922,18 +944,25 @@ impl QuakerApp {
         query: &str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let status_filter = self.sidebar_status_filter;
         let filtered: Vec<&Stack> = self
             .stacks_ui
             .stacks
             .iter()
             .filter(|stack| {
-                query.is_empty()
-                    || stack.name.to_lowercase().contains(query)
-                    || stack.description.to_lowercase().contains(query)
-                    || stack.items.iter().any(|item| {
-                        item.project_name.to_lowercase().contains(query)
-                            || item.target_name.to_lowercase().contains(query)
-                    })
+                let status_ok = match status_filter {
+                    super::SidebarStatusFilter::All => true,
+                    super::SidebarStatusFilter::Running => self.stack_active_count(stack) > 0,
+                    super::SidebarStatusFilter::Failed => self.stack_has_failed_run(stack),
+                };
+                status_ok
+                    && (query.is_empty()
+                        || stack.name.to_lowercase().contains(query)
+                        || stack.description.to_lowercase().contains(query)
+                        || stack.items.iter().any(|item| {
+                            item.project_name.to_lowercase().contains(query)
+                                || item.target_name.to_lowercase().contains(query)
+                        }))
             })
             .collect();
 
@@ -956,15 +985,30 @@ impl QuakerApp {
                             "暂无编排组",
                             "可将分散在各仓库的前后端项目编排到一组，统一覆盖环境变量并一键启动。",
                         ))
-                        .child(primary_button(
-                            "sidebar-empty-new-stack",
-                            Some("icons/plus.svg"),
-                            "新建编排组".into(),
-                            true,
-                            cx.listener(|this, _, window, cx| {
-                                this.open_stack_editor(None, window, cx);
-                            }),
-                        )),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(primary_button(
+                                    "sidebar-empty-new-stack",
+                                    Some("icons/plus.svg"),
+                                    "新建编排组".into(),
+                                    true,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_stack_editor(None, window, cx);
+                                    }),
+                                ))
+                                .child(secondary_button(
+                                    "sidebar-empty-import-stack",
+                                    Some("icons/layers.svg"),
+                                    "导入蓝图".into(),
+                                    true,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_stack_import_modal(window, cx);
+                                    }),
+                                )),
+                        ),
                 )
             })
             .when(!self.stacks_ui.stacks.is_empty() && filtered.is_empty(), |container| {
@@ -987,7 +1031,8 @@ impl QuakerApp {
     ) -> gpui::Div {
         let c = palette();
         let stack_id = stack.id.clone();
-        let collapsed = self.stacks_ui.collapsed_stacks.contains(&stack.id) && query.is_empty();
+        let collapsed = self.stacks_ui.collapsed_stacks.contains(&stack.id)
+            && !self.has_active_sidebar_filter(query);
         let selected = self.stacks_ui.selected_stack_id.as_deref() == Some(stack.id.as_str())
             && self.selected_config_id.is_none();
         let has_selected_child =
@@ -1282,15 +1327,30 @@ impl QuakerApp {
                             "选择一个编排组，或新建编排组",
                             "通过编排组关联任意已导入项目，配置统一环境变量并一键启动整套前后端服务。",
                         ))
-                        .child(primary_button(
-                            "workspace-empty-new-stack",
-                            Some("icons/plus.svg"),
-                            "新建编排组".into(),
-                            true,
-                            cx.listener(|this, _, window, cx| {
-                                this.open_stack_editor(None, window, cx);
-                            }),
-                        )),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(primary_button(
+                                    "workspace-empty-new-stack",
+                                    Some("icons/plus.svg"),
+                                    "新建编排组".into(),
+                                    true,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_stack_editor(None, window, cx);
+                                    }),
+                                ))
+                                .child(secondary_button(
+                                    "workspace-empty-import-stack",
+                                    Some("icons/layers.svg"),
+                                    "导入蓝图".into(),
+                                    true,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_stack_import_modal(window, cx);
+                                    }),
+                                )),
+                        ),
                 );
         };
 
@@ -1907,6 +1967,15 @@ impl QuakerApp {
                                         !busy,
                                         cx.listener(move |this, _, _, cx| {
                                             this.clone_stack_action(sid_clone.clone(), cx);
+                                        }),
+                                    ))
+                                    .child(secondary_button(
+                                        "stack-import-btn",
+                                        Some("icons/layers.svg"),
+                                        "导入蓝图".into(),
+                                        true,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.open_stack_import_modal(window, cx);
                                         }),
                                     ))
                                     .child(secondary_button(

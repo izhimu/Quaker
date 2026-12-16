@@ -159,7 +159,7 @@ struct LinuxResidentTray {
 
 #[cfg(target_os = "linux")]
 impl LinuxResidentTray {
-    async fn try_register(&self, available: &AtomicBool) -> bool {
+    async fn try_register(&self, available: &Arc<AtomicBool>) -> bool {
         use ksni::TrayMethods;
 
         if available.load(Ordering::Acquire) {
@@ -167,15 +167,18 @@ impl LinuxResidentTray {
         }
         let tray = QuakerSniTray {
             requests: self.requests.clone(),
+            available: available.clone(),
         };
         let Ok(new_handle) = tray.spawn().await else {
             return false;
         };
         let mut guard = self.handle.lock().unwrap();
-        if guard.is_some() {
+        if guard.is_some() && available.load(Ordering::Acquire) {
             drop(new_handle.shutdown());
         } else {
-            *guard = Some(new_handle);
+            if let Some(old_handle) = guard.replace(new_handle) {
+                drop(old_handle.shutdown());
+            }
             available.store(true, Ordering::Release);
         }
         true
@@ -185,6 +188,7 @@ impl LinuxResidentTray {
 #[cfg(target_os = "linux")]
 struct QuakerSniTray {
     requests: Requests,
+    available: Arc<AtomicBool>,
 }
 
 #[cfg(target_os = "linux")]
@@ -223,9 +227,15 @@ impl ksni::Tray for QuakerSniTray {
         ]
     }
 
+    fn watcher_online(&self) {
+        self.available.store(true, Ordering::Release);
+    }
+
     fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
-        // Keep the resident service alive across panel restarts and wake the window so the user never loses access.
-        self.requests.request_open();
+        // GNOME Shell disables extensions (including AppIndicator / StatusNotifierWatcher) on
+        // screen lock and re-enables them on unlock. Keep the resident service alive so ksni
+        // automatically re-registers when the watcher returns, without waking the hidden window.
+        self.available.store(false, Ordering::Release);
         true
     }
 }
@@ -347,3 +357,31 @@ pub fn pump_windows_tray_messages() {
 
 #[cfg(not(windows))]
 pub fn pump_windows_tray_messages() {}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::platform::instance::Signal;
+    use ksni::Tray;
+
+    #[test]
+    fn watcher_offline_keeps_window_hidden_and_tracks_availability() {
+        let requests = Requests::default();
+        let available = Arc::new(AtomicBool::new(true));
+        let mut tray = QuakerSniTray {
+            requests: requests.clone(),
+            available: available.clone(),
+        };
+
+        assert!(tray.watcher_offline(ksni::OfflineReason::No));
+        assert!(!available.load(Ordering::Acquire));
+        assert_eq!(requests.take_signal(), None);
+
+        tray.watcher_online();
+        assert!(available.load(Ordering::Acquire));
+        assert_eq!(requests.take_signal(), None);
+
+        tray.activate(0, 0);
+        assert_eq!(requests.take_signal(), Some(Signal::OpenWindow));
+    }
+}

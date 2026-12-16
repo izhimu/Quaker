@@ -2,8 +2,9 @@ use super::{
     EnvCategory, EnvDescriptor, EnvProbeResult, EnvSource, EnvStatus, EnvironmentProvider,
     InstallStrategy, ProbeContext, ResolutionPolicy, ResolvedEnv,
     installer::{
-        ArchiveSpec, BootstrapSpec, PackageManagerSpec, resolve_jdk_archive, resolve_maven_archive,
-        resolve_node_archive,
+        ArchiveSpec, BUN_DEFAULT_VERSION, BUN_INSTALLABLE, BootstrapSpec, GRADLE_DEFAULT_VERSION,
+        PackageManagerSpec, resolve_bun_archive, resolve_gradle_archive, resolve_jdk_archive,
+        resolve_maven_archive, resolve_node_archive,
     },
     probe::{extract_version, find_in_dir, is_executable_file, run_probe_command},
 };
@@ -182,7 +183,7 @@ impl Default for JdkProvider {
                 category: EnvCategory::Runtime,
                 category_label: "Java / Kotlin",
                 recommended_version: "21",
-                related_kinds: &["maven"],
+                related_kinds: &["maven", "gradle"],
                 dependencies: &[],
                 default_enabled: true,
                 installable: true,
@@ -257,7 +258,7 @@ impl EnvironmentProvider for JdkProvider {
                 source: None,
                 path: None,
                 home_dir: None,
-                hint: Some("Maven 等 Java/Kotlin 项目构建与运行需要 JDK".into()),
+                hint: Some("Maven / Gradle 等 Java 与 Kotlin 项目构建运行需要 JDK".into()),
             },
         }
     }
@@ -447,6 +448,117 @@ impl EnvironmentProvider for MvndProvider {
     fn install_strategy(&self) -> Option<InstallStrategy> {
         Some(InstallStrategy::Archive(ArchiveSpec {
             resolve: super::installer::resolve_mvnd_archive,
+        }))
+    }
+}
+
+pub struct GradleProvider {
+    desc: EnvDescriptor,
+}
+
+impl Default for GradleProvider {
+    fn default() -> Self {
+        Self {
+            desc: EnvDescriptor {
+                id: "gradle",
+                name: "Gradle",
+                category: EnvCategory::BuildTool,
+                category_label: "Java / Kotlin",
+                recommended_version: GRADLE_DEFAULT_VERSION,
+                related_kinds: &["gradle"],
+                dependencies: &["jdk"],
+                default_enabled: false,
+                installable: true,
+            },
+        }
+    }
+}
+
+impl EnvironmentProvider for GradleProvider {
+    fn descriptor(&self) -> &EnvDescriptor {
+        &self.desc
+    }
+
+    fn probe(&self, ctx: &ProbeContext<'_>) -> EnvProbeResult {
+        let configured_java_home = ctx
+            .config
+            .managed
+            .get("jdk")
+            .and_then(|m| m.home_dir.clone())
+            .or_else(|| env::var_os("JAVA_HOME").map(PathBuf::from));
+        let extra_env_owned: Vec<(&str, &Path)> = configured_java_home
+            .as_deref()
+            .map(|h| vec![("JAVA_HOME", h)])
+            .unwrap_or_default();
+
+        let candidates = ordered_candidates(ctx, "gradle", &["gradle"], Vec::new());
+        for cand in candidates {
+            if let Some((ok, output)) =
+                run_probe_command(&cand.executable, &["--version"], &extra_env_owned)
+            {
+                if ok {
+                    return EnvProbeResult {
+                        status: EnvStatus::Available,
+                        version: extract_version(&output),
+                        source: Some(cand.source),
+                        path: Some(cand.executable),
+                        home_dir: None,
+                        hint: None,
+                    };
+                }
+                return EnvProbeResult {
+                    status: EnvStatus::Partial,
+                    version: None,
+                    source: Some(cand.source),
+                    path: Some(cand.executable),
+                    home_dir: None,
+                    hint: Some("已找到 gradle，但缺少可用 JDK（JAVA_HOME）".into()),
+                };
+            }
+            if is_executable_file(&cand.executable) {
+                return EnvProbeResult {
+                    status: EnvStatus::Partial,
+                    version: None,
+                    source: Some(cand.source),
+                    path: Some(cand.executable),
+                    home_dir: None,
+                    hint: Some("已找到 gradle，但因缺少 JDK 无法运行 Gradle".into()),
+                };
+            }
+        }
+
+        EnvProbeResult {
+            status: EnvStatus::Missing,
+            version: None,
+            source: None,
+            path: None,
+            home_dir: None,
+            hint: Some("不含 gradlew 的 Gradle 项目需要全局或 Quaker 托管的 gradle".into()),
+        }
+    }
+
+    fn resolve(&self, ctx: &ProbeContext<'_>) -> Result<ResolvedEnv> {
+        let jdk_home = JdkProvider::default()
+            .resolve(ctx)
+            .ok()
+            .and_then(|j| j.env_vars.get("JAVA_HOME").map(PathBuf::from));
+        let extra_env: Vec<(&str, &Path)> = jdk_home
+            .as_deref()
+            .map(|h| vec![("JAVA_HOME", h)])
+            .unwrap_or_default();
+        resolve_standard(
+            ctx,
+            "gradle",
+            &["gradle"],
+            VersionCheck::SelectInstallation,
+            &["--version"],
+            &extra_env,
+        )
+    }
+
+    fn install_strategy(&self) -> Option<InstallStrategy> {
+        Some(InstallStrategy::Archive(ArchiveSpec {
+            resolve: resolve_gradle_archive,
         }))
     }
 }
@@ -646,6 +758,62 @@ impl EnvironmentProvider for YarnProvider {
     }
 }
 
+pub struct BunProvider {
+    desc: EnvDescriptor,
+}
+
+impl Default for BunProvider {
+    fn default() -> Self {
+        Self {
+            desc: EnvDescriptor {
+                id: "bun",
+                name: "Bun",
+                category: EnvCategory::Runtime,
+                category_label: "前端",
+                recommended_version: BUN_DEFAULT_VERSION,
+                related_kinds: &["node"],
+                dependencies: &[],
+                default_enabled: false,
+                installable: BUN_INSTALLABLE,
+            },
+        }
+    }
+}
+
+impl EnvironmentProvider for BunProvider {
+    fn descriptor(&self) -> &EnvDescriptor {
+        &self.desc
+    }
+
+    fn probe(&self, ctx: &ProbeContext<'_>) -> EnvProbeResult {
+        probe_standard(
+            ctx,
+            "bun",
+            &["bun"],
+            &["--version"],
+            &[],
+            "使用 bun.lock / bun.lockb 或 packageManager=bun 的 JS/TS 全栈项目需要 Bun",
+        )
+    }
+
+    fn resolve(&self, ctx: &ProbeContext<'_>) -> Result<ResolvedEnv> {
+        resolve_standard(
+            ctx,
+            "bun",
+            &["bun"],
+            VersionCheck::SelectInstallation,
+            &["--version"],
+            &[],
+        )
+    }
+
+    fn install_strategy(&self) -> Option<InstallStrategy> {
+        BUN_INSTALLABLE.then_some(InstallStrategy::Archive(ArchiveSpec {
+            resolve: resolve_bun_archive,
+        }))
+    }
+}
+
 pub struct RustProvider {
     desc: EnvDescriptor,
 }
@@ -714,7 +882,9 @@ pub fn builtin_providers() -> Vec<Box<dyn EnvironmentProvider>> {
         Box::new(JdkProvider::default()),
         Box::new(MavenProvider::default()),
         Box::new(MvndProvider),
+        Box::new(GradleProvider::default()),
         Box::new(NodeProvider::default()),
+        Box::new(BunProvider::default()),
         Box::new(PnpmProvider::default()),
         Box::new(YarnProvider::default()),
         Box::new(RustProvider::default()),
@@ -733,6 +903,11 @@ mod tests {
             reg.get("maven").unwrap().descriptor().dependencies,
             &["jdk"]
         );
+        assert_eq!(
+            reg.get("gradle").unwrap().descriptor().dependencies,
+            &["jdk"]
+        );
+        assert!(reg.get("bun").is_some());
         assert_eq!(
             reg.get("pnpm").unwrap().descriptor().dependencies,
             &["node"]

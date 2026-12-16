@@ -396,6 +396,60 @@ impl EnvManager {
         let cfg = resolver.config();
         let projects = db.project_prereqs()?;
 
+        let mut actively_required_envs: HashSet<&'static str> = HashSet::new();
+        let preflight_maven = projects
+            .iter()
+            .any(|p| p.kind == "maven")
+            .then(|| MavenSettings::load().ok())
+            .flatten();
+        for p in &projects {
+            let root = std::path::Path::new(&p.root);
+            match p.kind.as_str() {
+                "maven" => {
+                    actively_required_envs.insert("jdk");
+                    if let Some(ref settings) = preflight_maven {
+                        if let Some(tool) = settings.required_tool(p.module_dir(), root) {
+                            actively_required_envs.insert(tool);
+                        }
+                    } else {
+                        actively_required_envs.insert("maven");
+                    }
+                }
+                "gradle" => {
+                    actively_required_envs.insert("jdk");
+                    if let Some(tool) = crate::gradle::required_tool(root) {
+                        actively_required_envs.insert(tool);
+                    }
+                }
+                "cargo" => {
+                    actively_required_envs.insert("rust");
+                }
+                "node" => match crate::node::detect_manager(root).unwrap_or("npm") {
+                    "bun" => {
+                        actively_required_envs.insert("bun");
+                    }
+                    "pnpm" => {
+                        actively_required_envs.insert("node");
+                        actively_required_envs.insert("pnpm");
+                    }
+                    "yarn" => {
+                        actively_required_envs.insert("node");
+                        actively_required_envs.insert("yarn");
+                    }
+                    _ => {
+                        actively_required_envs.insert("node");
+                    }
+                },
+                _ => {}
+            }
+        }
+        let effective_enabled = |desc: &EnvDescriptor| -> bool {
+            cfg.enabled_envs
+                .get(desc.id)
+                .copied()
+                .unwrap_or_else(|| desc.default_enabled || actively_required_envs.contains(desc.id))
+        };
+
         let ctx = ProbeContext {
             config: cfg,
             search_dirs: &resolver.search_dirs,
@@ -408,7 +462,7 @@ impl EnvManager {
                 .iter()
                 .map(|provider| {
                     let desc = provider.descriptor();
-                    let enabled = cfg.is_enabled(desc.id, desc.default_enabled);
+                    let enabled = effective_enabled(desc);
                     scope.spawn(move || {
                         if enabled {
                             provider.probe(&ctx)
@@ -445,7 +499,7 @@ impl EnvManager {
         let mut environments = Vec::with_capacity(providers.len());
         for (provider, probe_result) in providers.iter().zip(probe_results) {
             let desc = provider.descriptor();
-            let enabled = cfg.is_enabled(desc.id, desc.default_enabled);
+            let enabled = effective_enabled(desc);
             let related_projects = projects
                 .iter()
                 .filter(|p| desc.related_kinds.contains(&p.kind.as_str()))
@@ -453,6 +507,14 @@ impl EnvManager {
                     "maven" | "mvnd" => checks.maven.as_ref().is_ok_and(|settings| {
                         (settings.runner(p.module_dir()) == Runner::Mvnd) == (desc.id == "mvnd")
                     }),
+                    "bun" | "pnpm" | "yarn" => {
+                        crate::node::detect_manager(std::path::Path::new(&p.root)).ok()
+                            == Some(desc.id)
+                    }
+                    "node" => {
+                        crate::node::detect_manager(std::path::Path::new(&p.root)).ok()
+                            != Some("bun")
+                    }
                     _ => true,
                 })
                 .map(|p| &p.project_id)
@@ -479,16 +541,22 @@ impl EnvManager {
             });
         }
 
-        // Cross-check: if JDK is missing, mark available Maven as Partial so hint stays accurate.
+        // Cross-check: if JDK is missing, mark available Maven / Gradle as Partial so hint stays accurate.
         let jdk_missing = environments
             .iter()
             .any(|e| e.id == "jdk" && e.enabled && e.status == EnvStatus::Missing);
-        if jdk_missing
-            && let Some(mvn) = environments.iter_mut().find(|e| e.id == "maven")
-            && mvn.status == EnvStatus::Available
-        {
-            mvn.status = EnvStatus::Partial;
-            mvn.hint = Some("已找到 mvn，但缺少可用 JDK（JAVA_HOME）".into());
+        if jdk_missing {
+            for tool_id in ["maven", "gradle"] {
+                if let Some(item) = environments.iter_mut().find(|e| e.id == tool_id)
+                    && item.status == EnvStatus::Available
+                {
+                    item.status = EnvStatus::Partial;
+                    item.hint = Some(format!(
+                        "已找到 {}，但缺少可用 JDK（JAVA_HOME）",
+                        if tool_id == "maven" { "mvn" } else { "gradle" }
+                    ));
+                }
+            }
         }
 
         let mut project_issues = Vec::new();

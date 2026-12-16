@@ -40,11 +40,11 @@ use crate::ArgumentKind;
 use crate::gui::{
     APP_ICON_PATH,
     components::{
-        WindowControlKind, danger_button, empty_state, empty_state_loading, icon_button, key_hint,
-        kind_badge, menu_item, primary_button, run_button, save_button, secondary_button,
-        segmented_bar, segmented_bar_full, segmented_pill_item, segmented_tab,
-        spinning_icon_button, spinning_secondary_button, stop_button, svg_icon, text_tooltip,
-        toggle_switch, vertical_nav_bar, waldo_hero_card_with_glow, window_control_button,
+        danger_button, empty_state, empty_state_loading, icon_button, key_hint, kind_badge,
+        menu_item, primary_button, run_button, save_button, secondary_button, segmented_bar,
+        segmented_bar_full, segmented_pill_item, segmented_tab, spinning_icon_button,
+        spinning_secondary_button, stop_button, svg_icon, text_tooltip, toggle_switch,
+        vertical_nav_bar, waldo_hero_card_with_glow,
     },
     ipc::{Config, Group, IpcClient, IpcError, LogStream, Project, Run, ScanWarning},
     state::{self, AppearancePreferences, SidebarTab, UiState},
@@ -58,8 +58,8 @@ use perch_ui::{
     InputChanged, TextInput,
     color::lerp_color,
     components::{
-        apply_corners, apply_stateful_corners, inner_window_corner_radii, window_corner_radii,
-        window_resize_handles,
+        WindowChromeLabels, WindowChromeTone, apply_corners, apply_stateful_corners,
+        inner_window_corner_radii, window_controls, window_corner_radii, window_resize_handles,
     },
     motion::{
         DURATION_FAST, DURATION_GLIDE, DURATION_MICRO, DURATION_STANDARD, PageTransition,
@@ -99,7 +99,18 @@ const SIDEBAR_DEFAULT_WIDTH: f32 = 258.;
 const SIDEBAR_MIN_WIDTH: f32 = 224.;
 const SIDEBAR_MAX_WIDTH: f32 = 460.;
 
-actions!(quaker, [Tab, TabPrev, ToggleSidebar]);
+actions!(
+    quaker,
+    [Tab, TabPrev, OpenSettings, ToggleSidebar, FocusSearch, FindLogs]
+);
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum SidebarStatusFilter {
+    #[default]
+    All,
+    Running,
+    Failed,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum NotificationKind {
@@ -223,6 +234,7 @@ pub struct QuakerApp {
     projects: Vec<Project>,
     groups: Vec<Group>,
     sidebar_tab: SidebarTab,
+    sidebar_status_filter: SidebarStatusFilter,
     stacks_ui: StacksUiState,
     collapsed_groups: HashSet<String>,
     collapsed_projects: HashSet<String>,
@@ -236,6 +248,10 @@ pub struct QuakerApp {
     log_stream: LogStream,
     log_level_filter: LogLevelFilter,
     log_level_menu_index: Option<usize>,
+    log_search_open: bool,
+    log_search_case_sensitive: bool,
+    log_search_input: Entity<TextInput>,
+    _log_search_subscription: Subscription,
     logs: Option<Entity<LogConsole>>,
     logs_subscription: Option<Subscription>,
     connected: bool,
@@ -279,6 +295,8 @@ pub struct QuakerApp {
     settings_kind: String,
     settings_argument_kind: ArgumentKind,
     settings_feedback: Option<(NotificationKind, String)>,
+    log_retention_stats: Option<crate::LogStorageStats>,
+    log_retention_busy: bool,
     last_settings_feedback: std::cell::RefCell<Option<(NotificationKind, String)>>,
     settings_focus: FocusHandle,
     cli_check: Option<Result<crate::cli::Check, String>>,
@@ -361,9 +379,13 @@ impl QuakerApp {
         let tree_focus = cx.focus_handle();
         window.focus(&tree_focus);
         let filter_input = cx.new(|cx| TextInput::borderless(cx, "", "搜索项目或入口…"));
+        let log_search_input = cx.new(|cx| TextInput::borderless(cx, "", "搜索日志关键词…"));
         let new_group_input = cx.new(|cx| TextInput::new(cx, "", "输入新项目组名称"));
         let filter_sub = cx.subscribe(&filter_input, |_, _, _: &InputChanged, cx| {
             cx.notify();
+        });
+        let log_search_sub = cx.subscribe(&log_search_input, |this, _, _: &InputChanged, cx| {
+            this.sync_log_search(true, cx);
         });
         let bounds_sub = cx.observe_window_bounds(window, |this, window, _cx| {
             this.sync_window_dimensions(window);
@@ -397,6 +419,7 @@ impl QuakerApp {
             projects: Vec::new(),
             groups: Vec::new(),
             sidebar_tab: ui_state.sidebar_tab,
+            sidebar_status_filter: SidebarStatusFilter::All,
             stacks_ui,
             collapsed_groups: ui_state.collapsed_groups.into_iter().collect(),
             collapsed_projects: ui_state.collapsed_projects.into_iter().collect(),
@@ -410,6 +433,10 @@ impl QuakerApp {
             log_stream: LogStream::Build,
             log_level_filter: LogLevelFilter::All,
             log_level_menu_index: None,
+            log_search_open: false,
+            log_search_case_sensitive: false,
+            log_search_input,
+            _log_search_subscription: log_search_sub,
             logs: None,
             logs_subscription: None,
             connected: false,
@@ -453,6 +480,8 @@ impl QuakerApp {
             settings_kind: "maven".into(),
             settings_argument_kind: ArgumentKind::App,
             settings_feedback: None,
+            log_retention_stats: None,
+            log_retention_busy: false,
             last_settings_feedback: std::cell::RefCell::new(None),
             settings_focus: cx.focus_handle(),
             cli_check: None,
@@ -684,7 +713,7 @@ impl QuakerApp {
         self.detail_info_open = false;
         if let Some(config) = self.selected_config() {
             self.settings_kind = config.kind.clone();
-            if self.settings_kind != "maven" {
+            if !crate::adapter::supports_jvm_args(&self.settings_kind) {
                 self.settings_argument_kind = ArgumentKind::App;
             }
         }
@@ -1217,7 +1246,7 @@ impl QuakerApp {
             )
         }) {
             self.editor_kind = kind;
-            if self.editor_kind != "maven" {
+            if !crate::adapter::supports_jvm_args(&self.editor_kind) {
                 self.editor_argument_kind = ArgumentKind::App;
             }
             match status.as_deref() {
@@ -1237,7 +1266,56 @@ impl QuakerApp {
         self.filter_input.read(cx).text().trim().to_lowercase()
     }
 
+    pub(super) fn has_active_sidebar_filter(&self, query: &str) -> bool {
+        !query.is_empty() || self.sidebar_status_filter != SidebarStatusFilter::All
+    }
+
+    pub(super) fn config_matches_status_filter(&self, config_id: &str) -> bool {
+        match self.sidebar_status_filter {
+            SidebarStatusFilter::All => true,
+            SidebarStatusFilter::Running => self.configs.iter().any(|config| {
+                config.id == config_id
+                    && config
+                        .current_run
+                        .as_ref()
+                        .is_some_and(|run| is_active_status(&run.status))
+            }),
+            SidebarStatusFilter::Failed => self.configs.iter().any(|config| {
+                config.id == config_id
+                    && config
+                        .current_run
+                        .as_ref()
+                        .is_some_and(|run| matches!(run.status.as_str(), "failed" | "unknown"))
+            }),
+        }
+    }
+
+    fn project_matches_status_filter(&self, project: &Project) -> bool {
+        if self.sidebar_status_filter == SidebarStatusFilter::All {
+            return true;
+        }
+        project
+            .targets
+            .iter()
+            .any(|target| self.config_matches_status_filter(&target.config_id))
+    }
+
+    fn project_has_failed_run(&self, project: &Project) -> bool {
+        project.targets.iter().any(|target| {
+            self.configs.iter().any(|config| {
+                config.id == target.config_id
+                    && config
+                        .current_run
+                        .as_ref()
+                        .is_some_and(|run| matches!(run.status.as_str(), "failed" | "unknown"))
+            })
+        })
+    }
+
     fn project_matches_filter(&self, project: &Project, query: &str) -> bool {
+        if !self.project_matches_status_filter(project) {
+            return false;
+        }
         if query.is_empty() {
             return true;
         }
@@ -1248,6 +1326,28 @@ impl QuakerApp {
                 .targets
                 .iter()
                 .any(|target| target.name.to_lowercase().contains(query))
+    }
+
+    fn focus_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open
+            || self.params_modal_open
+            || self.runtime_dashboard.is_open()
+            || self.close_prompt.is_some()
+        {
+            return;
+        }
+        if self.sidebar_collapsed {
+            self.sidebar_collapsed = false;
+            self.save_tree_state();
+        }
+        window.focus(&self.filter_input.focus_handle(cx));
+        cx.notify();
+    }
+
+    fn reset_sidebar_filters(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_status_filter = SidebarStatusFilter::All;
+        self.filter_input.update(cx, |input, cx| input.clear(cx));
+        cx.notify();
     }
 
     fn project_has_active_run(&self, project: &Project) -> bool {
@@ -1282,29 +1382,34 @@ impl QuakerApp {
     }
 
     fn tree_items(&self, query: &str) -> Vec<TreeItem> {
+        let active_filter = self.has_active_sidebar_filter(query);
         let mut items = Vec::new();
         for group in &self.groups {
             let group_matches = !query.is_empty() && group.name.to_lowercase().contains(query);
             let visible_projects: Vec<&Project> = group
                 .projects
                 .iter()
-                .filter(|project| group_matches || self.project_matches_filter(project, query))
+                .filter(|project| {
+                    self.project_matches_status_filter(project)
+                        && (group_matches || self.project_matches_filter(project, query))
+                })
                 .collect();
-            if !query.is_empty() && !group_matches && visible_projects.is_empty() {
+            if active_filter && visible_projects.is_empty() {
                 continue;
             }
             items.push(TreeItem::Group(group.id.clone()));
-            if !self.collapsed_groups.contains(&group.id) || !query.is_empty() {
+            if !self.collapsed_groups.contains(&group.id) || active_filter {
                 for project in visible_projects {
                     items.push(TreeItem::Project(project.id.clone()));
                     if !self.member_mode
                         && project.targets.len() > 1
-                        && (!self.collapsed_projects.contains(&project.id) || !query.is_empty())
+                        && (!self.collapsed_projects.contains(&project.id) || active_filter)
                     {
                         items.extend(
                             project
                                 .targets
                                 .iter()
+                                .filter(|target| self.config_matches_status_filter(&target.config_id))
                                 .map(|target| TreeItem::Config(target.config_id.clone())),
                         );
                     }
@@ -1319,12 +1424,13 @@ impl QuakerApp {
             items.push(TreeItem::Project(project.id.clone()));
             if !self.member_mode
                 && project.targets.len() > 1
-                && (!self.collapsed_projects.contains(&project.id) || !query.is_empty())
+                && (!self.collapsed_projects.contains(&project.id) || active_filter)
             {
                 items.extend(
                     project
                         .targets
                         .iter()
+                        .filter(|target| self.config_matches_status_filter(&target.config_id))
                         .map(|target| TreeItem::Config(target.config_id.clone())),
                 );
             }
@@ -1348,6 +1454,7 @@ impl QuakerApp {
             || self.stacks_ui.delete_modal.is_some()
             || self.stacks_ui.node_config_modal.is_some()
             || self.stacks_ui.export_modal.is_some()
+            || self.stacks_ui.import_modal.is_some()
             || self.close_prompt.is_some()
             || self.run_deletion.is_some()
         {
@@ -2153,10 +2260,10 @@ impl QuakerApp {
 
     fn editor_supports_jvm(&self) -> bool {
         if self.editor_scope == EditorScope::Type {
-            self.editor_kind == "maven"
+            crate::adapter::supports_jvm_args(&self.editor_kind)
         } else {
             self.selected_config()
-                .is_some_and(|config| config.kind == "maven")
+                .is_some_and(|config| crate::adapter::supports_jvm_args(&config.kind))
         }
     }
 
@@ -2913,6 +3020,15 @@ impl QuakerApp {
                         } else {
                             let console = cx
                                 .new(|cx| LogConsole::new(logs, filter, follow, smooth_scroll, cx));
+                            if this.log_search_open {
+                                let query = this.log_search_input.read(cx).text();
+                                let case_sensitive = this.log_search_case_sensitive;
+                                if !query.is_empty() {
+                                    console.update(cx, |c, cx| {
+                                        c.set_search(query, case_sensitive, false, cx);
+                                    });
+                                }
+                            }
                             this.logs_subscription = Some(cx.subscribe(
                                 &console,
                                 |this, console, _: &LogFollowChanged, cx| {
@@ -3299,7 +3415,7 @@ impl QuakerApp {
                                 .items_center()
                                 .child(div().w(px(1.)).h(ui_length(16.)).bg(rgb(c.border))),
                         )
-                        .child(self.render_window_controls(cx))
+                        .child(self.render_window_controls(window, cx))
                     })
             })
     }
@@ -3750,29 +3866,16 @@ impl QuakerApp {
         )
     }
 
-    fn render_window_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .items_center()
-            .gap_0p5()
-            .child(window_control_button(
-                "window-minimize",
-                WindowControlArea::Min,
-                WindowControlKind::Minimize,
-                cx.listener(|_, _, window, _| window.minimize_window()),
-            ))
-            .child(window_control_button(
-                "window-maximize",
-                WindowControlArea::Max,
-                WindowControlKind::Maximize,
-                cx.listener(|_, _, window, _| window.zoom_window()),
-            ))
-            .child(window_control_button(
-                "window-close",
-                WindowControlArea::Close,
-                WindowControlKind::Close,
-                cx.listener(|this, _, window, cx| this.request_window_close(window, cx)),
-            ))
+    fn render_window_controls(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = perch_ui::theme::palette();
+        window_controls(
+            &p,
+            WindowChromeTone::Standard,
+            WindowChromeLabels::ZH,
+            window.is_window_active(),
+            window.is_maximized() || window.is_fullscreen(),
+            cx.listener(|this, _, window, cx| this.request_window_close(window, cx)),
+        )
     }
 
     fn render_notification_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4273,20 +4376,7 @@ impl QuakerApp {
             .iter()
             .filter(|s| self.stack_active_count(s) > 0)
             .count();
-        let running = self.runtime_trigger_count();
-        let syncing = self.list_loading || self.restarting_backend;
         let has_alert = self.env_nav_dot().is_some() || self.header_update_badge().is_some();
-        let (daemon_dot, daemon_tip) = if syncing {
-            (c.warning, "守护进程同步中 · 点击查看运行状态".to_string())
-        } else if self.connected {
-            (
-                c.success_bright,
-                format!("守护在线 · {running} 个服务运行中（点击打开运行监控）"),
-            )
-        } else {
-            (c.danger, "守护进程未连接 · 点击打开连接诊断".to_string())
-        };
-        let connected = self.connected;
 
         // Build ordered project list matching the expanded tree (grouped projects -> ungrouped)
         let mut ordered_projects: Vec<&Project> = Vec::with_capacity(self.projects.len());
@@ -4721,7 +4811,7 @@ impl QuakerApp {
                     }),
             )
             .child(
-                // Bottom: Daemon Monitor + Settings (top logo & topbar [◧] already expand)
+                // Bottom: Settings (top logo & topbar [◧] already expand; runtime status lives in top bar)
                 div()
                     .w_full()
                     .pt_2()
@@ -4730,64 +4820,38 @@ impl QuakerApp {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .id("slim-rail-daemon")
-                            .w(ui_length(38.))
-                            .h(ui_length(34.))
-                            .rounded(ui_length(9.))
-                            .bg(rgb(c.surface))
-                            .border_1()
-                            .border_color(rgb(c.border))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .tooltip(text_tooltip(daemon_tip))
-                            .hover(move |style| style.bg(rgb(c.elevated)))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if connected {
-                                    this.open_runtime_dashboard(window, cx);
-                                } else {
-                                    this.open_settings_at(SettingsTab::Diagnostics, window, cx);
-                                }
-                            }))
-                            .child(pulse_dot(
-                                "slim-daemon-dot",
-                                daemon_dot,
-                                connected && !syncing && running > 0,
-                                6.5,
-                            )),
-                    )
                     .child(
                         div()
                             .id("slim-rail-settings")
                             .relative()
-                            .w(ui_length(38.))
+                            .w(ui_length(34.))
                             .h(ui_length(34.))
                             .rounded(ui_length(9.))
                             .bg(rgb(c.surface))
                             .border_1()
-                            .border_color(rgb(c.border))
+                            .border_color(rgb(c.border_subtle))
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .tooltip(text_tooltip("偏好设置"))
-                            .hover(move |style| style.bg(rgb(c.elevated)))
+                            .tooltip(text_tooltip(if cfg!(target_os = "macos") {
+                                "偏好设置 (⌘,)"
+                            } else {
+                                "偏好设置 (Ctrl+,)"
+                            }))
+                            .hover(move |style| style.bg(rgb(c.elevated)).border_color(rgb(c.border)))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_settings(window, cx);
                             }))
-                            .child(svg_icon("icons/settings.svg", 14., c.muted))
+                            .child(svg_icon("icons/settings.svg", 15.5, c.muted))
                             .when(has_alert, |el| {
                                 el.child(
                                     div()
                                         .absolute()
-                                        .top(px(4.))
-                                        .right(px(4.))
-                                        .w(px(6.))
-                                        .h(px(6.))
+                                        .top(ui_length(3.5))
+                                        .right(ui_length(3.5))
+                                        .w(ui_length(6.))
+                                        .h(ui_length(6.))
                                         .rounded_full()
                                         .bg(rgb(c.warning)),
                                 )
@@ -4801,18 +4865,22 @@ impl QuakerApp {
         let importing =
             self.pending.contains("import") || self.pending.contains("directory-picker");
         let query = self.filter_query(cx);
+        let active_filter = self.has_active_sidebar_filter(&query);
         let has_groups = !self.groups.is_empty();
         let ungrouped = self.ungrouped_projects();
         let filtered_groups: Vec<&Group> = self
             .groups
             .iter()
             .filter(|group| {
-                query.is_empty()
-                    || group.name.to_lowercase().contains(&query)
-                    || group
-                        .projects
-                        .iter()
-                        .any(|project| self.project_matches_filter(project, &query))
+                if !active_filter {
+                    return true;
+                }
+                let group_name_matches =
+                    !query.is_empty() && group.name.to_lowercase().contains(&query);
+                group.projects.iter().any(|project| {
+                    self.project_matches_status_filter(project)
+                        && (group_name_matches || self.project_matches_filter(project, &query))
+                })
             })
             .collect();
         let filtered_ungrouped: Vec<&Project> = ungrouped
@@ -4821,11 +4889,27 @@ impl QuakerApp {
             .collect();
 
         let is_stacks_tab = self.sidebar_tab == SidebarTab::Stacks;
+        let running_projects_count = self
+            .projects
+            .iter()
+            .filter(|p| self.project_has_active_run(p))
+            .count();
+        let failed_projects_count = self
+            .projects
+            .iter()
+            .filter(|p| self.project_has_failed_run(p))
+            .count();
         let active_stacks = self
             .stacks_ui
             .stacks
             .iter()
             .filter(|s| self.stack_active_count(s) > 0)
+            .count();
+        let failed_stacks = self
+            .stacks_ui
+            .stacks
+            .iter()
+            .filter(|s| self.stack_has_failed_run(s))
             .count();
         let has_settings_alert =
             self.env_nav_dot().is_some() || self.header_update_badge().is_some();
@@ -5016,71 +5100,122 @@ impl QuakerApp {
                         DURATION_FAST,
                         div()
                             .flex()
-                            .items_center()
-                            .gap_1()
+                            .flex_col()
+                            .gap_1p5()
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h(ui_length(31.))
-                                    .px_2p5()
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
-                                    .rounded(ui_length(8.))
-                                    .bg(rgb(c.input_bg))
-                                    .border_1()
-                                    .border_color(rgb(c.border))
-                                    .child(svg_icon("icons/search.svg", 13., c.subtle_text))
+                                    .gap_1()
+                                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                        if event.keystroke.key.as_str() == "escape"
+                                            && this.has_active_sidebar_filter(&this.filter_query(cx))
+                                        {
+                                            this.reset_sidebar_filters(cx);
+                                            cx.stop_propagation();
+                                        }
+                                    }))
                                     .child(
-                                        div().flex_1().min_w_0().child(self.filter_input.clone()),
-                                    )
-                                    .when(!query.is_empty(), |row| {
-                                        let on_clear_filter =
-                                            Rc::new(cx.listener(|this, _, _, cx| {
-                                                this.filter_input
-                                                    .update(cx, |input, cx| input.clear(cx));
-                                            }));
-                                        row.child(animated_enter(
-                                            "clear-filter-enter",
-                                            DURATION_MICRO,
-                                            ease_out_cubic,
-                                            move |delta| {
-                                                let on_clear_filter = Rc::clone(&on_clear_filter);
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h(ui_length(31.))
+                                            .px_2p5()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .rounded(ui_length(8.))
+                                            .bg(rgb(c.input_bg))
+                                            .border_1()
+                                            .border_color(rgb(c.border))
+                                            .child(svg_icon("icons/search.svg", 13., c.subtle_text))
+                                            .child(
                                                 div()
-                                                    .opacity(delta)
-                                                    .child(icon_button(
-                                                        "clear-filter",
-                                                        "icons/x.svg",
-                                                        "清空搜索",
-                                                        true,
-                                                        move |event, window, cx| {
-                                                            on_clear_filter(event, window, cx)
-                                                        },
-                                                    ))
-                                                    .into_any_element()
-                                            },
-                                        ))
-                                    }),
-                            )
-                            .when(
-                                !is_stacks_tab
-                                    && (!self.projects.is_empty() || !self.groups.is_empty()),
-                                |row| {
-                                    let has_multitarget_or_groups = !self.groups.is_empty()
-                                        || self.projects.iter().any(|p| p.targets.len() > 1);
-                                    let has_expanded = self
-                                        .groups
-                                        .iter()
-                                        .any(|g| !self.collapsed_groups.contains(&g.id))
-                                        || (!self.member_mode
-                                            && self.projects.iter().any(|p| {
-                                                p.targets.len() > 1
-                                                    && !self.collapsed_projects.contains(&p.id)
-                                            }));
-                                    row.when(has_multitarget_or_groups, |r| {
-                                        r.child(icon_button(
-                                            "toggle-expand-collapse-tree",
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(self.filter_input.clone()),
+                                            )
+                                            .when(!query.is_empty(), |row| {
+                                                let on_clear_filter =
+                                                    Rc::new(cx.listener(|this, _, _, cx| {
+                                                        this.filter_input.update(cx, |input, cx| {
+                                                            input.clear(cx)
+                                                        });
+                                                    }));
+                                                row.child(animated_enter(
+                                                    "clear-filter-enter",
+                                                    DURATION_MICRO,
+                                                    ease_out_cubic,
+                                                    move |delta| {
+                                                        let on_clear_filter =
+                                                            Rc::clone(&on_clear_filter);
+                                                        div()
+                                                            .opacity(delta)
+                                                            .child(icon_button(
+                                                                "clear-filter",
+                                                                "icons/x.svg",
+                                                                "清空搜索",
+                                                                true,
+                                                                move |event, window, cx| {
+                                                                    on_clear_filter(
+                                                                        event, window, cx,
+                                                                    )
+                                                                },
+                                                            ))
+                                                            .into_any_element()
+                                                    },
+                                                ))
+                                            }),
+                                    )
+                                    .when(
+                                        !is_stacks_tab
+                                            && (!self.projects.is_empty()
+                                                || !self.groups.is_empty()),
+                                        |row| {
+                                            let has_multitarget_or_groups = !self.groups.is_empty()
+                                                || self.projects.iter().any(|p| p.targets.len() > 1);
+                                            let has_expanded = self
+                                                .groups
+                                                .iter()
+                                                .any(|g| !self.collapsed_groups.contains(&g.id))
+                                                || (!self.member_mode
+                                                    && self.projects.iter().any(|p| {
+                                                        p.targets.len() > 1
+                                                            && !self
+                                                                .collapsed_projects
+                                                                .contains(&p.id)
+                                                    }));
+                                            row.when(has_multitarget_or_groups, |r| {
+                                                r.child(icon_button(
+                                                    "toggle-expand-collapse-tree",
+                                                    if has_expanded {
+                                                        "icons/collapse-all.svg"
+                                                    } else {
+                                                        "icons/expand-all.svg"
+                                                    },
+                                                    if has_expanded {
+                                                        "全部折叠"
+                                                    } else {
+                                                        "全部展开"
+                                                    },
+                                                    !active_filter,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        if has_expanded {
+                                                            this.collapse_all_tree(cx);
+                                                        } else {
+                                                            this.expand_all_tree(cx);
+                                                        }
+                                                    }),
+                                                ))
+                                            })
+                                        },
+                                    )
+                                    .when(is_stacks_tab && !self.stacks_ui.stacks.is_empty(), |row| {
+                                        let has_expanded = self.stacks_ui.stacks.iter().any(|s| {
+                                            !self.stacks_ui.collapsed_stacks.contains(&s.id)
+                                        });
+                                        row.child(icon_button(
+                                            "toggle-expand-collapse-stacks",
                                             if has_expanded {
                                                 "icons/collapse-all.svg"
                                             } else {
@@ -5091,45 +5226,99 @@ impl QuakerApp {
                                             } else {
                                                 "全部展开"
                                             },
-                                            query.is_empty(),
+                                            !active_filter,
                                             cx.listener(move |this, _, _, cx| {
                                                 if has_expanded {
-                                                    this.collapse_all_tree(cx);
+                                                    this.collapse_all_stacks(cx);
                                                 } else {
-                                                    this.expand_all_tree(cx);
+                                                    this.expand_all_stacks(cx);
                                                 }
                                             }),
                                         ))
-                                    })
-                                },
-                            )
-                            .when(is_stacks_tab && !self.stacks_ui.stacks.is_empty(), |row| {
-                                let has_expanded = self
-                                    .stacks_ui
-                                    .stacks
-                                    .iter()
-                                    .any(|s| !self.stacks_ui.collapsed_stacks.contains(&s.id));
-                                row.child(icon_button(
-                                    "toggle-expand-collapse-stacks",
-                                    if has_expanded {
-                                        "icons/collapse-all.svg"
-                                    } else {
-                                        "icons/expand-all.svg"
-                                    },
-                                    if has_expanded {
-                                        "全部折叠"
-                                    } else {
-                                        "全部展开"
-                                    },
-                                    query.is_empty(),
-                                    cx.listener(move |this, _, _, cx| {
-                                        if has_expanded {
-                                            this.collapse_all_stacks(cx);
-                                        } else {
-                                            this.expand_all_stacks(cx);
-                                        }
                                     }),
-                                ))
+                            )
+                            .child({
+                                let running_cnt = if is_stacks_tab {
+                                    active_stacks
+                                } else {
+                                    running_projects_count
+                                };
+                                let failed_cnt = if is_stacks_tab {
+                                    failed_stacks
+                                } else {
+                                    failed_projects_count
+                                };
+                                let current_filter = self.sidebar_status_filter;
+                                let filter_chip = |id: &'static str,
+                                                   filter: SidebarStatusFilter,
+                                                   label: String,
+                                                   accent: u32| {
+                                    let active = current_filter == filter;
+                                    div()
+                                        .id(id)
+                                        .flex_1()
+                                        .h(ui_length(24.))
+                                        .px_2()
+                                        .rounded(ui_length(6.))
+                                        .border_1()
+                                        .border_color(if active {
+                                            with_opacity(accent, 0.55)
+                                        } else {
+                                            rgb(c.border_subtle).into()
+                                        })
+                                        .bg(if active {
+                                            with_opacity(accent, 0.14)
+                                        } else {
+                                            rgb(c.surface).into()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(ui_length(11.))
+                                        .font_weight(if active {
+                                            gpui::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui::FontWeight::NORMAL
+                                        })
+                                        .text_color(rgb(if active { accent } else { c.muted }))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(rgb(c.hover)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.sidebar_status_filter = filter;
+                                            cx.notify();
+                                        }))
+                                        .child(label)
+                                };
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(filter_chip(
+                                        "sidebar-filter-all",
+                                        SidebarStatusFilter::All,
+                                        "全部".to_owned(),
+                                        c.accent,
+                                    ))
+                                    .child(filter_chip(
+                                        "sidebar-filter-running",
+                                        SidebarStatusFilter::Running,
+                                        if running_cnt > 0 {
+                                            format!("运行中 {running_cnt}")
+                                        } else {
+                                            "运行中".to_owned()
+                                        },
+                                        c.success_bright,
+                                    ))
+                                    .child(filter_chip(
+                                        "sidebar-filter-failed",
+                                        SidebarStatusFilter::Failed,
+                                        if failed_cnt > 0 {
+                                            format!("异常 {failed_cnt}")
+                                        } else {
+                                            "异常".to_owned()
+                                        },
+                                        c.danger,
+                                    ))
                             }),
                     )),
             )
@@ -5214,22 +5403,37 @@ impl QuakerApp {
                             },
                         )
                         .when(
-                            !query.is_empty()
+                            active_filter
                                 && filtered_groups.is_empty()
                                 && filtered_ungrouped.is_empty(),
                             |container| {
+                                let on_reset = Rc::new(cx.listener(|this, _, _, cx| {
+                                    this.reset_sidebar_filters(cx);
+                                }));
                                 container.child(animated_enter(
                                     "sidebar-empty-filter",
                                     DURATION_FAST,
                                     ease_out_cubic,
-                                    |delta| {
+                                    move |delta| {
+                                        let on_reset = Rc::clone(&on_reset);
                                         div()
                                             .opacity(delta)
                                             .mt(lerp_px(4., 0., delta))
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .gap_2()
                                             .child(empty_state(
                                                 "icons/search.svg",
                                                 "无匹配结果",
-                                                "尝试更改搜索词，或清空过滤条件。",
+                                                "尝试更改搜索词或状态筛选条件。",
+                                            ))
+                                            .child(secondary_button(
+                                                "sidebar-reset-filters",
+                                                None,
+                                                "重置筛选".into(),
+                                                true,
+                                                move |ev, window, cx| on_reset(ev, window, cx),
                                             ))
                                             .into_any_element()
                                     },
@@ -5267,39 +5471,40 @@ impl QuakerApp {
                 ))
             })
             .child(
-                // Minimal Waldo-suite Sidebar Utility Footer (no duplicate running counter)
+                // Ergonomic Perch-suite Sidebar Utility Footer (`34x34px` standalone Settings trigger + quiet daemon status)
                 div()
                     .flex_none()
                     .px_3()
-                    .py_2()
+                    .py_2p5()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap(ui_length(6.))
                     .border_t_1()
                     .border_color(rgb(c.border_subtle))
                     .child(if !connected {
                         div()
                             .id("sidebar-daemon-card")
+                            .flex_1()
                             .min_w_0()
-                            .h(ui_length(28.))
-                            .px_2p5()
-                            .rounded(ui_length(8.))
+                            .h(ui_length(34.))
+                            .px(ui_length(10.))
+                            .rounded(ui_length(9.))
                             .bg(with_opacity(c.danger, 0.10))
                             .border_1()
                             .border_color(with_opacity(c.danger, 0.28))
                             .flex()
                             .items_center()
-                            .gap_1p5()
+                            .gap(ui_length(7.5))
                             .cursor_pointer()
                             .tooltip(text_tooltip("点击查看后台守护进程与连接诊断"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_settings_at(SettingsTab::Diagnostics, window, cx);
                             }))
-                            .child(pulse_dot("sidebar-daemon-dot", c.danger, false, 6.))
+                            .child(pulse_dot("sidebar-daemon-dot", c.danger, false, 7.))
                             .child(
                                 div()
-                                    .text_size(ui_length(11.))
+                                    .text_size(ui_length(12.))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(rgb(c.danger))
                                     .truncate()
@@ -5308,12 +5513,34 @@ impl QuakerApp {
                             .into_any_element()
                     } else {
                         div()
-                            .pl_1()
-                            .font_family("monospace")
-                            .text_size(ui_length(10.5))
-                            .text_color(rgb(c.subtle_text))
-                            .truncate()
-                            .child(format!("QUAKER v{}", env!("CARGO_PKG_VERSION")))
+                            .id("sidebar-daemon-ready")
+                            .flex_1()
+                            .min_w_0()
+                            .h(ui_length(34.))
+                            .px(ui_length(10.))
+                            .rounded(ui_length(9.))
+                            .flex()
+                            .items_center()
+                            .gap(ui_length(8.))
+                            .tooltip(text_tooltip(format!(
+                                "Quaker v{} · 后台守护就绪",
+                                env!("CARGO_PKG_VERSION")
+                            )))
+                            .child(
+                                div()
+                                    .w(ui_length(7.))
+                                    .h(ui_length(7.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(rgb(c.success)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ui_length(12.))
+                                    .text_color(rgb(c.muted))
+                                    .truncate()
+                                    .child("后台就绪"),
+                            )
                             .into_any_element()
                     })
                     .child(
@@ -5321,30 +5548,34 @@ impl QuakerApp {
                             .id("sidebar-footer-settings")
                             .flex_none()
                             .relative()
-                            .w(ui_length(28.))
-                            .h(ui_length(28.))
-                            .rounded(ui_length(8.))
+                            .w(ui_length(34.))
+                            .h(ui_length(34.))
+                            .rounded(ui_length(9.))
                             .bg(rgb(c.surface))
                             .border_1()
-                            .border_color(rgb(c.border))
+                            .border_color(rgb(c.border_subtle))
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .tooltip(text_tooltip("偏好设置"))
-                            .hover(move |style| style.bg(rgb(c.elevated)))
+                            .tooltip(text_tooltip(if cfg!(target_os = "macos") {
+                                "偏好设置 (⌘,)"
+                            } else {
+                                "偏好设置 (Ctrl+,)"
+                            }))
+                            .hover(move |style| style.bg(rgb(c.elevated)).border_color(rgb(c.border)))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_settings(window, cx);
                             }))
-                            .child(svg_icon("icons/settings.svg", 13.5, c.muted))
+                            .child(svg_icon("icons/settings.svg", 15.5, c.muted))
                             .when(has_settings_alert, |el| {
                                 el.child(
                                     div()
                                         .absolute()
-                                        .top(px(3.5))
-                                        .right(px(3.5))
-                                        .w(px(5.5))
-                                        .h(px(5.5))
+                                        .top(ui_length(3.5))
+                                        .right(ui_length(3.5))
+                                        .w(ui_length(6.))
+                                        .h(ui_length(6.))
                                         .rounded_full()
                                         .bg(rgb(c.warning)),
                                 )
@@ -5533,7 +5764,8 @@ impl QuakerApp {
 
     fn render_group(&self, group: &Group, query: &str, cx: &mut Context<Self>) -> gpui::Div {
         let c = palette();
-        let collapsed = self.collapsed_groups.contains(&group.id) && query.is_empty();
+        let active_filter = self.has_active_sidebar_filter(query);
+        let collapsed = self.collapsed_groups.contains(&group.id) && !active_filter;
         let cursor = self.is_tree_cursor(&TreeItem::Group(group.id.clone()), cx);
         let active = self.group_has_active_run(group);
         let id = group.id.clone();
@@ -5542,7 +5774,8 @@ impl QuakerApp {
             .projects
             .iter()
             .filter(|project| {
-                query.is_empty() || group_matches || self.project_matches_filter(project, query)
+                self.project_matches_status_filter(project)
+                    && (query.is_empty() || group_matches || self.project_matches_filter(project, query))
             })
             .collect();
 
@@ -5648,7 +5881,8 @@ impl QuakerApp {
             && self.selected_config_id.is_some();
         let project_id = project.id.clone();
         let (avatar_bg, avatar_fg) = kind_avatar_colors(&project.kind);
-        let collapsed = self.collapsed_projects.contains(&project.id) && query.is_empty();
+        let collapsed = self.collapsed_projects.contains(&project.id)
+            && !self.has_active_sidebar_filter(query);
         let cursor = self.is_tree_cursor(&TreeItem::Project(project.id.clone()), cx);
         let checked = self.member_selected.contains(&project.id);
         let active = self.project_has_active_run(project);
@@ -5730,6 +5964,9 @@ impl QuakerApp {
             .flex_col()
             .gap_1()
             .children(project.targets.iter().filter_map(|target| {
+                if !self.config_matches_status_filter(&target.config_id) {
+                    return None;
+                }
                 let config = self
                     .configs
                     .iter()
@@ -7157,7 +7394,9 @@ impl QuakerApp {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(self.render_toolchain_alert_banner(None, cx))
+            .when_some(self.render_toolchain_alert_banner(None, true, cx), |d, banner| {
+                d.child(banner)
+            })
             .child(
                 div()
                     .id("empty-workspace-scroll")
@@ -7686,14 +7925,16 @@ impl QuakerApp {
                 .flex()
                 .flex_col()
                 .child(hero)
-                .child(self.render_toolchain_alert_banner(Some(&config.id), cx))
+                .when_some(
+                    self.render_toolchain_alert_banner(Some(&config.id), false, cx),
+                    |d, banner| d.child(banner),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
                         .flex()
-                        .gap_3()
                         .child(self.render_console_panel(cx, compact, wide_inspector))
                         .child(animated_bool(
                             "service-inspector-anim",
@@ -7709,6 +7950,11 @@ impl QuakerApp {
                                     .take()
                                     .unwrap_or_else(|| div().into_any_element());
                                 div()
+                                    .ml(if t >= 0.999 && show_inspector {
+                                        ui_length(12.)
+                                    } else {
+                                        ui_length(12. * t)
+                                    })
                                     .w(if t >= 0.999 && show_inspector {
                                         ui_length(INSPECTOR_WIDTH)
                                     } else {
@@ -7819,75 +8065,74 @@ impl QuakerApp {
     fn render_toolchain_alert_banner(
         &self,
         config_id: Option<&str>,
+        inset: bool,
         cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
+    ) -> Option<gpui::Div> {
         let c = palette();
-        let Some(alert) = self.toolchain_alert.as_ref().filter(|alert| {
+        let alert = self.toolchain_alert.as_ref().filter(|alert| {
             alert.config_id.is_none()
                 || config_id.is_some_and(|id| alert.config_id.as_deref() == Some(id))
-        }) else {
-            return div().into_any_element();
-        };
+        })?;
         let target_env = alert.env_id.clone();
         let message = alert.message.clone();
-        div()
-            .mx_3()
-            .mt_3()
-            .px_3()
-            .py_2p5()
-            .rounded_md()
-            .bg(with_opacity(c.danger, 0.12))
-            .border_1()
-            .border_color(with_opacity(c.danger, 0.38))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(svg_icon("icons/alert.svg", 14., c.danger))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(rgb(c.text))
-                            .child(message),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(primary_button(
-                        "workspace-goto-env",
-                        None,
-                        "前往安装环境".into(),
-                        true,
-                        cx.listener(move |this, _, window, cx| {
-                            this.open_environments_settings(target_env.clone(), window, cx);
-                        }),
-                    ))
-                    .child(secondary_button(
-                        "workspace-dismiss-env-alert",
-                        None,
-                        "忽略".into(),
-                        true,
-                        cx.listener(|this, _, _, cx| {
-                            this.toolchain_alert = None;
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .into_any_element()
+        Some(
+            div()
+                .when(inset, |d| d.mx_4().mt_3p5())
+                .px_3()
+                .py_2p5()
+                .rounded_md()
+                .bg(with_opacity(c.danger, 0.12))
+                .border_1()
+                .border_color(with_opacity(c.danger, 0.38))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(svg_icon("icons/alert.svg", 14., c.danger))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(rgb(c.text))
+                                .child(message),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(primary_button(
+                            "workspace-goto-env",
+                            None,
+                            "前往安装环境".into(),
+                            true,
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_environments_settings(target_env.clone(), window, cx);
+                            }),
+                        ))
+                        .child(secondary_button(
+                            "workspace-dismiss-env-alert",
+                            None,
+                            "忽略".into(),
+                            true,
+                            cx.listener(|this, _, _, cx| {
+                                this.toolchain_alert = None;
+                                cx.notify();
+                            }),
+                        )),
+                ),
+        )
     }
 
     fn render_argument_editor(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -8909,6 +9154,240 @@ impl QuakerApp {
         .track_active(Rc::clone(&self.params_modal_active))
     }
 
+    fn open_log_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_config_id.is_none()
+            || self.settings_open
+            || self.params_modal_open
+            || self.runtime_dashboard.is_open()
+            || self.close_prompt.is_some()
+        {
+            return;
+        }
+        self.log_search_open = true;
+        window.focus(&self.log_search_input.focus_handle(cx));
+        self.sync_log_search(false, cx);
+        cx.notify();
+    }
+
+    fn close_log_search(&mut self, cx: &mut Context<Self>) {
+        if !self.log_search_open {
+            return;
+        }
+        self.log_search_open = false;
+        if let Some(console) = &self.logs {
+            console.update(cx, |console, cx| {
+                console.set_search(String::new(), self.log_search_case_sensitive, false, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn sync_log_search(&mut self, jump: bool, cx: &mut Context<Self>) {
+        let query = if self.log_search_open {
+            self.log_search_input.read(cx).text()
+        } else {
+            String::new()
+        };
+        let case_sensitive = self.log_search_case_sensitive;
+        if let Some(console) = &self.logs {
+            console.update(cx, |console, cx| {
+                console.set_search(query, case_sensitive, jump, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn toggle_log_search_case(&mut self, cx: &mut Context<Self>) {
+        self.log_search_case_sensitive = !self.log_search_case_sensitive;
+        self.sync_log_search(true, cx);
+    }
+
+    fn log_search_next(&mut self, cx: &mut Context<Self>) {
+        if let Some(console) = &self.logs {
+            console.update(cx, |console, cx| console.next_search_match(cx));
+            cx.notify();
+        }
+    }
+
+    fn log_search_prev(&mut self, cx: &mut Context<Self>) {
+        if let Some(console) = &self.logs {
+            console.update(cx, |console, cx| console.prev_search_match(cx));
+            cx.notify();
+        }
+    }
+
+    fn render_log_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = palette();
+        let query = self.log_search_input.read(cx).text();
+        let (active_idx, total) = self
+            .logs
+            .as_ref()
+            .map(|console| console.read(cx).search_match_summary())
+            .unwrap_or((0, 0));
+        let case_sensitive = self.log_search_case_sensitive;
+        let has_matches = total > 0;
+        let status_label = if query.is_empty() {
+            String::new()
+        } else if total == 0 {
+            "无匹配".to_owned()
+        } else {
+            format!("{active_idx} / {total}")
+        };
+        type LogSearchNavClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+        let nav_btn = |id: &'static str,
+                       label: &'static str,
+                       tip: &'static str,
+                       enabled: bool,
+                       on_click: LogSearchNavClick| {
+            div()
+                .id(id)
+                .w(ui_length(24.))
+                .h(ui_length(24.))
+                .rounded_sm()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(rgb(if enabled { c.text } else { c.muted }))
+                .tooltip(text_tooltip(tip))
+                .when(enabled, |el| {
+                    el.cursor_pointer()
+                        .hover(move |s| s.bg(rgb(c.hover)))
+                        .on_click(move |ev, window, cx| on_click(ev, window, cx))
+                })
+                .child(label)
+        };
+
+        animated_collapse(
+            "log-search-bar-collapse",
+            self.log_search_open && self.selected_run_id.is_some(),
+            DURATION_FAST,
+            div()
+                .id("log-search-bar")
+                .px_3p5()
+                .py_1p5()
+                .flex()
+                .items_center()
+                .gap_2()
+                .bg(rgb(c.surface))
+                .border_b_1()
+                .border_color(rgb(c.border_subtle))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    match event.keystroke.key.as_str() {
+                        "enter" => {
+                            if event.keystroke.modifiers.shift {
+                                this.log_search_prev(cx);
+                            } else {
+                                this.log_search_next(cx);
+                            }
+                            cx.stop_propagation();
+                        }
+                        "escape" => {
+                            this.close_log_search(cx);
+                            cx.stop_propagation();
+                        }
+                        _ => {}
+                    }
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .max_w(ui_length(320.))
+                        .h(ui_length(28.))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .rounded_md()
+                        .bg(rgb(c.input_bg))
+                        .border_1()
+                        .border_color(rgb(c.border))
+                        .child(svg_icon("icons/search.svg", 13., c.subtle_text))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(self.log_search_input.clone()),
+                        )
+                        .when(!query.is_empty(), |row| {
+                            row.child(icon_button(
+                                "log-search-clear",
+                                "icons/x.svg",
+                                "清空搜索词",
+                                true,
+                                cx.listener(|this, _, _, cx| {
+                                    this.log_search_input
+                                        .update(cx, |input, cx| input.clear(cx));
+                                    this.sync_log_search(false, cx);
+                                }),
+                            ))
+                        }),
+                )
+                .child(
+                    div()
+                        .id("log-search-case-toggle")
+                        .h(ui_length(24.))
+                        .px_1p5()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(if case_sensitive {
+                            c.accent
+                        } else {
+                            c.border
+                        }))
+                        .bg(if case_sensitive {
+                            with_opacity(c.accent, 0.16)
+                        } else {
+                            rgb(c.surface).into()
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_family("monospace")
+                        .text_xs()
+                        .text_color(rgb(if case_sensitive { c.accent } else { c.muted }))
+                        .cursor_pointer()
+                        .tooltip(text_tooltip("区分大小写"))
+                        .hover(move |s| s.bg(rgb(c.hover)))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_log_search_case(cx)))
+                        .child("Aa"),
+                )
+                .when(!status_label.is_empty(), |bar| {
+                    bar.child(
+                        div()
+                            .min_w(ui_length(52.))
+                            .font_family("monospace")
+                            .text_xs()
+                            .text_color(rgb(if has_matches { c.muted } else { c.warning }))
+                            .whitespace_nowrap()
+                            .child(status_label),
+                    )
+                })
+                .child(nav_btn(
+                    "log-search-prev",
+                    "↑",
+                    "上一个匹配 (Shift+Enter)",
+                    has_matches,
+                    Box::new(cx.listener(|this, _, _, cx| this.log_search_prev(cx))),
+                ))
+                .child(nav_btn(
+                    "log-search-next",
+                    "↓",
+                    "下一个匹配 (Enter)",
+                    has_matches,
+                    Box::new(cx.listener(|this, _, _, cx| this.log_search_next(cx))),
+                ))
+                .child(div().flex_1())
+                .child(icon_button(
+                    "log-search-close",
+                    "icons/x.svg",
+                    "关闭搜索 (Esc)",
+                    true,
+                    cx.listener(|this, _, _, cx| this.close_log_search(cx)),
+                )),
+        )
+    }
+
     fn toggle_log_level_menu(&mut self, cx: &mut Context<Self>) {
         self.log_level_menu_index = if self.log_level_menu_index.is_some() {
             None
@@ -9171,10 +9650,18 @@ impl QuakerApp {
                                 div()
                                     .id("logs-follow-wrap")
                                     .mr_1()
+                                    .px(ui_length(7.))
+                                    .py(ui_length(3.))
+                                    .rounded(ui_length(8.))
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(c.hover)))
                                     .tooltip(text_tooltip("自动滚动跟随最新日志输出"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_log_follow(cx);
+                                    }))
                                     .child(
                                         div()
                                             .text_xs()
@@ -9185,11 +9672,22 @@ impl QuakerApp {
                                     .child(toggle_switch(
                                         "logs-follow-output",
                                         self.is_following_logs(cx),
-                                        cx.listener(|this, _, _, cx| {
-                                            this.toggle_log_follow(cx);
-                                        }),
+                                        |_, _, _| {},
                                     )),
                             )
+                            .child(icon_button(
+                                "search-logs",
+                                "icons/search.svg",
+                                "搜索日志 (Ctrl/Cmd+F)",
+                                self.selected_run_id.is_some(),
+                                cx.listener(|this, _, window, cx| {
+                                    if this.log_search_open {
+                                        this.close_log_search(cx);
+                                    } else {
+                                        this.open_log_search(window, cx);
+                                    }
+                                }),
+                            ))
                             .child(icon_button(
                                 "copy-logs",
                                 "icons/copy.svg",
@@ -9219,6 +9717,7 @@ impl QuakerApp {
                             )),
                     ),
             )
+            .child(self.render_log_search_bar(cx))
             .when_some(selected_run.filter(|_| show_run_notice_bar), |panel, run| {
                 let status_color = status_indicator_color(&run.status);
                 let run_id = run.id.clone();
@@ -9426,10 +9925,17 @@ impl QuakerApp {
 impl Render for QuakerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let motion_on = !is_reduced(cx);
+        let effective_blur =
+            self.window_blur && crate::gui::shell::compositor_supports_window_blur();
         let (blended_palette, theme_animating) = self
             .theme_fade
             .step(crate::gui::theme::perch_palette(self.appearance.theme), motion_on);
-        perch_ui::theme::set_blended_palette(cx, Some(blended_palette));
+        let active_perch_palette = if effective_blur {
+            blended_palette.frosted_backdrop()
+        } else {
+            blended_palette
+        };
+        perch_ui::theme::set_blended_palette(cx, Some(active_perch_palette));
         if theme_animating {
             window.request_animation_frame();
         }
@@ -9517,7 +10023,6 @@ impl Render for QuakerApp {
         }));
 
         let c = palette();
-        let effective_blur = self.window_blur && crate::gui::shell::compositor_supports_window_blur();
         crate::gui::shell::sync_native_window_chrome(
             window,
             &mut self.native_chrome_sync,
@@ -9527,15 +10032,10 @@ impl Render for QuakerApp {
             c.text,
             c.border,
         );
-        let (panel_alpha, shell_alpha) = if effective_blur {
-            if c.mode == ThemeMode::Dark {
-                (0.74, 0.80)
-            } else {
-                (0.78, 0.84)
-            }
-        } else {
-            (1.0, 1.0)
-        };
+        let (panel_alpha, shell_alpha) = (
+            active_perch_palette.panel.a,
+            active_perch_palette.background.a,
+        );
         let outer_shell_bg = if effective_blur {
             hsla(0., 0., 0., 0.)
         } else {
@@ -9558,7 +10058,18 @@ impl Render for QuakerApp {
                 window.focus_prev();
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                if this.settings_open {
+                    this.close_settings(window, cx);
+                } else {
+                    this.open_settings(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.focus_sidebar_search(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &FindLogs, window, cx| this.open_log_search(window, cx)))
             .on_mouse_move(
                 cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
                     if let Some((start_x, start_width)) = this.sidebar_drag {
@@ -9590,6 +10101,21 @@ impl Render for QuakerApp {
                 }),
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key.as_str() == "/"
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.platform
+                    && !event.keystroke.modifiers.alt
+                    && this.tree_focus.is_focused(window)
+                    && !this.has_any_overlay()
+                    && this.close_prompt.is_none()
+                    && this.project_deletion.is_none()
+                    && this.run_deletion.is_none()
+                {
+                    this.focus_sidebar_search(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if event.keystroke.key.as_str() == "escape" {
                     if this.close_prompt.is_some() {
                         this.cancel_close_prompt(window, cx);
@@ -9605,6 +10131,9 @@ impl Render for QuakerApp {
                         cx.stop_propagation();
                     } else if this.stacks_ui.export_modal.is_some() {
                         this.cancel_stack_export_modal(window, cx);
+                        cx.stop_propagation();
+                    } else if this.stacks_ui.import_modal.is_some() {
+                        this.cancel_stack_import_modal(window, cx);
                         cx.stop_propagation();
                     } else if this.stacks_ui.bp_wire_draft.take().is_some() {
                         cx.notify();
@@ -9638,6 +10167,11 @@ impl Render for QuakerApp {
                         this.cancel_member_mode(cx);
                     } else if this.update_ui.prompt_open {
                         this.dismiss_update_prompt(cx);
+                    } else if !this.filter_input.read(cx).text().is_empty() {
+                        this.filter_input.update(cx, |input, cx| input.clear(cx));
+                        window.focus(&this.tree_focus);
+                        cx.stop_propagation();
+                        cx.notify();
                     }
                 }
             }))
@@ -9767,18 +10301,18 @@ impl Render for QuakerApp {
             )
             .when(self.has_any_overlay(), |container| {
                 container.child(
-                    div()
-                        .id("overlay-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.close_overlays();
-                                cx.notify();
-                            }),
-                        ),
+                    apply_stateful_corners(
+                        div().id("overlay-backdrop").absolute().inset_0(),
+                        inner_corners,
+                    )
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.close_overlays();
+                            cx.notify();
+                        }),
+                    ),
                 )
             })
             .child(self.render_add_menu(cx))
@@ -9795,6 +10329,7 @@ impl Render for QuakerApp {
             .child(self.render_stack_delete_modal(cx))
             .child(self.render_stack_node_modal(cx))
             .child(self.render_stack_export_modal(cx))
+            .child(self.render_stack_import_modal(cx))
             .child(self.render_project_deletion(cx))
             .child(self.render_run_deletion(cx))
             .child(self.render_close_prompt(cx))
