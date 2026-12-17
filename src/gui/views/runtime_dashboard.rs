@@ -1417,12 +1417,19 @@ fn metric_card_pair(
                     .flex_1()
                     .min_w_0()
                     .flex()
-                    .items_baseline()
+                    .items_end()
                     .gap_1()
-                    .child(div().text_xs().text_color(rgb(c.subtle_text)).child(first_tag))
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(ui_length(14.))
+                            .text_color(rgb(c.subtle_text))
+                            .child(first_tag),
+                    )
                     .child(
                         div()
                             .text_sm()
+                            .line_height(ui_length(16.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(c.text))
                             .truncate()
@@ -1435,12 +1442,19 @@ fn metric_card_pair(
                     .flex_1()
                     .min_w_0()
                     .flex()
-                    .items_baseline()
+                    .items_end()
                     .gap_1()
-                    .child(div().text_xs().text_color(rgb(c.subtle_text)).child(second_tag))
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(ui_length(14.))
+                            .text_color(rgb(c.subtle_text))
+                            .child(second_tag),
+                    )
                     .child(
                         div()
                             .text_sm()
+                            .line_height(ui_length(16.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(c.text))
                             .truncate()
