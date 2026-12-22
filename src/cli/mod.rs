@@ -15,7 +15,9 @@ use uuid::Uuid;
 
 pub mod update_cmd;
 
-use clap::{CommandFactory, Parser, Subcommand};
+#[cfg(any(not(feature = "gui"), target_os = "linux"))]
+use clap::CommandFactory;
+use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(

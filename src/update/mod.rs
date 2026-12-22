@@ -298,6 +298,7 @@ impl Release {
         Ok(())
     }
 
+    #[cfg(unix)]
     pub(super) fn extract_executable(&self, archive: impl Read, output: &mut File) -> Result<()> {
         let package = self
             .filename

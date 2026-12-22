@@ -1,6 +1,9 @@
 use super::*;
+#[cfg(target_os = "linux")]
 use flate2::{Compression, write::GzEncoder};
-use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+use std::fs;
+#[cfg(target_os = "linux")]
+use std::{os::unix::fs::PermissionsExt, process::Command};
 
 const NEW_VERSION: &str = "0.10.0";
 const PACKAGE: &str = "quaker-0.10.0-linux-x86_64";
