@@ -1,24 +1,17 @@
 use super::*;
-use flate2::read::GzDecoder;
 use std::{
     fs::{self, File, Metadata, Permissions},
-    io::{self},
-    os::{
-        fd::{AsFd, OwnedFd},
-        unix::{
-            fs::{MetadataExt, PermissionsExt},
-            net::UnixStream,
-        },
-    },
+    io,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Mutex,
 };
 use tempfile::NamedTempFile;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Format {
     Tar,
+    HeadlessTar,
     AppImage,
     Deb,
     Rpm,
@@ -34,77 +27,59 @@ fn identity(meta: &Metadata) -> (u64, u64) {
     (meta.dev(), meta.ino())
 }
 
-fn output(command: &mut Command) -> Result<String> {
-    let result = command
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("无法运行 {}", command.get_program().to_string_lossy()))?;
-    ensure!(
-        result.status.success(),
-        "{} {}：{}",
-        command.get_program().to_string_lossy(),
-        result.status,
-        String::from_utf8_lossy(&result.stderr)
-            .trim()
-            .chars()
-            .take(1024)
-            .collect::<String>()
-    );
-    Ok(String::from_utf8(result.stdout)?.trim_end().to_owned())
-}
-
-fn verify_version(path: &Path, version: &str) -> Result<()> {
-    ensure!(
-        output(Command::new(path).arg("--version"))? == format!("Quaker {version}"),
-        "Quaker 无法运行或版本与发行标签不一致"
-    );
-    Ok(())
-}
-
 impl Installation {
-    pub(super) fn detect() -> Result<Self> {
-        ensure!(
-            matches!(env::consts::ARCH, "x86_64" | "aarch64"),
-            "当前架构需手动安装"
-        );
+    pub(super) const fn default_build_tag(&self) -> Option<&'static str> {
+        match self.format {
+            Format::Tar => Some("1"),
+            Format::HeadlessTar => Some("headless"),
+            Format::AppImage => Some("appimage"),
+            Format::Deb => Some("deb"),
+            Format::Rpm => Some("rpm"),
+        }
+    }
+
+    pub(super) fn detect() -> std::result::Result<Self, DetectError> {
+        if !matches!(env::consts::ARCH, "x86_64" | "aarch64") {
+            return Err(anyhow::anyhow!("当前架构需手动安装").into());
+        }
         let exe = env::current_exe()?;
         let (format, path) = match option_env!("QUAKER_RELEASE_BUILD") {
             Some("1") => (Format::Tar, exe),
+            Some("headless") => (Format::HeadlessTar, exe),
             Some("appimage") => {
                 let path = crate::platform::paths::executable_path()?;
-                ensure!(path != exe, "请从原始 AppImage 文件启动");
+                if path == exe {
+                    return Err(anyhow::anyhow!("请从原始 AppImage 文件启动").into());
+                }
                 (Format::AppImage, path)
             }
             Some(build @ ("deb" | "rpm")) => {
-                ensure!(
-                    exe == Path::new("/usr/bin/quaker"),
-                    "当前文件不在软件包的安装路径"
-                );
-                ensure!(
-                    Path::new("/usr/bin/pkexec").is_file(),
-                    "需要安装 polkit 的 pkexec"
-                );
+                if exe != Path::new("/usr/bin/quaker") {
+                    return Err(anyhow::anyhow!("当前文件不在软件包的安装路径").into());
+                }
+                if !Path::new("/usr/bin/pkexec").is_file() {
+                    return Err(anyhow::anyhow!("需要安装 polkit 的 pkexec").into());
+                }
                 let format = if build == "deb" {
                     Format::Deb
                 } else {
                     Format::Rpm
                 };
-                ensure!(
-                    Path::new(format.manager()).is_file(),
-                    "缺少安装所需的系统软件包管理器"
-                );
+                if !Path::new(format.manager()).is_file() {
+                    return Err(anyhow::anyhow!("缺少安装所需的系统软件包管理器").into());
+                }
                 format.verify_owner(&exe)?;
                 (format, exe)
             }
-            _ => bail!("当前是源码构建，请手动安装发行版"),
+            _ => return Err(DetectError::SourceBuild),
         };
         let meta = fs::symlink_metadata(&path)?;
-        ensure!(meta.is_file(), "当前安装路径不是普通文件");
-        if format != Format::AppImage {
-            ensure!(
-                identity(&meta) == identity(&fs::metadata("/proc/self/exe")?),
-                "当前安装已被替换，请重新打开"
-            );
+        if !meta.is_file() {
+            return Err(anyhow::anyhow!("当前安装路径不是普通文件").into());
+        }
+        if format != Format::AppImage && identity(&meta) != identity(&fs::metadata("/proc/self/exe")?)
+        {
+            return Err(anyhow::anyhow!("当前安装已被替换，请重新打开").into());
         }
         Ok(Self {
             format,
@@ -122,31 +97,11 @@ impl Installation {
             .prefix("quaker-download-")
             .tempdir()?;
         let payload = staging.path().join(&release.filename);
-        let mut file = File::create_new(&payload)?;
-        let url = format!(
-            "{RELEASES_PAGE}/download/v{}/{}",
-            release.version, release.filename
-        );
-        let response = client()?
-            .get(url)
-            .timeout(Duration::from_secs(180))
-            .send()
-            .map_err(reqwest::Error::without_url)
-            .context("无法下载 GitHub 发行包")?;
-        ensure!(
-            response.status() == StatusCode::OK,
-            "GitHub 下载返回 HTTP {}",
-            response.status()
-        );
-        release.verify_download(response, &mut file, |phase, bytes| {
-            updater.progress(phase, bytes)
-        })?;
-        file.sync_all()?;
-        drop(file);
+        download_and_verify_release(release, updater, &payload)?;
         self.check_identity()?;
         updater.progress(UpdatePhase::Installing, release.size)?;
         match self.format {
-            Format::Tar | Format::AppImage => self.replace(release, &payload),
+            Format::Tar | Format::HeadlessTar | Format::AppImage => self.replace(release, &payload),
             format => {
                 format.verify_owner(&self.path)?;
                 format.verify_package(&payload, &release.version)?;
@@ -154,6 +109,10 @@ impl Installation {
                 verify_version(&self.path, &release.version.to_string())
             }
         }
+    }
+
+    pub(super) fn apply_cli_post_install(&self, _version: &str) -> Result<()> {
+        Ok(())
     }
 
     fn check_identity(&self) -> Result<()> {
@@ -182,7 +141,7 @@ impl Installation {
             .context("无法写入 Quaker 安装目录")?;
         let mut executable = NamedTempFile::new_in(staging.path())?;
         let mut input = File::open(payload)?;
-        if self.format == Format::Tar {
+        if matches!(self.format, Format::Tar | Format::HeadlessTar) {
             release.extract_executable(input, executable.as_file_mut())?;
         } else {
             io::copy(&mut input, executable.as_file_mut())?;
@@ -192,14 +151,15 @@ impl Installation {
             .as_file()
             .set_permissions(Permissions::from_mode(mode))?;
         executable.as_file().sync_all()?;
-        // Close the writable descriptor before executing the staged binary/image.
         let executable = executable.into_temp_path();
         verify_version(executable.as_ref(), &release.version.to_string())?;
         self.check_identity()?;
         let mut backup_name = self.path.file_name().context("缺少安装文件名")?.to_owned();
         backup_name.push(".previous");
         let backup = staging.path().join("previous");
-        fs::hard_link(&self.path, &backup).context("无法备份当前 Quaker 文件")?;
+        fs::hard_link(&self.path, &backup)
+            .or_else(|_| fs::copy(&self.path, &backup).map(|_| ()))
+            .context("无法备份当前 Quaker 文件")?;
         fs::rename(backup, dir.join(backup_name)).context("无法保存上一版 Quaker")?;
         executable
             .persist(&self.path)
@@ -208,48 +168,8 @@ impl Installation {
     }
 
     pub(super) fn restart(&self, version: &str) -> Result<()> {
-        // Keep the writer alive through GPUI view teardown and until actual process exit.
-        static HANDOFF: Mutex<Option<UnixStream>> = Mutex::new(None);
-        let mut handoff = HANDOFF.lock().unwrap();
-        ensure!(handoff.is_none(), "已安排重启");
-        verify_version(&self.path, version)?;
-        let (mut parent, child) = UnixStream::pair()?;
-        parent.set_read_timeout(Some(Duration::from_secs(20)))?;
-        let mut process = Command::new(&self.path)
-            .arg("--after-update")
-            .stdin(Stdio::from(OwnedFd::from(child)))
-            .spawn()
-            .context("无法启动新版桌面")?;
-        let mut ready = [0; 1];
-        let handshake = parent
-            .read_exact(&mut ready)
-            .context("新版桌面未确认启动")
-            .and_then(|()| {
-                ensure!(ready == [1], "新版桌面重启握手失败");
-                Ok(())
-            });
-        if let Err(error) = handshake {
-            drop(parent);
-            let _ = process.kill();
-            let _ = process.wait();
-            return Err(error);
-        }
-        parent.write_all(&[1])?;
-        *handoff = Some(parent);
-        Ok(())
+        unix_restart_handoff(&self.path, version)
     }
-}
-
-// A new executable starts successfully before the old GUI is asked to quit.
-// An EOF before the commit byte means the scheduling attempt was abandoned.
-pub fn wait_for_old_desktop() -> Result<()> {
-    let mut parent = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
-    parent.write_all(&[1])?;
-    let mut commit = [0; 1];
-    parent.read_exact(&mut commit)?;
-    ensure!(commit == [1], "重启未确认");
-    ensure!(parent.read(&mut commit)? == 0, "重启握手无效");
-    Ok(())
 }
 
 impl Format {
@@ -264,12 +184,12 @@ impl Format {
     fn verify_owner(self, path: &Path) -> Result<()> {
         match self {
             Self::Deb => {
-                let owner = output(Command::new("/usr/bin/dpkg-query").arg("-S").arg(path))?;
+                let owner = run_command_output(Command::new("/usr/bin/dpkg-query").arg("-S").arg(path))?;
                 ensure!(
                     owner == "quaker: /usr/bin/quaker",
                     "当前文件不属于 Quaker DEB"
                 );
-                let state = output(Command::new("/usr/bin/dpkg-query").args([
+                let state = run_command_output(Command::new("/usr/bin/dpkg-query").args([
                     "-W",
                     "-f=${Status} ${Version} ${Architecture}",
                     "quaker",
@@ -280,7 +200,7 @@ impl Format {
                 );
             }
             Self::Rpm => {
-                let owner = output(
+                let owner = run_command_output(
                     Command::new("/usr/bin/rpm")
                         .args(["-qf", "--qf", "%{NAME} %{VERSION} %{ARCH}"])
                         .arg(path),
@@ -298,7 +218,7 @@ impl Format {
     fn verify_package(self, path: &Path, version: &Version) -> Result<()> {
         match self {
             Self::Deb => {
-                let info = output(
+                let info = run_command_output(
                     Command::new("/usr/bin/dpkg-deb")
                         .arg("--show")
                         .arg("--showformat=${Package} ${Version} ${Architecture}")
@@ -310,7 +230,7 @@ impl Format {
                 );
             }
             Self::Rpm => {
-                let info = output(
+                let info = run_command_output(
                     Command::new("/usr/bin/rpm")
                         .args(["-qp", "--qf", "%{NAME} %{VERSION} %{ARCH}"])
                         .arg(path),
@@ -367,70 +287,5 @@ fn deb_arch() -> &'static str {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
         _ => "unsupported",
-    }
-}
-
-impl Release {
-    pub(super) fn verify_download(
-        &self,
-        source: impl Read,
-        file: &mut File,
-        mut progress: impl FnMut(UpdatePhase, u64) -> Result<()>,
-    ) -> Result<()> {
-        let mut source = source.take(self.size + 1);
-        let mut digest = Sha256::new();
-        let mut bytes = 0;
-        let mut buffer = [0; 64 * 1024];
-        loop {
-            let count = source.read(&mut buffer).context("读取发行包失败")?;
-            if count == 0 {
-                break;
-            }
-            bytes += count as u64;
-            ensure!(bytes <= self.size, "发行包超过 GitHub 记录的大小");
-            progress(UpdatePhase::Downloading, bytes)?;
-            digest.update(&buffer[..count]);
-            file.write_all(&buffer[..count])?;
-        }
-        progress(UpdatePhase::Verifying, bytes)?;
-        ensure!(bytes == self.size, "发行包大小与 GitHub 记录不一致");
-        ensure!(
-            format!("{:x}", digest.finalize()) == self.sha256,
-            "发行包 SHA-256 校验失败"
-        );
-        Ok(())
-    }
-    fn extract_executable(&self, archive: impl Read, output: &mut File) -> Result<()> {
-        let package = self
-            .filename
-            .strip_suffix(".tar.gz")
-            .context("不是便携发行包")?;
-        let expected = format!("{package}/quaker");
-        let mut archive =
-            tar::Archive::new(GzDecoder::new(archive).take(MAX_EXECUTABLE + 1024 * 1024));
-        let mut found = false;
-        // Read only the named regular file. Never use archive paths or permissions on disk.
-        for entry in archive.entries()?.raw(true) {
-            let mut entry = entry?;
-            if entry.path_bytes().as_ref() != expected.as_bytes() {
-                continue;
-            }
-            ensure!(
-                !found && entry.header().entry_type().is_file(),
-                "发行包中的 Quaker 文件无效"
-            );
-            let size = entry.size();
-            ensure!(
-                (1..=MAX_EXECUTABLE).contains(&size),
-                "发行包中的 Quaker 文件大小无效"
-            );
-            ensure!(
-                io::copy(&mut entry, output)? == size,
-                "发行包中的 Quaker 文件不完整"
-            );
-            found = true;
-        }
-        ensure!(found, "发行包缺少 Quaker 可执行文件");
-        Ok(())
     }
 }

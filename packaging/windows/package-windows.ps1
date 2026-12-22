@@ -11,12 +11,15 @@ try {
     }
     $build = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
     $previousFlags = $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS
+    $previousReleaseBuild = $env:QUAKER_RELEASE_BUILD
     if ($Headless) {
         try {
+            $env:QUAKER_RELEASE_BUILD = "headless"
             $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "$previousFlags -Ctarget-feature=+crt-static".Trim()
             cargo build --release --locked --no-default-features --bin quaker --target-dir $build --target x86_64-pc-windows-msvc
             if ($LASTEXITCODE -ne 0) { throw "Cargo headless build failed" }
         } finally {
+            $env:QUAKER_RELEASE_BUILD = $previousReleaseBuild
             $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = $previousFlags
         }
         $binary = (Resolve-Path "$build/x86_64-pc-windows-msvc/release/quaker.exe").Path
@@ -37,10 +40,12 @@ try {
     }
 
     try {
+        $env:QUAKER_RELEASE_BUILD = "1"
         $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "$previousFlags -Ctarget-feature=+crt-static".Trim()
         cargo build --release --locked --bin quaker --target-dir $build --target x86_64-pc-windows-msvc
         if ($LASTEXITCODE -ne 0) { throw "Cargo build failed" }
     } finally {
+        $env:QUAKER_RELEASE_BUILD = $previousReleaseBuild
         $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = $previousFlags
     }
     $binary = (Resolve-Path "$build/x86_64-pc-windows-msvc/release/quaker.exe").Path

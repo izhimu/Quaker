@@ -344,8 +344,26 @@ pub fn build(
         format!("{project_path}:")
     };
 
-    let global_maven = MavenSettings::load().ok();
+    let mut module_opts = MavenSettings::load()
+        .ok()
+        .and_then(|s| s.into_settings(module).ok());
     let cfg_env = crate::store::env_entries_to_map(&cfg.env);
+    let opts_profile = module_opts
+        .as_ref()
+        .and_then(|o| o.profile.as_deref());
+    let explicit_profile = extra_env
+        .get("SPRING_PROFILES_ACTIVE")
+        .or_else(|| extra_env.get("QUARKUS_PROFILE"))
+        .is_some_and(|s| !s.trim().is_empty())
+        || cfg
+            .args
+            .iter()
+            .any(|a| a.starts_with("--spring.profiles.active="))
+        || cfg_env
+            .get("SPRING_PROFILES_ACTIVE")
+            .or_else(|| cfg_env.get("QUARKUS_PROFILE"))
+            .is_some_and(|s| !s.trim().is_empty())
+        || opts_profile.is_some();
     let profile = extra_env
         .get("SPRING_PROFILES_ACTIVE")
         .or_else(|| extra_env.get("QUARKUS_PROFILE"))
@@ -364,10 +382,14 @@ pub fn build(
                 .map(String::as_str)
                 .filter(|s| !s.trim().is_empty())
         })
+        .or(opts_profile)
         .unwrap_or("dev")
         .to_owned();
 
-    let mut launch_env = BTreeMap::new();
+    let mut launch_env = module_opts
+        .as_mut()
+        .map(|o| std::mem::take(&mut o.env))
+        .unwrap_or_default();
     launch_env.extend(cfg_env);
     launch_env.extend(extra_env.clone());
 
@@ -376,11 +398,7 @@ pub fn build(
         .get("JAVA_HOME")
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            global_maven
-                .as_ref()
-                .and_then(|s| s.view(None).global.java_home)
-        });
+        .or_else(|| module_opts.and_then(|o| o.java_home));
 
     let java_name = if cfg!(windows) { "java.exe" } else { "java" };
     let java = if let Some(home) = explicit_java_home {
@@ -474,11 +492,14 @@ pub fn build(
             utf8(&fast_jar)?.to_owned(),
         ]);
         argv.extend(cfg.args.iter().cloned());
-        return Ok(Launch {
-            executable: java,
-            args: argv,
-            cwd: root.to_owned(),
-            env: launch_env,
+        return Ok({
+            let _ = crate::hotswap::write_baseline(logs, "gradle", &java, &[], true);
+            Launch {
+                executable: java,
+                args: argv,
+                cwd: root.to_owned(),
+                env: launch_env,
+            }
         });
     }
 
@@ -506,17 +527,16 @@ pub fn build(
         "未在 Gradle 编译产物或依赖中找到主类 {}，请检查 mainClass 配置",
         cfg.bin
     );
+    let _ = crate::hotswap::write_baseline(logs, "gradle", &java, &entries, false);
     let cp = env::join_paths(&entries)?
         .into_string()
         .map_err(|_| anyhow::anyhow!("classpath 需要 UTF-8"))?;
 
     let mut argv = cfg.jvm_args.clone();
-    argv.extend([
-        format!("-Dspring.profiles.active={profile}"),
-        "-cp".into(),
-        cp,
-        cfg.bin.clone(),
-    ]);
+    if crate::maven::should_inject_spring_profile(&entries, explicit_profile, &cfg.jvm_args) {
+        argv.push(format!("-Dspring.profiles.active={profile}"));
+    }
+    argv.extend(["-cp".into(), cp, cfg.bin.clone()]);
     argv.extend(cfg.args.iter().cloned());
 
     Ok(Launch {
@@ -525,6 +545,113 @@ pub fn build(
         cwd: root.to_owned(),
         env: launch_env,
     })
+}
+
+pub fn compile_for_hotswap(
+    cfg: &Config,
+    build_log_path: &Path,
+    resolver: &EnvResolver,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<()> {
+    let root = Path::new(&cfg.root);
+    let module = Path::new(&cfg.manifest)
+        .parent()
+        .context("缺少 Gradle 模块路径")?;
+    ensure!(
+        cfg.bin != QUARKUS_FAST_JAR_BIN,
+        "Quarkus 打包 JAR 模式不支持标准 JVM 类重定义，请使用源码监听重载"
+    );
+    let (_, project_path, _) = resolve_gradle_hierarchy(module)?;
+    let task_prefix = if project_path.is_empty() {
+        ":".to_owned()
+    } else {
+        format!("{project_path}:")
+    };
+    let mut module_opts = MavenSettings::load()
+        .ok()
+        .and_then(|s| s.into_settings(module).ok());
+    let cfg_env = crate::store::env_entries_to_map(&cfg.env);
+    let mut launch_env = module_opts
+        .as_mut()
+        .map(|o| std::mem::take(&mut o.env))
+        .unwrap_or_default();
+    launch_env.extend(cfg_env);
+    launch_env.extend(extra_env.clone());
+
+    let mut path_prepends = Vec::new();
+    let explicit_java_home = launch_env
+        .get("JAVA_HOME")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| module_opts.and_then(|o| o.java_home));
+    let java_name = if cfg!(windows) { "java.exe" } else { "java" };
+    if let Some(home) = explicit_java_home {
+        ensure!(
+            home.is_absolute() && home.join("bin").join(java_name).is_file(),
+            "无效的 Java Home：{}",
+            home.display()
+        );
+        launch_env.insert("JAVA_HOME".into(), utf8(&home)?.into());
+        path_prepends.push(home.join("bin"));
+    } else if let Some(home) = env::var_os("JAVA_HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute() && h.join("bin").join(java_name).is_file())
+    {
+        launch_env.insert("JAVA_HOME".into(), utf8(&home)?.into());
+        path_prepends.push(home.join("bin"));
+    } else {
+        let resolved = resolver.resolve("jdk")?;
+        launch_env.extend(resolved.env_vars);
+        if let Some(dir) = resolved.path_prepend {
+            path_prepends.push(dir);
+        }
+    }
+
+    let gradle_program = if let Some(tool) = required_tool(root) {
+        let resolved = resolver.resolve(tool)?;
+        if let Some(dir) = resolved.path_prepend {
+            path_prepends.push(dir);
+        }
+        resolved.executable
+    } else {
+        wrapper(root)
+    };
+    if !launch_env.contains_key("PATH")
+        && let Ok(merged) = resolver.merged_path(&path_prepends)
+        && let Ok(utf8_path) = merged.into_string()
+    {
+        launch_env.insert("PATH".into(), utf8_path);
+    }
+
+    fs::create_dir_all(root.join("build"))?;
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join("build/.quaker-gradle.lock"))?;
+    lock.try_lock().context("Gradle 工作区正在构建")?;
+
+    let output = fs::File::options()
+        .create(true)
+        .append(true)
+        .open(build_log_path)?;
+    let mut cmd = Command::new(&gradle_program);
+    crate::platform::configure_background_command(&mut cmd);
+    let classes_task = format!("{task_prefix}classes");
+    let status = cmd
+        .current_dir(root)
+        .envs(&launch_env)
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(output)
+        .args(["--console=plain", &classes_task])
+        .status()
+        .with_context(|| format!("调用 Gradle 增量编译 {}", gradle_program.display()))?;
+    ensure!(
+        status.success(),
+        "Gradle 增量编译失败（{status}），请查看构建日志"
+    );
+    Ok(())
 }
 
 #[cfg(test)]

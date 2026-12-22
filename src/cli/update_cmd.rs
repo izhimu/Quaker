@@ -89,6 +89,7 @@ pub(crate) fn run_cli_update(check_only: bool, assume_yes: bool) -> Result<()> {
     worker
         .join()
         .map_err(|_| anyhow::anyhow!("升级工作线程异常终止"))??;
+    updater.apply_cli_post_install(target)?;
 
     println!("已成功升级至 Quaker v{target}！重启正在运行的 Quaker 桌面端或后台进程后即切换至新版本。");
     Ok(())

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fmt, fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -11,6 +12,8 @@ use std::{
 use crate::{
     ArgumentKind, Stack, StackActionReport, StackEnvVar, StackItemInput,
     env::{EnvCheckSnapshot, EnvConfig, EnvInstallJob},
+    hotswap::HotswapReport,
+    reload::ReloadStateView,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -32,6 +35,8 @@ pub struct WorkspaceSnapshot {
     pub groups: Vec<Group>,
     #[serde(default)]
     pub stacks: Vec<Stack>,
+    #[serde(default)]
+    pub reload_states: BTreeMap<String, ReloadStateView>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -276,6 +281,10 @@ impl IpcError {
             ) && error.message == "未知方法"
             {
                 Some("当前后台版本不支持运行环境检查与安装。请使用新版 Quaker 重启后台后重试。")
+            } else if matches!(method, "reload_status" | "set_watch" | "hotswap")
+                && error.message == "未知方法"
+            {
+                Some("当前后台版本不支持源码监听与字节码热更新。请前往设置点击「重启后台服务」后重试。")
             } else {
                 None
             };
@@ -360,6 +369,7 @@ impl IpcClient {
             projects: self.projects()?,
             groups: self.groups()?,
             stacks: self.stacks().unwrap_or_default(),
+            reload_states: BTreeMap::new(),
         })
     }
 
@@ -772,6 +782,17 @@ impl IpcClient {
         Ok(())
     }
 
+    pub fn set_watch(&self, config_id: &str, enabled: bool) -> Result<ReloadStateView, IpcError> {
+        self.call(
+            "set_watch",
+            json!({ "config_id": config_id, "enabled": enabled }),
+        )
+    }
+
+    pub fn hotswap(&self, config_id: &str) -> Result<HotswapReport, IpcError> {
+        self.call("hotswap", json!({ "config_id": config_id }))
+    }
+
     fn call<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T, IpcError> {
         let mut stream =
             crate::launcher::connect_or_start(&self.socket_path).map_err(|error| {
@@ -781,9 +802,16 @@ impl IpcClient {
                 ))
             })?;
 
-        if matches!(method, "runtime_dashboard" | "prepare_daemon_restart" | "daemon_info") {
+        if matches!(
+            method,
+            "runtime_dashboard" | "prepare_daemon_restart" | "daemon_info"
+        ) {
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(12)))
+                .map_err(|error| IpcError::transport(format!("设置 IPC 读取超时失败：{error}")))?;
+        } else if method == "hotswap" {
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(180)))
                 .map_err(|error| IpcError::transport(format!("设置 IPC 读取超时失败：{error}")))?;
         }
         let request = serde_json::to_vec(&Request {

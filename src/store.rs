@@ -607,9 +607,14 @@ impl Store {
 
     pub fn maven_module(&self, id: &str) -> Result<std::path::PathBuf> {
         let db = self.0.lock().unwrap();
-        let path: String = db.query_row(
-            "SELECT path FROM projects WHERE id=? AND kind='maven'", [id], |row| row.get(0),
-        ).optional()?.ok_or_else(|| Fault("NOT_FOUND", "Maven 模块不存在".into()))?;
+        let path: String = db
+            .query_row(
+                "SELECT path FROM projects WHERE id=? AND kind IN ('maven','gradle')",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Fault("NOT_FOUND", "Maven 或 Gradle 模块不存在".into()))?;
         Ok(path.into())
     }
 
@@ -1095,6 +1100,10 @@ impl Store {
             Fault("STALE_RUN", "运行记录已变更，请刷新后重试".into())
         );
         tx.execute(
+            "DELETE FROM defaults WHERE kind IN (SELECT 'watch:' || id FROM configs WHERE project_id=?)",
+            [project_id],
+        )?;
+        tx.execute(
             "DELETE FROM stack_edges WHERE from_config_id IN (SELECT id FROM configs WHERE project_id=?) OR to_config_id IN (SELECT id FROM configs WHERE project_id=?)",
             params![project_id, project_id],
         )?;
@@ -1110,6 +1119,50 @@ impl Store {
         stage_logs(&run_ids)?;
         tx.commit()?;
         Ok((deleted_configs, run_ids))
+    }
+
+    pub fn watch_enabled(&self, config_id: &str) -> Result<bool> {
+        let db = self.0.lock().unwrap();
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM configs WHERE id=?)",
+            [config_id],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(exists, Fault("NOT_FOUND", "配置不存在".into()));
+        let key = format!("watch:{config_id}");
+        let raw: Option<String> = db
+            .query_row("SELECT args FROM defaults WHERE kind=?", [key], |r| r.get(0))
+            .optional()?;
+        Ok(raw.as_deref() == Some("true"))
+    }
+
+    pub fn set_watch_enabled(&self, config_id: &str, enabled: bool) -> Result<bool> {
+        let db = self.0.lock().unwrap();
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM configs WHERE id=?)",
+            [config_id],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(exists, Fault("NOT_FOUND", "配置不存在".into()));
+        let key = format!("watch:{config_id}");
+        if enabled {
+            db.execute(
+                "INSERT INTO defaults(kind,args) VALUES(?,'true') ON CONFLICT(kind) DO UPDATE SET args='true'",
+                [key],
+            )?;
+        } else {
+            db.execute("DELETE FROM defaults WHERE kind=?", [key])?;
+        }
+        Ok(enabled)
+    }
+
+    pub fn watched_config_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let db = self.0.lock().unwrap();
+        let mut q = db.prepare(
+            "SELECT c.id FROM configs c JOIN defaults d ON d.kind = ('watch:' || c.id) WHERE d.args = 'true'",
+        )?;
+        let rows = q.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn groups(&self) -> Result<Vec<Group>> {

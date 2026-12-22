@@ -2,18 +2,20 @@ use std::{rc::Rc, time::Duration};
 
 use futures_lite::future::race;
 use gpui::{
-    App, ClickEvent, Context, FocusHandle, IntoElement, SharedString, Task, Window, WindowBounds,
-    div, prelude::*, rgb, rgba,
+    App, ClickEvent, Context, FocusHandle, FontWeight, IntoElement, MouseButton, SharedString,
+    Task, Window, WindowBounds, div, prelude::*,
 };
 
 use super::{QuakerApp, Tab, TabPrev, navigate_modal, settings::UpdateResumeSnapshot};
-use crate::gui::{
-    components::{primary_button, secondary_button, svg_icon},
-    theme::{palette, ui_length},
-};
-use perch_ui::motion::{
-    DURATION_FAST, DURATION_STANDARD, animated_collapse, animated_presence, lerp_px,
-    with_focus_visible,
+use crate::gui::theme::ui_length;
+use perch_ui::{
+    Color, IconName, ThemePalette,
+    components::{ButtonSize, ButtonVariant, apply_stateful_corners, button, button_with_spinner},
+    icons::svg_icon,
+    motion::{
+        DURATION_FAST, DURATION_STANDARD, animated_collapse, animated_presence, lerp_px,
+        with_focus_visible,
+    },
 };
 
 pub(super) struct ClosePrompt {
@@ -90,7 +92,7 @@ impl QuakerApp {
             remember_choice: skip_prompt,
         };
         if prompt.visible {
-            window.focus(&prompt.focus);
+            window.focus(&prompt.focus, cx);
         }
         self.close_prompt = Some(prompt);
         if skip_prompt {
@@ -121,7 +123,7 @@ impl QuakerApp {
     pub(super) fn cancel_close_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(prompt) = self.close_prompt.take() {
             if prompt.visible {
-                window.focus(prompt.previous_focus.as_ref().unwrap_or(&self.tree_focus));
+                window.focus(prompt.previous_focus.as_ref().unwrap_or(&self.tree_focus), cx);
             }
             cx.notify();
         }
@@ -193,7 +195,7 @@ impl QuakerApp {
                             prompt.visible = true;
                             prompt.remember_choice = false;
                             prompt.previous_focus = window.focused(cx);
-                            window.focus(&prompt.focus);
+                            window.focus(&prompt.focus, cx);
                         }
                         cx.notify();
                     }
@@ -254,6 +256,7 @@ impl QuakerApp {
             }
         }));
 
+        let p = perch_ui::theme::palette();
         let inner_corners = self.window_inner_corners;
         animated_presence(
             "close-prompt-presence",
@@ -263,109 +266,166 @@ impl QuakerApp {
             move |progress, is_open| {
                 let on_tray = Rc::clone(&on_tray);
                 let on_quit = Rc::clone(&on_quit);
-                let on_cancel = Rc::clone(&on_cancel);
+                let on_cancel_backdrop = Rc::clone(&on_cancel);
+                let on_cancel_btn = Rc::clone(&on_cancel);
                 let on_remember = Rc::clone(&on_remember);
                 let on_tab = Rc::clone(&on_tab);
                 let on_tab_prev = Rc::clone(&on_tab_prev);
                 let focus = focus.clone();
 
-                perch_ui::components::apply_stateful_corners(
+                let prog = progress.clamp(0.0, 1.0);
+                let scrim_c = p.scrim.alpha(p.scrim.a * prog);
+                let title_text = format!("关闭 {}", crate::gui::APP_NAME);
+                let body_text = if tray_supported {
+                    "收起后 Quaker 将常驻系统托盘，后台与已启动的服务继续运行，方便随时恢复窗口。"
+                } else {
+                    "当前桌面未检测到系统托盘，可选择最小化窗口或直接退出 Quaker。"
+                };
+                let tray_err_text = "无法连接系统托盘服务，可以重试连接，或选择直接退出。";
+                let tray_btn_label: SharedString = if connecting {
+                    "正在连接托盘…".into()
+                } else if tray_supported {
+                    "收起到托盘".into()
+                } else {
+                    "最小化窗口".into()
+                };
+
+                let tray_variant = if prefer_tray {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Outline
+                };
+                let quit_variant = if prefer_tray {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::Primary
+                };
+
+                apply_stateful_corners(
                     div().id("close-prompt-backdrop").absolute().inset_0(),
                     inner_corners,
                 )
-                .p_5()
-                .bg(gpui::Hsla::from(rgba(0x00000077)).opacity(progress))
+                .p(ui_length(20.))
+                .bg(scrim_c)
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(is_open, |backdrop| backdrop.occlude())
+                .when(is_open, |backdrop| {
+                    backdrop.occlude().on_click(move |ev, win, cx| {
+                        if !connecting {
+                            on_cancel_backdrop(ev, win, cx);
+                        }
+                    })
+                })
                 .child(
                     div()
                         .id("close-prompt")
                         .when_some(focus, |el, focus| el.track_focus(&focus))
                         .tab_group()
                         .tab_stop(false)
-                        .opacity(progress)
-                        .mt(lerp_px(12., 0., progress))
+                        .opacity(prog)
+                        .mt(lerp_px(10., 0., prog))
                         .when(is_open, |card| {
                             card.on_action(move |action, window, cx| on_tab(action, window, cx))
                                 .on_action(move |action, window, cx| {
                                     on_tab_prev(action, window, cx)
                                 })
-                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(|_, _, cx| {
+                                    cx.stop_propagation();
                                 })
                         })
-                        .w(ui_length(420.))
+                        .w(ui_length(440.))
                         .max_w_full()
-                        .p_5()
-                        .rounded_lg()
+                        .px(ui_length(22.))
+                        .py(ui_length(18.))
+                        .rounded(ui_length(p.radius_lg))
                         .border_1()
-                        .border_color(rgb(palette().border))
-                        .bg(rgb(palette().panel))
-                        .shadow_lg()
+                        .border_color(p.border_strong.to_hsla())
+                        .bg(p.surface)
+                        .shadow_xl()
                         .flex()
                         .flex_col()
-                        .gap_4()
+                        .gap(ui_length(14.))
                         .child(
                             div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette().text))
-                                .child(format!("关闭 {}", crate::gui::APP_NAME)),
+                                .text_size(ui_length(15.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text.to_hsla())
+                                .child(title_text),
                         )
-                        .child(div().text_xs().text_color(rgb(palette().muted)).child(
-                            if tray_supported {
-                                "收起后可从常驻系统托盘随时恢复窗口。后台和已启动的项目会继续运行。"
-                            } else {
-                                "可最小化窗口，或退出桌面。后台和已启动的项目会继续运行。"
-                            },
-                        ))
+                        .child(
+                            div()
+                                .text_size(ui_length(12.5))
+                                .text_color(p.muted.to_hsla())
+                                .child(body_text),
+                        )
                         .child(animated_collapse(
                             "close-prompt-tray-err",
                             tray_unavailable,
                             DURATION_FAST,
                             div()
-                                .text_xs()
-                                .text_color(rgb(palette().danger))
-                                .child("无法连接系统托盘。可以重试，或选择退出桌面。"),
+                                .px(ui_length(10.))
+                                .py(ui_length(8.))
+                                .rounded(ui_length(p.radius_sm))
+                                .bg(p.danger.alpha(0.10))
+                                .border_1()
+                                .border_color(p.danger.alpha(0.32).to_hsla())
+                                .text_size(ui_length(12.))
+                                .text_color(p.danger.to_hsla())
+                                .child(tray_err_text),
                         ))
                         .child(div().flex().child(remember_close_checkbox(
+                            &p,
                             remember_choice,
-                            is_open,
+                            is_open && !connecting,
                             move |event, window, cx| on_remember(event, window, cx),
                         )))
                         .child(
                             div()
+                                .w_full()
                                 .flex()
+                                .items_center()
                                 .justify_end()
-                                .gap_2()
-                                .child(secondary_button(
+                                .gap(ui_length(8.))
+                                .pt(ui_length(2.))
+                                .child(button(
                                     "cancel-close",
+                                    &p,
+                                    "取消",
+                                    ButtonVariant::Ghost,
+                                    ButtonSize::Small,
                                     None,
-                                    "取消".into(),
-                                    is_open,
-                                    move |event, window, cx| on_cancel(event, window, cx),
+                                    false,
+                                    !is_open || connecting,
+                                    None,
+                                    move |event, window, cx| on_cancel_btn(event, window, cx),
                                 ))
-                                .child(close_choice_button(
+                                .child(button(
                                     "confirm-quit",
-                                    format!("退出 {}", crate::gui::APP_NAME).into(),
-                                    !prefer_tray,
-                                    is_open,
+                                    &p,
+                                    format!("退出 {}", crate::gui::APP_NAME),
+                                    quit_variant,
+                                    ButtonSize::Small,
+                                    None,
+                                    false,
+                                    !is_open,
+                                    None,
                                     move |event, window, cx| on_quit(event, window, cx),
                                 ))
-                                .child(close_choice_button(
+                                .child(button_with_spinner(
                                     "confirm-tray",
-                                    if connecting {
-                                        "正在连接托盘…"
-                                    } else if tray_supported {
-                                        "收起到托盘"
-                                    } else {
-                                        "最小化窗口"
-                                    }
-                                    .into(),
-                                    prefer_tray,
-                                    is_open && !connecting,
+                                    &p,
+                                    tray_btn_label,
+                                    tray_variant,
+                                    ButtonSize::Small,
+                                    connecting.then_some(IconName::Refresh),
+                                    connecting,
+                                    false,
+                                    !is_open || connecting,
+                                    None,
                                     move |event, window, cx| on_tray(event, window, cx),
                                 )),
                         ),
@@ -402,65 +462,56 @@ impl QuakerApp {
 }
 
 fn remember_close_checkbox(
+    p: &ThemePalette,
     checked: bool,
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let c = palette();
+    let p = *p;
     with_focus_visible(move |show_focus| {
         div()
             .id("remember-close-choice")
             .flex()
             .items_center()
-            .gap_2()
-            .px_1()
-            .py_1()
-            .rounded_sm()
+            .gap(ui_length(8.))
+            .px(ui_length(4.))
+            .py(ui_length(4.))
+            .rounded(ui_length(p.radius_sm))
             .border_1()
-            .border_color(rgba(0x00000000))
-            .text_xs()
-            .text_color(rgb(c.text))
+            .border_color(Color::TRANSPARENT.to_hsla())
+            .text_size(ui_length(12.))
+            .text_color(p.text.to_hsla())
             .when(enabled, |row| {
                 row.tab_index(0)
                     .when(show_focus, |row| {
-                        row.focus(move |style| style.border_color(rgb(c.accent)))
+                        row.focus(move |style| style.border_color(p.accent.to_hsla()))
                     })
                     .cursor_pointer()
-                    .hover(move |style| style.bg(rgb(c.hover)))
+                    .hover(move |style| style.bg(p.hover))
                     .on_click(on_click)
             })
             .child(
                 div()
-                    .w(ui_length(14.))
-                    .h(ui_length(14.))
+                    .w(ui_length(15.))
+                    .h(ui_length(15.))
                     .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded_sm()
+                    .rounded(ui_length(4.))
                     .border_1()
-                    .border_color(rgb(if checked { c.accent } else { c.muted }))
+                    .border_color(if checked {
+                        p.accent.to_hsla()
+                    } else {
+                        p.border_strong.to_hsla()
+                    })
                     .when(checked, |box_el| {
                         box_el
-                            .bg(rgb(c.accent))
-                            .child(svg_icon("icons/check.svg", 10., c.white))
+                            .bg(p.accent)
+                            .child(svg_icon(IconName::Check, 10.5, p.on_accent))
                     }),
             )
-            .child("不再提醒")
+            .child("记住我的选择")
             .into_any_element()
     })
-}
-
-fn close_choice_button(
-    id: &'static str,
-    label: SharedString,
-    preferred: bool,
-    enabled: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    if preferred {
-        primary_button(id, None, label, enabled, on_click).into_any_element()
-    } else {
-        secondary_button(id, None, label, enabled, on_click).into_any_element()
-    }
 }

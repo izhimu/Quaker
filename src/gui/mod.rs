@@ -20,7 +20,7 @@ use std::{
 };
 
 use anyhow::Result;
-use gpui::{App, AppContext, Application, Bounds, KeyBinding, WindowBounds, WindowOptions, px, size};
+use gpui::{App, AppContext, Bounds, KeyBinding, WindowBounds, WindowOptions, px, size};
 
 use crate::gui::{
     assets::{APP_ICON_PATH, APP_ICON_PNG, quaker_assets},
@@ -51,23 +51,44 @@ pub fn run_gui() -> Result<()> {
     }
 }
 
+fn secondary_key_binding<A: gpui::Action>(
+    keystrokes: &str,
+    action: A,
+    context: Option<&str>,
+    cx: &App,
+) -> KeyBinding {
+    let context_predicate =
+        context.map(|ctx| gpui::KeyBindingContextPredicate::parse(ctx).unwrap().into());
+    KeyBinding::load(
+        keystrokes,
+        Box::new(action),
+        context_predicate,
+        false,
+        None,
+        cx,
+    )
+    .unwrap()
+}
+
 fn bind_quaker_keys(cx: &mut App) {
-    cx.bind_keys([
+    let bindings = [
         KeyBinding::new("tab", views::Tab, None),
         KeyBinding::new("shift-tab", views::TabPrev, None),
-        KeyBinding::new("secondary-,", views::OpenSettings, None),
-        KeyBinding::new("secondary-b", views::ToggleSidebar, None),
-        KeyBinding::new("secondary-k", views::FocusSearch, None),
-        KeyBinding::new("secondary-f", views::FindLogs, None),
-        KeyBinding::new("secondary-a", views::LogSelectAll, Some("LogConsole")),
-        KeyBinding::new("secondary-c", views::LogCopy, Some("LogConsole")),
-    ]);
+        secondary_key_binding("secondary-,", views::OpenSettings, None, cx),
+        secondary_key_binding("secondary-b", views::ToggleSidebar, None, cx),
+        secondary_key_binding("secondary-k", views::FocusSearch, None, cx),
+        secondary_key_binding("secondary-f", views::FindLogs, None, cx),
+        secondary_key_binding("secondary-a", views::LogSelectAll, Some("LogConsole"), cx),
+        secondary_key_binding("secondary-c", views::LogCopy, Some("LogConsole"), cx),
+    ];
+    cx.bind_keys(bindings);
 }
 
 fn open_quaker_window(
     cx: &mut App,
     hidden_tx: Sender<views::WindowResume>,
     resume: Option<views::WindowResume>,
+    initial_tray_action: Option<instance::TrayAction>,
     requests: instance::Requests,
     tray_controller: tray::TrayController,
 ) {
@@ -88,40 +109,54 @@ fn open_quaker_window(
         .as_ref()
         .map(|saved| saved.bounds)
         .unwrap_or_else(centered);
-    let handle = cx
-        .open_window(
-            WindowOptions {
-                window_bounds: Some(bounds),
-                window_min_size: Some(size(
-                    px(state::MIN_WINDOW_WIDTH as f32),
-                    px(state::MIN_WINDOW_HEIGHT as f32),
-                )),
-                titlebar: Some(platform_titlebar_options(
-                    cfg!(target_os = "windows"),
-                    cfg!(target_os = "macos"),
-                )),
-                #[cfg(target_os = "linux")]
-                window_decorations: Some(gpui::WindowDecorations::Client),
-                window_background: platform_window_background(
-                    cfg!(target_os = "linux"),
-                    blur_enabled,
-                ),
-                app_id: Some(APP_ID.into()),
-                ..Default::default()
-            },
-            move |window, cx| {
-                cx.new(|cx| {
-                    views::QuakerApp::new(window, cx, hidden_tx, resume, requests, tray_controller)
-                })
-            },
-        )
-        .expect("Failed to open Quaker desktop window");
-    let _ = handle.update(cx, |_, window, _| {
-        #[cfg(target_os = "windows")]
-        shell::ensure_windows_window_visible(window);
-        window.activate_window();
-    });
+    let opening = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(bounds),
+            window_min_size: Some(size(
+                px(state::MIN_WINDOW_WIDTH as f32),
+                px(state::MIN_WINDOW_HEIGHT as f32),
+            )),
+            titlebar: Some(platform_titlebar_options(
+                cfg!(target_os = "windows"),
+                cfg!(target_os = "macos"),
+            )),
+            #[cfg(target_os = "linux")]
+            window_decorations: Some(gpui::WindowDecorations::Client),
+            window_background: platform_window_background(
+                cfg!(target_os = "linux"),
+                blur_enabled,
+            ),
+            app_id: Some(APP_ID.into()),
+            ..Default::default()
+        },
+        move |window, cx| {
+            #[cfg(target_os = "windows")]
+            shell::ensure_windows_window_visible(window);
+            window.activate_window();
+            cx.new(|cx| {
+                let mut app = views::QuakerApp::new(
+                    window,
+                    cx,
+                    hidden_tx,
+                    resume,
+                    requests,
+                    tray_controller,
+                );
+                if let Some(action) = initial_tray_action {
+                    app.handle_tray_action(action, window, cx);
+                }
+                app
+            })
+        },
+    );
     cx.activate(true);
+    cx.spawn(async move |cx| {
+        if let Err(error) = opening.await {
+            eprintln!("Failed to open Quaker desktop window: {error:#}");
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
 }
 
 #[cfg(target_os = "macos")]
@@ -139,7 +174,7 @@ fn run_desktop_session(instance: instance::Instance) {
     let latest_resume: Rc<RefCell<Option<views::WindowResume>>> = Rc::new(RefCell::new(None));
 
     let req_for_reopen = requests.clone();
-    let gpui_app = Application::new().with_assets(quaker_assets());
+    let gpui_app = gpui_platform::application().with_assets(quaker_assets());
     gpui_app.on_reopen(move |_cx| {
         req_for_reopen.request_open();
     });
@@ -160,6 +195,7 @@ fn run_desktop_session(instance: instance::Instance) {
             cx,
             tx_for_run.clone(),
             None,
+            None,
             req_for_run.clone(),
             ctrl_for_run.clone(),
         );
@@ -174,6 +210,9 @@ fn run_desktop_session(instance: instance::Instance) {
                     *resume_store.borrow_mut() = Some(saved);
                 }
                 let stop = cx.update(|cx| {
+                    if let Some(ref mut tray_owner) = *tray_for_bg.borrow_mut() {
+                        tray_owner.flush_native_menu_if_dirty();
+                    }
                     if !cx.windows().is_empty() {
                         return false;
                     }
@@ -189,15 +228,44 @@ fn run_desktop_session(instance: instance::Instance) {
                                 cx,
                                 tx_for_run.clone(),
                                 resume,
+                                None,
                                 req_for_run.clone(),
                                 ctrl_for_run.clone(),
                             );
                             false
                         }
+                        Some(instance::Signal::Action(action)) => {
+                            let (open_win, do_quit, deferred) =
+                                tray::execute_headless_tray_action(
+                                    action,
+                                    &ctrl_for_run,
+                                    &req_for_run,
+                                );
+                            if let Some(ref mut tray_owner) = *tray_for_bg.borrow_mut() {
+                                tray_owner.flush_native_menu_if_dirty();
+                            }
+                            if do_quit {
+                                let _ = tray_for_bg.borrow_mut().take();
+                                cx.quit();
+                                return true;
+                            }
+                            if open_win {
+                                let resume = resume_store.borrow_mut().take();
+                                open_quaker_window(
+                                    cx,
+                                    tx_for_run.clone(),
+                                    resume,
+                                    deferred,
+                                    req_for_run.clone(),
+                                    ctrl_for_run.clone(),
+                                );
+                            }
+                            false
+                        }
                         None => false,
                     }
                 });
-                if stop.unwrap_or(true) {
+                if stop {
                     break;
                 }
             }
@@ -213,6 +281,7 @@ fn run_desktop_session(instance: instance::Instance) {
     let tray_controller = main_tray.borrow().controller();
     let (hidden_tx, hidden_rx) = mpsc::channel::<views::WindowResume>();
     let mut resume = None;
+    let mut pending_tray_action: Option<instance::TrayAction> = None;
 
     loop {
         let tray_for_run = main_tray.clone();
@@ -220,14 +289,38 @@ fn run_desktop_session(instance: instance::Instance) {
         let req_for_run = requests.clone();
         let tx_for_run = hidden_tx.clone();
         let next_resume = resume.take();
+        let next_action = pending_tray_action.take();
 
-        Application::new()
+        gpui_platform::application()
             .with_assets(quaker_assets())
             .run(move |cx: &mut App| {
                 tray_for_run.borrow_mut().ensure_initialized_on_ui_thread();
                 perch_ui::init(cx, crate::gui::theme::ThemeId::QuakerDark);
                 bind_quaker_keys(cx);
-                open_quaker_window(cx, tx_for_run, next_resume, req_for_run, ctrl_for_run);
+                let tray_bg = tray_for_run.clone();
+                cx.spawn(async move |cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(250))
+                            .await;
+                        let keep = cx.update(|cx| {
+                            tray_bg.borrow_mut().flush_native_menu_if_dirty();
+                            !cx.windows().is_empty()
+                        });
+                        if !keep {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                open_quaker_window(
+                    cx,
+                    tx_for_run,
+                    next_resume,
+                    next_action,
+                    req_for_run,
+                    ctrl_for_run,
+                );
             });
 
         let mut latest_hidden = None;
@@ -243,6 +336,7 @@ fn run_desktop_session(instance: instance::Instance) {
 
         let should_reopen = loop {
             tray::pump_windows_tray_messages();
+            main_tray.borrow_mut().flush_native_menu_if_dirty();
             let wait_slice = if cfg!(windows) {
                 Duration::from_millis(50)
             } else {
@@ -250,6 +344,18 @@ fn run_desktop_session(instance: instance::Instance) {
             };
             match requests.wait_timeout_for_signal(wait_slice) {
                 Some(instance::Signal::OpenWindow) => break true,
+                Some(instance::Signal::Action(action)) => {
+                    let (open_win, do_quit, deferred) =
+                        tray::execute_headless_tray_action(action, &tray_controller, &requests);
+                    main_tray.borrow_mut().flush_native_menu_if_dirty();
+                    if do_quit {
+                        break false;
+                    }
+                    if open_win {
+                        pending_tray_action = deferred;
+                        break true;
+                    }
+                }
                 Some(instance::Signal::Quit) => break false,
                 None => {}
             }

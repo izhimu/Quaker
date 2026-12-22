@@ -1,5 +1,11 @@
 # Quaker 更新日志
 
+## 0.1.9 · 2026-12-21
+
+- 升级至 GPUI `0.3.0` 与 `perch-ui` `3b93580` (`v0.1.1`)，适配全屏宽屏流式布局、动态留白与响应式设置弹窗。
+- 新增零停机源码监听热重载（`reload.rs`）、JVM 字节码 HotSwap（`hotswap.rs`）及 Linux / macOS / Windows 跨平台应用内自更新模块。
+- 优化系统托盘、运行看板、DAG 编排蓝图、Gradle/Maven 构建及后端集成测试覆盖。
+
 ## 0.1.8 · 2026-12-16
 
 ### JVM（Gradle / 多框架）与 Node / JS 全栈生态扩展

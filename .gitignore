@@ -2,3 +2,5 @@
 .cargo/config.toml
 __pycache__/
 *.py[cod]
+/docs/csdn/
+/docs/ui-redesign-preview.html

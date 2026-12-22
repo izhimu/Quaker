@@ -7,12 +7,12 @@
 
 集中启动和停止分散在不同仓库的 **Java / Kotlin 应用（Spring Boot / Ktor / Quarkus / Micronaut 等，支持 Maven 与 Gradle）**、**Rust 程序** 与 **Node.js / Bun 全栈前端开发服务**，在同一桌面窗口实时查看日志、编排依赖与运行状态。
 
-Quaker 基于 **Rust** 与 **GPUI** 构建，通过 **桌面端 + 单文件 CLI + 20 工具原生 Stdio MCP 服务 + Skill**，让开发者与 AI 助手都能按源码路径定位同组前后端项目、按 DAG 编排启停服务并排查日志。
+Quaker 基于 **Rust** 与 **GPUI** 构建，通过 **桌面端 + 单文件 CLI + 22 工具原生 Stdio MCP 服务 + Skill**，让开发者与 AI 助手都能按源码路径定位同组前后端项目、开启零停机源码热重载与 JVM 字节码 HotSwap、按 DAG 编排启停服务并排查日志。
 
-[官方网站](https://quaker.izhimu.cn/) · [0.1.8 更新日志](CHANGELOG.md) · [功能特性](#主要功能) · [支持的项目](#支持的项目) · [安装与运行](#安装与运行) · [AI 接入](#ai-接入) · [从源码开发](#从源码开发) · [路线图](#路线图) · [赞助支持](#赞助支持)
+[官方网站](https://quaker.izhimu.cn/) · [0.1.9 更新日志](CHANGELOG.md) · [功能特性](#主要功能) · [支持的项目](#支持的项目) · [安装与运行](#安装与运行) · [AI 接入](#ai-接入) · [从源码开发](#从源码开发) · [路线图](#路线图) · [赞助支持](#赞助支持)
 
 > [!NOTE]
-> Quaker 正在积极开发中。当前已支持 Maven 与 Gradle（Java / Kotlin / Spring Boot / Ktor / Quarkus / Micronaut）、Cargo，以及 Node.js / Bun 全栈脚本的发现、构建、启停、三层参数覆盖、DAG 服务编排蓝图（含跨机 JSON 导入导出与就绪探针）、实时运行看板、日志关键词搜索与保留期限自动清理，以及 CLI + 原生 Stdio MCP 全流程控制；JVM HotSwap 与自动文件监听热重启能力见[路线图](#路线图)。
+> Quaker 正在积极开发中。当前已完整支持 Maven 与 Gradle（Java / Kotlin / Spring Boot / Ktor / Quarkus / Micronaut，含运行期 JVM 字节码 HotSwap 与 Spring DevTools 协同）、Cargo 与常驻服务零停机源码监听热重载（编译失败不断服）、Node.js / Bun 全栈前端开发服务与实时 HMR 遥测、三层参数覆盖、DAG 服务编排蓝图（含跨机 JSON 导入导出与就绪探针）、实时运行看板、日志关键词搜索与保留期限自动清理、Linux / macOS / Windows 全平台应用内自更新，以及 CLI + 22 工具原生 Stdio MCP 全流程控制。
 
 ![Quaker 桌面主工作台](docs/screenshots/workspace.png)
 
@@ -25,8 +25,12 @@ Quaker 基于 **Rust** 与 **GPUI** 构建，通过 **桌面端 + 单文件 CLI 
   - 为 Maven、Gradle、Cargo、Node 设置「类型默认 → 项目 → 启动入口」三层参数覆盖；Maven 与 Gradle 均支持独立配置 **JVM 参数**（支持剪贴板批量粘贴）与**应用参数**。
   - 区分「显式空列表 `[]`」与「恢复继承」，实时标注草稿未保存状态与参数生效来源。
 - **可视化 DAG 服务编排与跨机蓝图**
-  - 在「编排组」按有向无环图（DAG）分层编排多服务启动顺序，支持 `started`、`tcp`、`http` 与 `log_regex` 就绪探针、组级/节点级环境变量注入及失败回滚策略。
-  - 支持将编排组导出为 `quaker.stack.v2-blueprint` JSON 并在其他机器按项目名、入口名与类型自动匹配导入。
+  - 在「编排组」按有向无环图（DAG）分层编排多服务启动顺序，支持 `started`、`tcp`、`http`、`log` 与 `auto_port` 就绪探针、组级/节点级环境变量注入及失败回滚策略。
+  - 支持将编排组导出为 `quaker.orchestration/v2-blueprint` JSON 并在其他机器按项目名、入口名与类型自动匹配导入。
+- **JVM 字节码 HotSwap、零停机源码监听与前端 HMR 遥测**
+  - **JVM 字节码热更新**：运行中的 Maven / Gradle 服务支持一键「热更新」（或 `quaker hotswap`），通过 JDK `jcmd` 动态挂载内置 `Instrumentation` Agent，在不重启 JVM、不改变 PID 与内存会话的前提下原子替换方法体字节码；检测到 `spring-boot-devtools` 时自动切换为增量编译触发上下文热重载，遇到新增字段/方法签名变更时明确提示结构性变更而不中断进程。
+  - **源码监听热重载（编译失败不断服）**：Cargo、Maven、Gradle 及非 HMR 常驻脚本支持按入口开启「源码监听」（350ms 防抖），保存代码后先在后台暂存完成构建，构建成功才平滑切换到新进程，编译报错时保留旧实例继续提供服务。
+  - **前端 HMR 实时状态**：自动识别 Vite（Vue HMR / React Fast Refresh / Svelte）、Next.js、Nuxt、SvelteKit、Astro、Bun `--hot` 等开发服务器并在服务顶栏实时展示模块热更新计数与最近事件。
 - **按次管理进程、日志搜索与自动清理**
   - 每次运行独立记录**构建输出（`build`）**、**标准输出（`stdout`）**与**标准错误（`stderr`）**，支持 `Ctrl/Cmd+F` 关键词高亮检索（`Enter` / `Shift+Enter` 跳转、大小写切换）与按保留天数、单入口运行条数及磁盘上限自动回收历史日志。
   - 同一 `quaker` 可执行文件同时提供桌面端、CLI、原生 Stdio MCP 服务与按用户隔离的后台守护进程（Linux 使用 `systemd` 用户服务，macOS 使用 `launchd`，Windows 使用 Job Object）；关闭桌面窗口后，已启动的服务继续在后台运行。
@@ -99,11 +103,9 @@ Quaker 基于 **Rust** 与 **GPUI** 构建，通过 **桌面端 + 单文件 CLI 
 ### 桌面托盘与软件更新
 
 - **重启后台**。在「软件设置 → 后台与诊断」点击「重启后台」。桌面会连接到新后台并刷新项目列表。后台正在构建或安装工具链时可在操作结束后重试。Windows 上需先停止运行中的项目。
-- **后台与托盘**：关闭主窗口后后台服务与已启动项目继续运行。Windows 和 macOS 可最小化到任务栏或 Dock；Linux 在支持 `StatusNotifierItem` 的桌面环境下可收起到系统托盘，勾选「不再提醒」将持久化记住关闭动作偏好，后续可在「设置 → 外观与交互 → 窗口行为」中修改。
+- **后台与托盘**：关闭主窗口后后台服务与已启动项目继续运行。Linux（`StatusNotifierItem`）、Windows 与 macOS 均支持常驻系统托盘与一键快捷启停；在关闭确认框勾选「记住我的选择」将持久化记住关闭动作偏好，后续可在「设置 → 外观与交互 → 窗口行为」中修改。
 - **桌面入门**：点击「打开项目」选择受信任的目录，或通过左侧「＋」菜单扫描父目录自动建组、多选管理项目成员。
-- **检查更新**：在「设置 → 软件更新」点击「检查更新」。Linux 的 tar.gz、AppImage、DEB 和 RPM 发行包从 0.1.2 起均支持应用内升级。发现新版后，点击「下载并安装」确认，Quaker 会下载匹配的附件、校验大小和 SHA-256 并安装。DEB 和 RPM 会请求系统授权。成功后点击「立即重启」打开新版。
-  - 从 0.1.1 首次升级时，tar.gz 可沿用「下载并安装」。AppImage、DEB 和 RPM 用户先从 GitHub Releases 下载对应架构的 0.1.2 包，退出后替换 AppImage 并赋予执行权限，或用系统包管理器安装 DEB / RPM，再打开新版。
-  - Windows、macOS 和源码构建可通过「查看 GitHub 发行版」手动升级。详见[发行与升级流程](docs/release-updates.md)。
+- **检查更新**：在「设置 → 软件更新」点击「检查更新」（或命令行执行 `quaker update`）。Linux（`tar.gz`、`AppImage`、`deb`、`rpm` 及 `headless.tar.gz`）、macOS（`Quaker.app` `.dmg` 及 `headless.tar.gz`）和 Windows（`portable.zip`、WiX `.msi` 及 `headless.zip`）官方发行包均支持应用内在线下载、SHA-256 校验、安装与平滑重启切换；已托管的后台服务在桌面端重启升级期间保持不中断。详见[发行与升级流程](docs/release-updates.md)。
 
 ## AI 接入
 
@@ -122,11 +124,11 @@ quaker check          # 检查本机后台连接与已登记项目数
 | **项目与组查询** | `resolve-path`、`groups`、`group-projects`、`projects`、`list` | 按源码路径定位所属项目与同组前后端入口 |
 | **运行环境** | `env check`、`env install`、`env status`、`env cancel`、`env uninstall`、`env mirror` | 检查缺失工具链，配置镜像源并管理托管工具版本 |
 | **运行态监控** | `dashboard`、`status <config-id>` | 获取托管实例状态、PID、监听端口及资源占用 |
-| **启停与服务编排** | `start`、`stop`、`restart`、`stacks`、`start-stack`、`stop-stack`、`export-stack`、`import-stack` | 单实例或按 DAG 编排组启停服务，导入导出跨机编排蓝图 |
+| **启停、热更新与服务编排** | `start`、`stop`、`restart`、`watch`、`hotswap`、`stacks`、`start-stack`、`stop-stack`、`export-stack`、`import-stack` | 单实例或按 DAG 编排组启停服务，开启源码监听热重载、执行 JVM 字节码热更新及导入导出跨机编排蓝图 |
 | **日志与保留策略** | `runs <config-id>`、`logs <run-id>`、`delete-run`、`log-retention`、`set-log-retention`、`cleanup-logs` | 排查构建或运行时日志，查询与自动清理过期运行日志 |
 | **导入与参数** | `import`、`scan-group`、`create-group`、`configure`、`project-configure`、`type-configure` | 导入项目、维护分组并管理三层启动参数（`app` / `jvm` / `env`） |
 
-所有 CLI 命令成功时向 `stdout` 输出 JSON（`quaker skill` 输出原始 `SKILL.md`），失败时向 `stderr` 输出原因并以非零状态码退出；首次调用会按需自动启动本机后台。同时支持在 Claude Code、Cursor、Windsurf、Codex 等客户端配置 `quaker stdio`（或 `quaker mcp --stdio`）接入内置的 **20 工具原生 Stdio MCP 服务**（可在「设置 → AI 接入」一键复制 JSON 配置）。
+所有 CLI 命令成功时向 `stdout` 输出 JSON（`quaker skill` 输出原始 `SKILL.md`），失败时向 `stderr` 输出原因并以非零状态码退出；首次调用会按需自动启动本机后台。同时支持在 Claude Code、Cursor、Windsurf、Codex 等客户端配置 `quaker stdio`（或 `quaker mcp --stdio`）接入内置的 **22 工具原生 Stdio MCP 服务**（可在「设置 → AI 接入」一键复制 JSON 配置）。
 
 ## 从源码开发
 
@@ -188,8 +190,8 @@ QUAKER_TEST_SYSTEMD=1 python3 tests/backend.py -v
 - [x] 接入 Maven Java/Kotlin（含 Spring Boot）及前端工作区
 - [x] 上线实时运行看板（资源占用与监听端口）与 AI CLI 进程控制
 - [x] 接入 Gradle Java/Kotlin（Spring Boot / Ktor / Quarkus / Micronaut）与 Bun 全栈工作区
-- [x] 上线可视化 DAG 服务编排蓝图（跨机导入导出与就绪探针）、日志搜索与保留期限自动清理、20 工具原生 Stdio MCP 服务
-- [ ] 实现 JVM HotSwap、Rust 文件监听重启，以及前端开发服务器的热更新状态展示
+- [x] 上线可视化 DAG 服务编排蓝图（跨机导入导出与就绪探针）、日志搜索与保留期限自动清理、22 工具原生 Stdio MCP 服务
+- [x] 实现 JVM 字节码 HotSwap（含 Spring Boot DevTools 协同）、零停机源码监听自动热重载（编译失败不断服）、前端开发服务器实时 HMR 状态展示，以及 Linux / macOS / Windows 全平台应用内自更新
 - [ ] 完善 AI 接入的细粒度权限确认策略与异常自愈编排
 
 ## 参与贡献

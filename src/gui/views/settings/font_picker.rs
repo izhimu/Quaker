@@ -99,7 +99,7 @@ impl QuakerApp {
         picker.active_index = 0;
         picker.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
         picker.search.update(cx, |input, cx| input.clear(cx));
-        window.focus(&picker.search.focus_handle(cx));
+        window.focus(&picker.search.focus_handle(cx), cx);
         picker.fonts.get_or_insert_with(|| {
             let text_system = cx.text_system();
             let mut names = text_system.all_font_names();
@@ -116,7 +116,7 @@ impl QuakerApp {
 
     fn close_terminal_font_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.terminal_font_picker.close();
-        window.focus(&self.terminal_font_picker.trigger_focus);
+        window.focus(&self.terminal_font_picker.trigger_focus, cx);
         cx.notify();
     }
 
@@ -296,7 +296,7 @@ impl QuakerApp {
                 })
                 .collect()
         })
-        .track_scroll(picker.scroll.clone())
+        .track_scroll(&picker.scroll)
         .h(ui_length(28. * count.min(6) as f32));
         div()
             .id("terminal-font-menu")

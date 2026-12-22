@@ -64,6 +64,30 @@ fn selects_the_installer_for_the_requested_platform_and_architecture() {
     for (os, arch, build, filename) in [
         ("macos", "aarch64", None, "quaker-0.10.0-macos-aarch64.dmg"),
         ("macos", "x86_64", None, "quaker-0.10.0-macos-x86_64.dmg"),
+        (
+            "macos",
+            "aarch64",
+            Some("headless"),
+            "quaker-0.10.0-macos-aarch64-headless.tar.gz",
+        ),
+        (
+            "windows",
+            "x86_64",
+            Some("1"),
+            "quaker-0.10.0-windows-x86_64-portable.zip",
+        ),
+        (
+            "windows",
+            "x86_64",
+            Some("msi"),
+            "quaker-0.10.0-windows-x86_64.msi",
+        ),
+        (
+            "windows",
+            "x86_64",
+            Some("headless"),
+            "quaker-0.10.0-windows-x86_64-headless.zip",
+        ),
         ("linux", "aarch64", Some("deb"), "quaker_0.10.0_arm64.deb"),
         ("linux", "x86_64", Some("deb"), "quaker_0.10.0_amd64.deb"),
         (
@@ -121,6 +145,7 @@ fn rejects_changed_truncated_and_oversized_downloads() {
         .unwrap();
 }
 
+#[cfg(target_os = "linux")]
 fn archive(version: &str) -> Vec<u8> {
     let script = format!("#!/bin/sh\nprintf 'Quaker {version}\\n'\n");
     let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
@@ -132,6 +157,7 @@ fn archive(version: &str) -> Vec<u8> {
     tar.into_inner().unwrap().finish().unwrap()
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn keeps_original_on_failure_and_backs_it_up_on_atomic_install() {
     let dir = tempfile::tempdir().unwrap();
@@ -228,4 +254,37 @@ fn auto_check_keeps_idle_or_available_state_on_transient_errors() {
     assert_eq!(preserved.phase, UpdatePhase::Available);
     assert_eq!(preserved.target_version.as_deref(), Some(NEW_VERSION));
     assert!(!preserved.retryable);
+}
+
+#[test]
+fn extracts_windows_portable_zip_executable_safely() {
+    use zip::write::SimpleFileOptions;
+
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut buf);
+        writer
+            .start_file("skills/quaker/SKILL.md", SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"# Skill").unwrap();
+        writer
+            .start_file("quaker.exe", SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"MZ-quaker-portable-binary").unwrap();
+        writer.finish().unwrap();
+    }
+    let zip_bytes = buf.into_inner();
+    let rel = Release {
+        version: Version::parse(NEW_VERSION).unwrap(),
+        filename: format!("quaker-{NEW_VERSION}-windows-x86_64-portable.zip"),
+        size: zip_bytes.len() as u64,
+        sha256: format!("{:x}", Sha256::digest(&zip_bytes)),
+    };
+    let out_dir = tempfile::tempdir().unwrap();
+    let out_exe = out_dir.path().join("quaker.exe");
+    let mut out_file = File::create(&out_exe).unwrap();
+    rel.extract_zip_executable(std::io::Cursor::new(&zip_bytes), "quaker.exe", &mut out_file)
+        .unwrap();
+    drop(out_file);
+    assert_eq!(fs::read(&out_exe).unwrap(), b"MZ-quaker-portable-binary");
 }

@@ -159,12 +159,6 @@ pub(super) struct LogScrollDriver {
     pub child: AnyElement,
 }
 
-impl IntoElement for LogScrollDriver {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
 
 impl Element for LogScrollDriver {
     type RequestLayoutState = ();
@@ -224,7 +218,7 @@ impl Element for LogScrollDriver {
             && !runtime.machine.show_jump_to_latest
             && self.jump_to_latest_focus.is_focused(window)
         {
-            window.focus(&self.console_focus);
+            window.focus(&self.console_focus, cx);
         }
         runtime.was_showing_jump = runtime.machine.show_jump_to_latest;
         if changed {

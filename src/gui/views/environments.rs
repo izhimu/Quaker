@@ -173,7 +173,7 @@ impl QuakerApp {
         self.env_ui.highlighted_env = highlight_env_id;
         self.settings_open = true;
         self.select_settings_tab(SettingsTab::Environments, cx);
-        window.focus(&self.settings_focus);
+        window.focus(&self.settings_focus, cx);
         cx.notify();
     }
 

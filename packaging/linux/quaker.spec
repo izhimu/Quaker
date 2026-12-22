@@ -2,11 +2,11 @@ Name: quaker
 Version: %{quaker_version}
 Release: 1
 Summary: Desktop launcher for local development projects
-# Upstream currently supplies no project-wide license declaration.
-License: Unspecified
+License: MIT
 URL: https://github.com/izhimu/Quaker
 Source0: quaker.tar.gz
-Requires: /usr/bin/pkexec, /usr/bin/dnf, fontconfig, ca-certificates, hicolor-icon-theme, libvulkan.so.1()(64bit), libwayland-client.so.0()(64bit)
+Requires: fontconfig, ca-certificates, hicolor-icon-theme, libvulkan.so.1()(64bit), libwayland-client.so.0()(64bit)
+Recommends: /usr/bin/pkexec, /usr/bin/dnf
 
 %description
 Quaker groups local development projects, starts and stops services,

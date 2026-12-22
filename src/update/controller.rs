@@ -1,6 +1,13 @@
 use super::*;
 use std::sync::{Arc, Mutex};
 
+#[cfg(target_os = "linux")]
+type PlatformInstallation = linux::Installation;
+#[cfg(target_os = "macos")]
+type PlatformInstallation = macos::Installation;
+#[cfg(windows)]
+type PlatformInstallation = windows::Installation;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpdatePhase {
     Idle,
@@ -29,35 +36,34 @@ struct State {
     snapshot: UpdateSnapshot,
     release: Option<Release>,
     cancel: bool,
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     restarting: bool,
 }
 
 #[derive(Clone)]
 pub struct Updater {
     state: Arc<Mutex<State>>,
-    #[cfg(target_os = "linux")]
-    installation: Option<Arc<linux::Installation>>,
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    installation: Option<Arc<PlatformInstallation>>,
 }
 
 impl Default for Updater {
     fn default() -> Self {
-        #[cfg(target_os = "linux")]
-        let (installation, hint) = match linux::Installation::detect() {
-            Ok(value) => (Some(Arc::new(value)), None),
-            Err(error) => (None, Some(format!("{error:#}"))),
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let (installation, supported, hint) = match PlatformInstallation::detect() {
+            Ok(value) => (Some(Arc::new(value)), true, None),
+            Err(DetectError::SourceBuild) => (None, false, None),
+            Err(DetectError::Invalid(error)) => (None, false, Some(format!("{error:#}"))),
         };
-        #[cfg(windows)]
-        let hint = Some(
-            "请在 GitHub Releases 下载与当前安装方式对应的 MSI、Setup.exe 或便携 ZIP。".to_owned(),
-        );
-        #[cfg(target_os = "macos")]
-        let hint = Some("请下载对应架构的 DMG，退出 Quaker 后替换应用。".to_owned());
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let (supported, hint) = (false, None);
+
         Self {
             state: Arc::new(Mutex::new(State {
                 snapshot: UpdateSnapshot {
                     current_version: VERSION.into(),
                     target_version: None,
-                    supported: hint.is_none(),
+                    supported,
                     phase: UpdatePhase::Idle,
                     downloaded_bytes: None,
                     total_bytes: None,
@@ -66,9 +72,10 @@ impl Default for Updater {
                 },
                 release: None,
                 cancel: false,
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 restarting: false,
             })),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             installation,
         }
     }
@@ -93,12 +100,22 @@ impl Updater {
         self.state.lock().unwrap().snapshot.clone()
     }
 
+    fn effective_raw_build(&self) -> Option<&'static str> {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if let Some(ref inst) = self.installation {
+            return inst.default_build_tag();
+        }
+        option_env!("QUAKER_RELEASE_BUILD")
+    }
+
     pub fn check(&self) -> Result<()> {
-        self.check_with(super::check)
+        let raw_build = self.effective_raw_build();
+        self.check_with(|| super::check_for_build(raw_build))
     }
 
     pub fn check_auto(&self) -> Result<()> {
-        self.check_auto_with(super::check)
+        let raw_build = self.effective_raw_build();
+        self.check_auto_with(|| super::check_for_build(raw_build))
     }
 
     pub(super) fn check_with(&self, fetch: impl FnOnce() -> Result<Check>) -> Result<()> {
@@ -172,9 +189,9 @@ impl Updater {
     }
 
     pub fn install(&self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         bail!("请通过 GitHub Releases 手动升级");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             let installation = self.installation.as_ref().context("当前安装需手动升级")?;
             let release = {
@@ -209,6 +226,15 @@ impl Updater {
         }
     }
 
+    pub fn apply_cli_post_install(&self, version: &str) -> Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if let Some(ref installation) = self.installation {
+            return installation.apply_cli_post_install(version);
+        }
+        let _ = version;
+        Ok(())
+    }
+
     pub fn cancel(&self) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.snapshot.phase != UpdatePhase::Downloading || state.cancel {
@@ -219,7 +245,6 @@ impl Updater {
         true
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn progress(&self, phase: UpdatePhase, bytes: u64) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         ensure!(!state.cancel, "下载已取消");
@@ -229,9 +254,9 @@ impl Updater {
     }
 
     pub fn restart(&self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         bail!("请完成手动升级后重新打开 Quaker");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             let installation = self.installation.as_ref().context("缺少已安装程序路径")?;
             let version = {

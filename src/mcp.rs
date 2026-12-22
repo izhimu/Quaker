@@ -15,7 +15,7 @@ const SUPPORTED_PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26",
 const LIMIT: usize = 256 * 1024;
 
 /// Total number of MCP tools exposed by `quaker stdio` / `quaker mcp --stdio`.
-pub const TOOL_COUNT: usize = 20;
+pub const TOOL_COUNT: usize = 22;
 
 fn annotations(read_only: bool, destructive: bool, idempotent: bool) -> Value {
     json!({
@@ -184,7 +184,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
             "annotations": annotations(true, false, true),
             "inputSchema": schema(json!({}), &[])
         }),
-        // ── Mutating Service, Stack, Project & Config Tools (9) ──
+        // ── Mutating Service, Stack, Project & Config Tools (11) ──
         json!({
             "name": "quaker_start",
             "description": "构建（Maven / Cargo 如需）并启动指定启动入口；若已在运行则直接返回当前运行实例。",
@@ -410,6 +410,38 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                 &[]
             )
         }),
+        json!({
+            "name": "quaker_watch",
+            "description": "查询或切换启动入口的源码监听零停机热重载（编译失败不断服）及前端 HMR 状态：仅传 config_id（或不传）时返回热重载能力与实时 HMR 遥测；传入 enabled=true/false 时开启或关闭指定入口的源码监听。",
+            "annotations": annotations(false, false, true),
+            "inputSchema": schema(
+                json!({
+                    "config_id": {
+                        "type": "string",
+                        "description": "可选：启动入口配置 ID（设置 enabled 时必填；省略时返回全部入口的热重载状态映射）。"
+                    },
+                    "enabled": {
+                        "type": "boolean",
+                        "description": "可选：设为 true 开启源码监听自动构建热切换，设为 false 关闭；省略时仅查询状态。"
+                    }
+                }),
+                &[]
+            )
+        }),
+        json!({
+            "name": "quaker_hotswap",
+            "description": "对运行中的 Maven / Gradle JVM 服务执行增量编译与字节码热更新（Instrumentation.redefineClasses 零停机替换方法体，PID 与内存态保持不变；若检测到 Spring Boot DevTools 则自动触发增量上下文热重载；若包含新增字段/方法签名变更则返回 HOTSWAP_STRUCTURAL_CHANGE 提示完整重启）。",
+            "annotations": annotations(false, false, false),
+            "inputSchema": schema(
+                json!({
+                    "config_id": {
+                        "type": "string",
+                        "description": "运行中的 Maven 或 Gradle 启动入口配置 ID。"
+                    }
+                }),
+                &["config_id"]
+            )
+        }),
     ]
 }
 
@@ -440,6 +472,8 @@ fn is_known_tool(name: &str) -> bool {
             | "quaker_import_project"
             | "quaker_configure"
             | "quaker_cleanup_logs"
+            | "quaker_watch"
+            | "quaker_hotswap"
     )
 }
 
@@ -916,6 +950,24 @@ where
                 }))
             }
         }
+        "quaker_watch" => {
+            ensure_allowed_keys(args, &["config_id", "enabled"])?;
+            let config_id = opt_str(args, "config_id")?;
+            let enabled = opt_bool(args, "enabled")?;
+            match (config_id, enabled) {
+                (Some(cid), Some(en)) => {
+                    rpc("set_watch", &json!({ "config_id": cid, "enabled": en }))
+                }
+                (None, Some(_)) => bail!("INVALID: 设置 enabled 开关时必须同时指定 config_id"),
+                (Some(cid), None) => rpc("reload_status", &json!({ "config_id": cid })),
+                (None, None) => rpc("reload_status", &json!({})),
+            }
+        }
+        "quaker_hotswap" => {
+            ensure_allowed_keys(args, &["config_id"])?;
+            let config_id = req_str(args, "config_id")?;
+            rpc("hotswap", &json!({ "config_id": config_id }))
+        }
         _ => bail!("Unknown tool: {name}"),
     }
 }
@@ -1102,7 +1154,7 @@ mod tests {
         }
 
         assert_eq!(read_only_count, 11);
-        assert_eq!(mutating_count, 9);
+        assert_eq!(mutating_count, 11);
     }
 
     #[test]

@@ -331,7 +331,7 @@ impl QuakerApp {
         self.close_overlays();
         let focus = cx.focus_handle();
         let previous_focus = window.focused(cx);
-        window.focus(&focus);
+        window.focus(&focus, cx);
         self.run_deletion = Some(RunDeletion {
             kind,
             focus,
@@ -377,7 +377,7 @@ impl QuakerApp {
             && let Some(dialog) = self.run_deletion.take()
         {
             if self.close_prompt.is_none() {
-                window.focus(dialog.previous_focus.as_ref().unwrap_or(&self.tree_focus));
+                window.focus(dialog.previous_focus.as_ref().unwrap_or(&self.tree_focus), cx);
             }
             cx.notify();
         }

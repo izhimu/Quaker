@@ -14,9 +14,15 @@
 | configure | config_id: string，args: string[] 或 null | 修改后的 Config，参数逐项传递到下一次启动 |
 | start | config_id: string，stack_id: string（可选） | Run；传入 stack_id 时叠加该编排组已启用的环境变量 |
 | stop | config_id: string，run_id: string（用户当时看到的活跃实例） | Run |
+| reload_status | config_id: string（可省略） | 传 config_id 时返回单个 ReloadStateView；省略时返回 config_id 到 ReloadStateView 的映射（含源码监听状态、编译阶段、热重载次数、框架 HMR 能力与实时 HMR 更新计数） |
+| set_watch | config_id: string，enabled: bool | 开启或关闭指定入口的源码监听自动热重载（先后台暂存编译、编译成功再切换进程，编译失败保留原实例不断服），返回更新后的 ReloadStateView |
+| hotswap | config_id: string | 对运行中的 Maven / Gradle JVM 实例执行增量编译并通过 `jcmd JVMTI.agent_load` + `Instrumentation.redefineClasses` 热替换已修改类字节码，返回 HotswapReport（`{config_id, run_id, pid, mode, updated_classes, pending_load_classes, removed_classes, message}`）；结构性类变更返回 `HOTSWAP_STRUCTURAL_CHANGE` |
 | runs | config_id: string | Run 数组，新到旧 |
 | delete_run | config_id: string，run_id: string | {run_id, cleanup_pending}。删除该入口下已结束或失败的记录与日志。cleanup_pending 表示日志暂存目录待后台下次启动时清理 |
 | delete_runs | config_id: string，run_ids: string[] | {deleted_count: 整数, cleanup_pending: bool}。deleted_count 是本次实际删除的记录数，cleanup_pending 与单删含义相同 |
+| log_retention_status | 无 | {total_bytes, cleanable_bytes, finished_runs, active_runs, expired_runs, expired_bytes, policy}，查询历史运行日志占用与当前保留策略 |
+| set_log_retention | auto_cleanup: bool，max_age_days: u32，max_total_mb: u64 | 更新自动清理策略并返回最新日志磁盘占用统计 |
+| cleanup_logs | force_all: bool（可省略，默认 false） | {deleted_runs, freed_bytes, cleanup_pending, stats}；force_all=true 清理全部已结束历史日志 |
 | logs | run_id: string，stream: stdout 或 stderr 或 build | {"text":string,"truncated":bool}，最近 64 KiB |
 
 批量删除使用同一个入口下由 `runs` 返回的 `Run.id`。数组至少包含一个 ID，空白 ID 和无效路径分量返回 `INVALID`。重复 ID 只计一次，已不存在的 ID 计零。只有 `exited`、`failed` 可删。入口正在执行互斥操作或选中了活动记录时返回 `BUSY`，入口不存在或选中其他入口的记录时返回 `NOT_FOUND`。整批在一个事务中提交，成功后客户端用原 `config_id` 再次调用 `runs` 刷新列表。
@@ -39,13 +45,14 @@
 | create_group | name: string，project_ids: string[]（可省略） | 创建的 Group，可为空组 |
 | add_to_group / remove_from_group | group_id: string，project_ids: string[] | 更新后的 Group。批量操作在单一事务中完成，重复成员 ID 会去重 |
 | resolve_path | path: string，已存在的绝对路径 | 含 projects 与 groups 两个数组，各组包含完整成员 |
-| type_settings / type_configure | kind: maven、cargo 或 node；写入时另传 args: string[] 或 null | {kind, args, configured}，args 始终为数组，configured 表示是否有保存的类型覆盖 |
+| type_settings / type_configure | kind: maven、gradle、cargo 或 node；写入时另传 args: string[] 或 null | {kind, args, configured}，args 始终为数组，configured 表示是否有保存的类型覆盖 |
 | project_settings / project_configure | project_id: string；写入时另传 args: string[] 或 null | {project_id, args} |
 | stacks / stack | stack 传 stack_id: string | Stack 数组或单个 Stack（含关联入口 items、依赖连线 edges、失败策略 failure_policy、组级 env 与 env_fingerprint） |
 | create_stack | name: string；description: string、items（StackItemInput[]）、env（{key, value, enabled}[]）、failure_policy: string、edges（{from_config_id, to_config_id}[]）均可省略 | 创建后的 Stack。failure_policy 取 abort、continue 或 rollback，缺省 abort |
 | update_stack | stack_id: string；name、description、items、env、failure_policy、edges 均可省略，省略的字段保持不变；只传 items 时会清理引用已移除成员的连线 | 更新后的 Stack |
 | clone_stack | stack_id: string，name: string（可省略，省略时使用「原名 (副本)」） | 复制出的新 Stack，含探针、节点环境变量、坐标、连线与失败策略 |
 | export_stack | stack_id: string | 蓝图 JSON：`{schema: "quaker.orchestration/v2-blueprint", id, name, description, failure_policy, env, nodes: [{config_id, project_name, target_name, kind, enabled, position: {x, y}, probe, env}], edges}` |
+| import_stack | blueprint: JSON 对象，name: string（可省略） | `{stack, matched_nodes, unmatched_nodes, imported_edges, skipped_edges}`；按 `(project_name, target_name, kind)` 自动映射本地已登记入口并重建 DAG 连线 |
 | stack_orchestration_status | stack_id: string | OrchestrationSnapshot：`{stack_id, phase, message, total, completed, failed, nodes: [{config_id, status, detail, run_id?}]}`；该编排组没有执行记录时返回 phase 为 idle 的空快照 |
 | cancel_stack_orchestration | stack_id: string | 请求取消正在执行的编排并返回最新 OrchestrationSnapshot，phase 置为 cancelled |
 | delete_stack | stack_id: string | {stack_id}；仅删除逻辑编排组，不删除关联项目与源码；已有运行记录保留但不再关联编排组 |
@@ -69,13 +76,13 @@
 
 **按路径查找。** 从规范化的文件或目录向上取最近登记的项目，返回该项目及它所属每个组的成员。路径最近匹配到扫描组目录时，可直接返回该组，此时 projects 为空。独立项目的 groups 为空。存在但无匹配的路径返回 NOT_FOUND。
 
-**参数优先级。** 从高到低为启动入口、项目、类型和内置默认。同一分类的 args 按整组替换。显式传 [] 表示空列表。入口和项目传 null 恢复继承，类型传 null 移除类型覆盖。参数相关的读写方法支持可选字段 argument_kind，默认 app；对 Maven 传 jvm 可读写额外 JVM 参数；对所有类型传 env 可读写环境变量（KEY=VALUE 列表），按 Key 逐层合并覆盖，通过编排组启动时编排组环境变量优先级最高。list 和 configure 返回的 args、jvm_args、env 分别是应用参数、额外 JVM 参数和生效环境变量。args_source、jvm_args_source、env_source 分别标识 target、project、type 或 default。数据库升级保留已有入口、运行历史和应用参数。
+**参数优先级。** 从高到低为启动入口、项目、类型和内置默认。同一分类的 args 按整组替换。显式传 [] 表示空列表。入口和项目传 null 恢复继承，类型传 null 移除类型覆盖。参数相关的读写方法支持可选字段 argument_kind，默认 app；对 Maven 与 Gradle 传 jvm 可读写额外 JVM 参数；对所有类型传 env 可读写环境变量（KEY=VALUE 列表），按 Key 逐层合并覆盖，通过编排组启动时节点与编排组环境变量优先级最高。list 和 configure 返回的 args、jvm_args、env 分别是应用参数、额外 JVM 参数和生效环境变量。args_source、jvm_args_source、env_source 分别标识 target、project、type 或 default。数据库升级保留已有入口、运行历史和应用参数。
 
 ## 运行与日志
 
 Linux 使用 systemd 用户服务。macOS 使用当前用户的 launchd 作业，后台重启后仍可查询和停止；Windows 使用随后台持有的 Job Object，后台异常退出时系统一并终止其中的进程。Windows 与 macOS 看板按主进程及子进程采样 CPU、内存、I/O 和监听端口；整机物理磁盘和单实例网络字节数返回空值。
 
-Config 包含 id、project_id、kind、args_source、jvm_args_source、name、root、package、bin（均为字符串），args 和 jvm_args（字符串数组）及 current_run（Run 或 null）。Run 包含 id、config_id、status（building / starting / running / stopping / exited / failed / unknown）、detail（字符串），以及在通过编排组启动时出现的 stack_id、stack_name 和 env_fingerprint。current_run 仅在配置被占用时存在，历史可通过 runs 查询。构建失败时在历史中保留 run 及 build 输出。空列表显示真实空态。错误码包括 INVALID、NOT_FOUND、BUSY、STALE_RUN、BUILD_FAILED、SYSTEM、INTERNAL。
+Config 包含 id、project_id、kind、args_source、jvm_args_source、name、root、package、bin（均为字符串），args 和 jvm_args（字符串数组）及 current_run（Run 或 null）。Run 包含 id、config_id、status（building / starting / running / stopping / exited / failed / unknown）、detail（字符串），以及在通过编排组启动时出现的 stack_id、stack_name 和 env_fingerprint。current_run 仅在配置被占用时存在，历史可通过 runs 查询。构建失败时在历史中保留 run 及 build 输出。空列表显示真实空态。错误码包括 INVALID、NOT_FOUND、BUSY、STALE_RUN、BUILD_FAILED、HOTSWAP_STRUCTURAL_CHANGE、HOTSWAP_FAILED、TOOLCHAIN_MISSING、SYSTEM、INTERNAL。
 
 运行看板的每条 instance 含 config_id、run_id、name、kind、status、pid 和 processes。后两项分别表示主进程 PID 和采样到的进程数。listeners 返回实例进程持有的 TCP 监听、UDP 绑定端点，字段为 protocol、address、port。listeners_complete 表示本轮扫描是否完整。
 
@@ -85,6 +92,6 @@ cpu_usec、io.read、io.write、network.rx、network.tx 为累计计数，CPU �
 
 删除运行记录前先暂存其日志，再提交记录删除。后台启动时恢复尚未提交删除的运行日志，并清理已删除记录的暂存日志。活动或状态未知的记录返回 BUSY。记录不存在或属于其他启动入口时返回 NOT_FOUND。
 
-单个请求含换行最多 256 KiB。重复导入同一 workspace 的 package/bin 保留其配置 ID 和参数。重复启动已运行的配置返回现有实例，同一工作区在构建或启动过程中再次提交构建返回 BUSY。后台先构建所选 Cargo bin，再由 systemd 用户管理器托管该可执行文件，工作目录为该包的清单目录。Maven 执行 compile 和 dependency:build-classpath，构建日志包含 Maven 的完整输出。JVM 在聚合根运行，默认 profile 为 dev；内置开放项和额外 JVM 参数在主类前传入，应用参数在主类后传入。Node 通过包管理器执行所选脚本，优先读取包或祖先目录的 packageManager 或锁文件，缺省使用 npm。运行前需已安装对应工具及项目依赖。自然退出且 unit 已回收时显示“退出码未知”。当前日志只限单次读取大小，尚未实现磁盘保留期限。
+单个请求含换行最多 256 KiB。重复导入同一 workspace 的 package/bin 保留其配置 ID 和参数。重复启动已运行的配置返回现有实例，同一工作区在构建或启动过程中再次提交构建返回 BUSY。后台先构建所选 Cargo bin，再由用户服务管理器托管该可执行文件，工作目录为该包的清单目录。Maven 执行 compile 和 dependency:build-classpath，Gradle 通过临时初始化脚本解析运行时 classpath，构建日志包含完整构建输出。JVM 在聚合根运行；额外 JVM 参数在主类前传入，应用参数在主类后传入。Node / Bun 通过对应包管理器执行所选脚本，优先读取包或祖先目录的 packageManager 或锁文件，缺省使用 npm。运行前需已安装对应工具及项目依赖。自然退出且 unit 已回收时显示“退出码未知”。单次日志读取返回最近 64 KiB；后台启动时及每 6 小时自动按 `log-retention.json`（默认开启自动清理、保留 7 天、上限 1024 MiB）回收最旧的已结束运行记录与日志文件，活动实例不受影响。
 
 集成验证先运行 `cargo build --locked`，再运行 `QUAKER_TEST_SYSTEMD=1 python3 tests/backend.py -v`。测试使用临时状态库、Unix socket 和独立命名的用户服务，并通过 IPC 实际启动本仓库编译的程序。

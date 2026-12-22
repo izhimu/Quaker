@@ -5,24 +5,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::runtime::{Instance, IoCounters, NetworkCounters, Snapshot};
 use gpui::{
     Context, Hsla, PathBuilder, SharedString, Task, Window, canvas, div, point, prelude::*, px,
     rgb, rgba,
 };
-use crate::runtime::{Instance, IoCounters, NetworkCounters, Snapshot};
 
 use super::{QuakerApp, Tab, TabPrev, navigate_modal};
-use perch_ui::motion::{
-    DURATION_FAST, DURATION_STANDARD, animated_enter, animated_presence, ease_out_cubic, lerp_px,
-    pulse_dot, with_focus_visible,
-};
 use crate::gui::{
-    components::{
-        empty_state, empty_state_loading, icon_button, kind_badge, status_badge, svg_icon,
-    },
+    components::{empty_state, empty_state_loading, icon_button, kind_badge, svg_icon},
     theme::{
         is_active_status, palette, status_indicator_color, status_label, ui_length, with_opacity,
     },
+};
+use perch_ui::motion::{
+    DURATION_FAST, DURATION_STANDARD, animated_enter, animated_presence, ease_out_cubic, lerp_px,
+    pulse_dot, with_focus_visible,
 };
 
 const INTERVAL: Duration = Duration::from_secs(2);
@@ -160,8 +158,7 @@ impl QuakerApp {
     }
 
     pub(super) fn sync_runtime_dashboard_polling(&mut self, cx: &mut Context<Self>) {
-        let should_poll =
-            self.runtime_dashboard.open || (self.connected && self.has_active_work());
+        let should_poll = self.runtime_dashboard.open || (self.connected && self.has_active_work());
         if !should_poll {
             self.runtime_dashboard.clear_samples();
             return;
@@ -238,7 +235,7 @@ impl QuakerApp {
 
     pub(super) fn open_runtime_dashboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_overlays();
-        window.focus(&self.dashboard_focus);
+        window.focus(&self.dashboard_focus, cx);
         self.runtime_dashboard.open = true;
         self.sync_runtime_dashboard_polling(cx);
         cx.notify();
@@ -304,7 +301,7 @@ impl QuakerApp {
             }
         }
         self.select_config(config_id, cx);
-        window.focus(&self.tree_focus);
+        window.focus(&self.tree_focus, cx);
         cx.notify();
     }
 
@@ -314,9 +311,9 @@ impl QuakerApp {
         self.runtime_dashboard.open = false;
         self.sync_runtime_dashboard_polling(cx);
         if displayed_count > 0 && cached_count > 0 {
-            window.focus(&self.dashboard_trigger_focus);
+            window.focus(&self.dashboard_trigger_focus, cx);
         } else {
-            window.focus(&self.tree_focus);
+            window.focus(&self.tree_focus, cx);
         }
         if displayed_count != cached_count {
             self.refresh_quiet(cx);
@@ -369,20 +366,20 @@ impl QuakerApp {
                 .id("open-runtime-dashboard")
                 .track_focus(&focus)
                 .tab_index(0)
-                .h(ui_length(30.))
+                .h(ui_length(28.))
                 .px_2p5()
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .rounded(ui_length(9.))
+                .rounded(ui_length(8.))
                 .bg(rgb(c.surface))
                 .border_1()
-                .border_color(rgb(c.border))
+                .border_color(rgb(c.border_subtle))
                 .when(show_focus, |el| {
                     el.focus(move |style| style.border_color(rgb(c.accent)))
                 })
                 .cursor_pointer()
-                .hover(move |style| style.bg(rgb(c.elevated)).border_color(rgb(c.subtle_text)))
+                .hover(move |style| style.bg(rgb(c.elevated)).border_color(rgb(c.border)))
                 .active(|style| style.opacity(0.84))
                 .on_click(open)
                 .on_key_down(open_key)
@@ -408,26 +405,21 @@ impl QuakerApp {
                         .child("运行中"),
                 )
                 .when(running > 0, |pill| {
-                    pill.child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(c.subtle_text))
-                            .child("·"),
-                    )
-                    .child(render_trigger_metric("CPU", totals.cpu))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(c.subtle_text))
-                            .child("·"),
-                    )
-                    .child(render_trigger_metric("", totals.memory))
+                    pill.child(div().text_xs().text_color(rgb(c.subtle_text)).child("·"))
+                        .child(render_trigger_metric("CPU", totals.cpu))
+                        .child(div().text_xs().text_color(rgb(c.subtle_text)).child("·"))
+                        .child(render_trigger_metric("", totals.memory))
                 })
                 .into_any_element()
         })
     }
 
-    pub(super) fn render_runtime_dashboard(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_runtime_dashboard(
+        &self,
+        layout: crate::gui::shell::Viewport,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (modal_width, modal_height) = layout.dashboard_size();
         let c = palette();
         let open = self.runtime_dashboard.open;
         let show_body = open || self.runtime_dashboard.presence_active.get();
@@ -586,8 +578,8 @@ impl QuakerApp {
                                         cx.stop_propagation()
                                     })
                             })
-                            .w(ui_length(1080.))
-                            .h(ui_length(700.))
+                            .w(ui_length(modal_width))
+                            .h(ui_length(modal_height))
                             .max_w_full()
                             .max_h_full()
                             .flex()
@@ -655,22 +647,13 @@ impl QuakerApp {
                                                     ),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(status_badge(Some("running"), "LIVE".into()))
-                                            .child(icon_button(
-                                                "close-runtime-dashboard",
-                                                "icons/x.svg",
-                                                "关闭运行概览",
-                                                is_open,
-                                                move |event, window, cx| {
-                                                    on_close_btn(event, window, cx)
-                                                },
-                                            )),
-                                    ),
+                                    .child(icon_button(
+                                        "close-runtime-dashboard",
+                                        "icons/x.svg",
+                                        "关闭运行概览",
+                                        is_open,
+                                        move |event, window, cx| on_close_btn(event, window, cx),
+                                    )),
                             )
                             .child(inner),
                     )
@@ -961,9 +944,14 @@ fn render_snapshot(
             listeners += row.listeners.len();
             partial_listeners |= !row.listeners_complete;
             let on_select = Rc::clone(&on_select);
-            render_instance(row, cpu_pct, memory_bytes, disk, network, move |id, w, cx| {
-                on_select(id, w, cx)
-            })
+            render_instance(
+                row,
+                cpu_pct,
+                memory_bytes,
+                disk,
+                network,
+                move |id, w, cx| on_select(id, w, cx),
+            )
         })
         .collect();
     let count = rows.len();
@@ -1070,8 +1058,8 @@ fn render_snapshot(
                     c.accent_hover,
                     net_badge,
                     local_network,
-                    "↓",
-                    "↑",
+                    "收",
+                    "发",
                     "本机网络接口合计（含回环）".into(),
                 )),
         )
@@ -1421,6 +1409,7 @@ fn metric_card_pair(
                     .gap_1()
                     .child(
                         div()
+                            .pb(px(1.))
                             .text_xs()
                             .line_height(ui_length(14.))
                             .text_color(rgb(c.subtle_text))
@@ -1446,6 +1435,7 @@ fn metric_card_pair(
                     .gap_1()
                     .child(
                         div()
+                            .pb(px(1.))
                             .text_xs()
                             .line_height(ui_length(14.))
                             .text_color(rgb(c.subtle_text))
@@ -1477,7 +1467,7 @@ fn metric_card_pair(
         .flex_col()
         .gap_2()
         .p_3p5()
-        .rounded_lg()
+        .rounded(ui_length(11.))
         .bg(rgb(c.surface))
         .border_1()
         .border_color(rgb(c.border_subtle))
@@ -1530,23 +1520,20 @@ fn render_instance(
             } else {
                 format!("{}:{}", port.address, port.port)
             };
-            div()
-                .flex()
-                .items_center()
-                .child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .rounded(ui_length(5.))
-                        .bg(rgb(c.background))
-                        .border_1()
-                        .border_color(rgb(c.border_subtle))
-                        .font_family("monospace")
-                        .text_size(ui_length(11.))
-                        .text_color(rgb(c.accent))
-                        .truncate()
-                        .child(format!("{} {address}", port.protocol.to_uppercase())),
-                )
+            div().flex().items_center().child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded(ui_length(5.))
+                    .bg(rgb(c.background))
+                    .border_1()
+                    .border_color(rgb(c.border_subtle))
+                    .font_family("monospace")
+                    .text_size(ui_length(11.))
+                    .text_color(rgb(c.accent))
+                    .truncate()
+                    .child(format!("{} {address}", port.protocol.to_uppercase())),
+            )
         }))
         .when(row.listeners.is_empty() && row.listeners_complete, |cell| {
             cell.child(div().text_color(rgb(c.subtle_text)).child("无监听端口"))
@@ -2098,7 +2085,10 @@ mod tests {
         let connected_totals = dashboard.trigger_totals(true);
         assert_eq!(connected_totals.cpu.value, "20.0%");
         assert_eq!(connected_totals.memory.value, "3.0 KiB");
-        assert_eq!(dashboard.trigger_totals(false), TriggerTotals::unavailable());
+        assert_eq!(
+            dashboard.trigger_totals(false),
+            TriggerTotals::unavailable()
+        );
 
         dashboard.evict_instance("cfg-2", "run-2");
         let after_evict = dashboard.trigger_totals(true);

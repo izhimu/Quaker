@@ -8,6 +8,7 @@ pub mod env;
 mod gradle;
 #[cfg(feature = "gui")]
 pub mod gui;
+pub mod hotswap;
 mod jvm;
 pub mod launcher;
 mod maven;
@@ -16,6 +17,7 @@ pub mod mcp;
 mod node;
 pub mod orchestration;
 pub mod platform;
+pub mod reload;
 pub mod runtime;
 mod service;
 mod store;
@@ -389,6 +391,20 @@ struct EnvByIdParams {
     env_id: String,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReloadStatusParams {
+    #[serde(default)]
+    config_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetWatchParams {
+    config_id: String,
+    enabled: bool,
+}
+
 fn validate_kind(kind: &str) -> Result<()> {
     ensure!(
         adapter::AdapterRegistry::builtin().get(kind).is_some(),
@@ -427,6 +443,7 @@ fn decode<T: serde::de::DeserializeOwned>(v: Value) -> Result<T> {
 
 pub(crate) struct Backend {
     pub(crate) db: Store,
+    pub(crate) state_dir: PathBuf,
     pub(crate) runs: PathBuf,
     pending_log_deletions: PathBuf,
     retention_path: PathBuf,
@@ -435,6 +452,7 @@ pub(crate) struct Backend {
     adapters: adapter::AdapterRegistry,
     env_mgr: env::EnvManager,
     pub(crate) orchestration: orchestration::OrchestrationHub,
+    pub(crate) watch_hub: reload::WatchHub,
     // Taking the sender closes admission to new requests.
     restart_reply: RwLock<Option<mpsc::Sender<UnixStream>>>,
 }
@@ -604,7 +622,425 @@ impl Backend {
             return Err(system(e).into());
         }
         self.refresh(id)?;
+        self.watch_hub.clear_watch_error_on_manual_action(id);
+        self.watch_hub.notify_change();
         self.db.run(&run.id)
+    }
+
+    fn reload_states_map(&self, configs: &[Config]) -> Result<std::collections::BTreeMap<String, reload::ReloadStateView>> {
+        let watched = self.db.watched_config_ids()?;
+        Ok(self.watch_hub.snapshot_for_configs(configs, &watched, &self.runs))
+    }
+
+    fn reload_state_for(&self, config_id: &str) -> Result<reload::ReloadStateView> {
+        let cfg = self.view(config_id)?;
+        let watched = self.db.watched_config_ids()?;
+        Ok(self
+            .watch_hub
+            .snapshot_for_configs(std::slice::from_ref(&cfg), &watched, &self.runs)
+            .remove(config_id)
+            .unwrap_or_default())
+    }
+
+    fn set_watch(&self, config_id: &str, enabled: bool) -> Result<reload::ReloadStateView> {
+        let cfg = self.view(config_id)?;
+        let cap = reload::detect_reload_capability(&cfg);
+        if enabled && !cap.supports_watch {
+            return Err(invalid(format!(
+                "启动入口「{}」已由 {} 提供原生模块级热更新，无需启用 Quaker 进程重载监听",
+                cfg.name, cap.label
+            ))
+            .into());
+        }
+        self.db.set_watch_enabled(config_id, enabled)?;
+        if !enabled {
+            self.watch_hub
+                .set_watch_phase(config_id, "idle", None, None, false);
+        }
+        self.watch_hub.notify_change();
+        self.reload_state_for(config_id)
+    }
+
+    /// Zero-downtime source-watch reload ("build before swap / 编译失败不断服"):
+    /// compiles into a staging log directory **while `expected_run_id` keeps running**.
+    /// If compilation fails, `expected_run_id` remains untouched (`watch_phase = "build_failed"`).
+    /// Only after a verified build succeeds do we stop `expected_run_id` and launch the new run.
+    pub(crate) fn reload_running_on_watch(
+        &self,
+        config_id: &str,
+        expected_run_id: &str,
+        changed_file: &str,
+    ) -> std::result::Result<Option<Run>, String> {
+        let Ok(_guard) = self.reserve(config_id) else {
+            return Err("__BUSY_RETRY__".into());
+        };
+        let cfg = self.refresh(config_id).map_err(|e| format!("{e:#}"))?;
+        let Some(active_run) = cfg.current_run.clone() else {
+            return Err("服务已停止".into());
+        };
+        if active_run.id != expected_run_id || active_run.status != "running" {
+            return Err("运行实例状态已变更".into());
+        }
+
+        let workspace_key = format!("workspace:{}", cfg.root);
+        let Ok(_workspace_guard) = self.reserve(&workspace_key) else {
+            return Err("__BUSY_RETRY__".into());
+        };
+
+        let extra_env = active_run
+            .stack_id
+            .as_deref()
+            .and_then(|sid| self.db.stack(sid).ok())
+            .map(|s| store::effective_stack_member_env(&s, config_id))
+            .unwrap_or_default();
+
+        self.watch_hub.set_watch_phase(
+            config_id,
+            "rebuilding",
+            Some(changed_file.to_owned()),
+            None,
+            false,
+        );
+
+        let resolver = match env::EnvResolver::load() {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                self.watch_hub.set_watch_phase(
+                    config_id,
+                    "build_failed",
+                    Some(changed_file.to_owned()),
+                    Some(msg.clone()),
+                    false,
+                );
+                return Err(msg);
+            }
+        };
+
+        // Spring Boot DevTools co-existence: compile classes in-place so DevTools ClassPathWatcher
+        // performs sub-second ApplicationContext reload without restarting the JVM process!
+        let active_run_dir = self.runs.join(&active_run.id);
+        if matches!(cfg.kind.as_str(), "maven" | "gradle")
+            && let Ok(mut baseline) = hotswap::load_baseline(&active_run_dir)
+            && baseline.has_spring_devtools
+        {
+            let compile_res = if cfg.kind == "maven" {
+                maven::compile_for_hotswap(&cfg, &active_run_dir.join("build"), &resolver, &extra_env)
+            } else {
+                gradle::compile_for_hotswap(&cfg, &active_run_dir.join("build"), &resolver, &extra_env)
+            };
+            return match compile_res {
+                Ok(()) => {
+                    if let Ok(next_hashes) = hotswap::snapshot_class_hashes(&baseline.classes_dirs) {
+                        baseline.class_hashes = next_hashes;
+                        let _ = hotswap::save_baseline(&active_run_dir, &baseline);
+                    }
+                    self.watch_hub.set_watch_phase(
+                        config_id,
+                        "reloaded",
+                        Some(changed_file.to_owned()),
+                        None,
+                        true,
+                    );
+                    Ok(None)
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    self.watch_hub.set_watch_phase(
+                        config_id,
+                        "build_failed",
+                        Some(changed_file.to_owned()),
+                        Some(msg.clone()),
+                        false,
+                    );
+                    Err(msg)
+                }
+            };
+        }
+
+        // Stage build into a temporary directory while the existing instance keeps serving!
+        let staging_dir = match tempfile::Builder::new()
+            .prefix("watch-stage-")
+            .tempdir_in(&self.runs)
+        {
+            Ok(d) => d,
+            Err(e) => {
+                let msg = format!("创建增量构建暂存目录失败：{e}");
+                self.watch_hub.set_watch_phase(
+                    config_id,
+                    "build_failed",
+                    Some(changed_file.to_owned()),
+                    Some(msg.clone()),
+                    false,
+                );
+                return Err(msg);
+            }
+        };
+        for stream in ["build", "stdout", "stderr"] {
+            let _ = File::create(staging_dir.path().join(stream));
+        }
+        let Some(adapter) = self.adapters.get(&cfg.kind) else {
+            let msg = format!("未知启动类型 {}", cfg.kind);
+            self.watch_hub.set_watch_phase(
+                config_id,
+                "build_failed",
+                Some(changed_file.to_owned()),
+                Some(msg.clone()),
+                false,
+            );
+            return Err(msg);
+        };
+
+        let plan = match adapter.prepare_launch(&cfg, staging_dir.path(), &resolver, &extra_env) {
+            Ok(plan) => plan,
+            Err(e) => {
+                // Append failed build diagnostics to the active run's build log for easy inspection,
+                // while keeping `active_run` 100% alive and uninterrupted!
+                if let Ok(failed_log) = fs::read(staging_dir.path().join("build"))
+                    && !failed_log.is_empty()
+                    && let Ok(mut live_build) = File::options()
+                        .create(true)
+                        .append(true)
+                        .open(active_run_dir.join("build"))
+                {
+                    let _ = writeln!(
+                        live_build,
+                        "\n[Quaker 源码监听] 增量构建失败（{changed_file}），已保留旧实例继续运行："
+                    );
+                    let _ = live_build.write_all(&failed_log);
+                }
+                let msg = format!("{e:#}");
+                self.watch_hub.set_watch_phase(
+                    config_id,
+                    "build_failed",
+                    Some(changed_file.to_owned()),
+                    Some(msg.clone()),
+                    false,
+                );
+                return Err(msg);
+            }
+        };
+
+        // Re-verify active run is still the expected running instance before stopping & swapping.
+        let latest_cfg = self.refresh(config_id).map_err(|e| format!("{e:#}"))?;
+        let Some(still_active) = latest_cfg.current_run else {
+            return Err("服务在增量构建期间已退出".into());
+        };
+        if still_active.id != expected_run_id {
+            return Err("运行实例已切换".into());
+        }
+
+        let _ = self.db.set(expected_run_id, "stopping", "源码变更自动热重载");
+        let stopped = service::stop(expected_run_id);
+        let _ = self.refresh(config_id);
+        if let Err(e) = stopped {
+            let msg = format!("停止旧实例失败：{e:#}");
+            self.watch_hub.set_watch_phase(
+                config_id,
+                "build_failed",
+                Some(changed_file.to_owned()),
+                Some(msg.clone()),
+                false,
+            );
+            return Err(msg);
+        }
+
+        let new_run = self
+            .db
+            .create_run(
+                config_id,
+                active_run.stack_id.as_deref(),
+                active_run.stack_name.as_deref(),
+                active_run.env_fingerprint.as_deref(),
+            )
+            .map_err(|e| format!("{e:#}"))?;
+        let new_dir = self.runs.join(&new_run.id);
+        let staged_path = staging_dir.keep();
+        if let Err(e) = fs::rename(&staged_path, &new_dir) {
+            let _ = fs::remove_dir_all(&staged_path);
+            let _ = self.db.set(&new_run.id, "failed", &e.to_string());
+            let msg = format!("切换新运行目录失败：{e}");
+            self.watch_hub.set_watch_phase(
+                config_id,
+                "build_failed",
+                Some(changed_file.to_owned()),
+                Some(msg.clone()),
+                false,
+            );
+            return Err(msg);
+        }
+        #[cfg(unix)]
+        let _ = fs::set_permissions(&new_dir, fs::Permissions::from_mode(0o700));
+
+        let _ = self.db.set(&new_run.id, "starting", "");
+        if let Err(e) = service::launch(&new_run, &plan, &new_dir) {
+            let (status, detail) = match service::observe(&new_run) {
+                Ok(obs) if obs.status == "exited" => ("failed", e.to_string()),
+                Ok(obs) => (obs.status, format!("{e}; {}", obs.detail)),
+                Err(check) => ("unknown", format!("{e}; {check}")),
+            };
+            let _ = self.db.set(&new_run.id, status, &detail);
+            let msg = format!("启动新实例失败：{e:#}");
+            self.watch_hub.set_watch_phase(
+                config_id,
+                "build_failed",
+                Some(changed_file.to_owned()),
+                Some(msg.clone()),
+                false,
+            );
+            return Err(msg);
+        }
+
+        let _ = self.refresh(config_id);
+        self.watch_hub.set_watch_phase(
+            config_id,
+            "reloaded",
+            Some(changed_file.to_owned()),
+            None,
+            true,
+        );
+        self.db.run(&new_run.id).map(Some).map_err(|e| format!("{e:#}"))
+    }
+
+    fn hotswap(&self, config_id: &str) -> Result<hotswap::HotswapReport> {
+        let _guard = self.reserve(config_id)?;
+        let (cfg, observation) = self.refresh_observed(config_id)?;
+        ensure!(
+            matches!(cfg.kind.as_str(), "maven" | "gradle"),
+            invalid("JVM 字节码热更新仅支持 Maven 或 Gradle 项目")
+        );
+        let run = cfg
+            .current_run
+            .clone()
+            .filter(|r| r.status == "running")
+            .ok_or_else(|| invalid("该 JVM 服务当前未处于运行中（running），无法执行热更新"))?;
+        let pid = observation
+            .and_then(|obs| obs.main_pid)
+            .filter(|&p| p > 0)
+            .ok_or_else(|| system("无法获取目标 JVM 主进程 PID"))?;
+
+        let workspace_key = format!("workspace:{}", cfg.root);
+        let _workspace_guard = self.reserve(&workspace_key)?;
+
+        let run_dir = self.runs.join(&run.id);
+        let mut baseline = hotswap::load_baseline(&run_dir).map_err(invalid)?;
+        ensure!(
+            !baseline.is_packaged_jar,
+            invalid("打包型可执行 JAR（如 Quarkus fast-jar）不支持标准 JVM 类重定义，请启用源码监听重载")
+        );
+
+        let extra_env = run
+            .stack_id
+            .as_deref()
+            .and_then(|sid| self.db.stack(sid).ok())
+            .map(|s| store::effective_stack_member_env(&s, config_id))
+            .unwrap_or_default();
+        let resolver = env::EnvResolver::load()?;
+        let build_log = run_dir.join("build");
+        let compile_res = if cfg.kind == "maven" {
+            maven::compile_for_hotswap(&cfg, &build_log, &resolver, &extra_env)
+        } else {
+            gradle::compile_for_hotswap(&cfg, &build_log, &resolver, &extra_env)
+        };
+        if let Err(e) = compile_res {
+            return Err(Fault("BUILD_FAILED", format!("{e:#}")).into());
+        }
+
+        let diff = hotswap::diff_classes(&baseline)?;
+        if diff.changed_or_added.is_empty() && diff.removed.is_empty() {
+            let msg = "未检测到已修改的字节码类（0 个 .class 变更）".to_owned();
+            self.watch_hub.record_hotswap_summary(config_id, msg.clone());
+            return Ok(hotswap::HotswapReport {
+                config_id: config_id.to_owned(),
+                run_id: run.id,
+                pid,
+                mode: "no_changes".into(),
+                updated_classes: Vec::new(),
+                pending_load_classes: Vec::new(),
+                removed_classes: Vec::new(),
+                message: msg,
+            });
+        }
+
+        // Spring Boot DevTools co-existence: let DevTools ClassPathWatcher reload the context
+        // cleanly instead of colliding with RestartClassLoader via JVMTI redefineClasses!
+        if baseline.has_spring_devtools {
+            let changed_names: Vec<String> = diff
+                .changed_or_added
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect();
+            baseline.class_hashes = diff.next_hashes;
+            hotswap::save_baseline(&run_dir, &baseline)?;
+            let msg = format!(
+                "已完成增量编译（{} 个类变更），已交由 Spring Boot DevTools 自动热重载上下文",
+                changed_names.len() + diff.removed.len()
+            );
+            self.watch_hub.record_hotswap_summary(config_id, msg.clone());
+            return Ok(hotswap::HotswapReport {
+                config_id: config_id.to_owned(),
+                run_id: run.id,
+                pid,
+                mode: "devtools_triggered".into(),
+                updated_classes: changed_names,
+                pending_load_classes: Vec::new(),
+                removed_classes: diff.removed,
+                message: msg,
+            });
+        }
+
+        if diff.changed_or_added.is_empty() && !diff.removed.is_empty() {
+            return Err(Fault(
+                "HOTSWAP_STRUCTURAL_CHANGE",
+                format!(
+                    "检测到类文件被删除（{}），JVM 运行期无法卸载已加载类，请重启服务",
+                    diff.removed.join(", ")
+                ),
+            )
+            .into());
+        }
+
+        match hotswap::attach_and_redefine(
+            &self.state_dir,
+            &run_dir,
+            &baseline.java_executable,
+            pid,
+            &diff.changed_or_added,
+        ) {
+            Ok(hotswap::AgentOutcome::Redefined { updated, pending }) => {
+                baseline.class_hashes = diff.next_hashes;
+                hotswap::save_baseline(&run_dir, &baseline)?;
+                let msg = if !updated.is_empty() && !pending.is_empty() {
+                    format!(
+                        "已热更新 {} 个已加载类，另有 {} 个新类将在首次调用时按需加载",
+                        updated.len(),
+                        pending.len()
+                    )
+                } else if !updated.is_empty() {
+                    format!("已热更新 {} 个 JVM 类（PID {pid} 零中断）", updated.len())
+                } else {
+                    format!("已编译 {} 个未加载新类，将在首次调用时加载", pending.len())
+                };
+                self.watch_hub.record_hotswap_summary(config_id, msg.clone());
+                Ok(hotswap::HotswapReport {
+                    config_id: config_id.to_owned(),
+                    run_id: run.id,
+                    pid,
+                    mode: "redefined".into(),
+                    updated_classes: updated,
+                    pending_load_classes: pending,
+                    removed_classes: diff.removed,
+                    message: msg,
+                })
+            }
+            Ok(hotswap::AgentOutcome::StructuralChange(reason)) => {
+                Err(Fault("HOTSWAP_STRUCTURAL_CHANGE", reason).into())
+            }
+            Ok(hotswap::AgentOutcome::Failed(reason)) => {
+                Err(Fault("HOTSWAP_FAILED", reason).into())
+            }
+            Err(e) => Err(Fault("HOTSWAP_FAILED", format!("{e:#}")).into()),
+        }
     }
 
     fn start_stack(&self, stack_id: &str, restart_running: bool) -> Result<StackActionReport> {
@@ -784,6 +1220,8 @@ impl Backend {
             }
         };
         let cleanup_pending = self.cleanup_staged_logs(&deleted_runs);
+        self.watch_hub.remove_configs(&config_ids);
+        self.watch_hub.notify_change();
         self.env_mgr.invalidate_cache();
         Ok(DeletedProject {
             project_id: project_id.to_owned(),
@@ -950,12 +1388,34 @@ impl Backend {
                 for id in self.db.ids()? {
                     configs.push(self.view(&id)?);
                 }
+                let reload_states = self.reload_states_map(&configs)?;
                 json!({
                     "configs": configs,
                     "projects": self.db.projects()?,
                     "groups": self.db.groups()?,
                     "stacks": self.db.stacks()?,
+                    "reload_states": reload_states,
                 })
+            }
+            "reload_status" => {
+                let input: ReloadStatusParams = decode(p)?;
+                if let Some(config_id) = input.config_id {
+                    json!(self.reload_state_for(&config_id)?)
+                } else {
+                    let mut configs = Vec::new();
+                    for id in self.db.ids()? {
+                        configs.push(self.view(&id)?);
+                    }
+                    json!(self.reload_states_map(&configs)?)
+                }
+            }
+            "set_watch" => {
+                let input: SetWatchParams = decode(p)?;
+                json!(self.set_watch(&input.config_id, input.enabled)?)
+            }
+            "hotswap" => {
+                let input: ByConfig = decode(p)?;
+                json!(self.hotswap(&input.config_id)?)
             }
             "runtime_dashboard" => {
                 let _: Empty = decode(p)?;
@@ -1448,6 +1908,7 @@ pub fn run() -> Result<()> {
     let (restart_tx, restart_rx) = mpsc::channel();
     let backend = Arc::new(Backend {
         db: Store::open(&state.join("state.db"))?,
+        state_dir: state.clone(),
         runs,
         pending_log_deletions,
         retention_path: state.join("log-retention.json"),
@@ -1456,11 +1917,18 @@ pub fn run() -> Result<()> {
         adapters: adapter::AdapterRegistry::builtin(),
         env_mgr: env::EnvManager::default(),
         orchestration: orchestration::OrchestrationHub::default(),
+        watch_hub: reload::WatchHub::default(),
         restart_reply: RwLock::new(Some(restart_tx)),
     });
     if let Err(error) = backend.recover_log_deletions() {
         eprintln!("恢复运行日志删除失败：{error:#}");
     }
+    if let Ok(active_ids) = backend.db.active_config_ids() {
+        for id in active_ids {
+            let _ = backend.refresh(&id);
+        }
+    }
+    reload::spawn_watch_worker(backend.clone());
     if backend.load_log_retention().auto_cleanup
         && let Err(error) = backend.cleanup_logs(false)
     {

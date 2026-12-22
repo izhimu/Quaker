@@ -1,6 +1,6 @@
 ---
 name: quaker
-description: 在 Quaker 中管理本地多语言项目与服务编排：按源码路径查找同组前后端项目、列出已登记项目与启动入口、查询实时运行状态与端口/资源监控、启停/重启单服务或 DAG 编排组、导入导出编排蓝图、读取构建与运行日志及管理日志保留清理策略、导入项目、配置分层参数与环境变量、检测及按需安装运行环境。用户询问关联仓库、查看服务状态、启停本地服务或编排组、排查运行日志时使用。
+description: 在 Quaker 中管理本地多语言项目与服务编排：按源码路径查找同组前后端项目、列出已登记项目与启动入口、查询实时运行状态与端口/资源监控、启停/重启单服务或 DAG 编排组、开启源码监听自动热重载（编译失败不断服）与前端 HMR 状态监控、对运行中 Maven/Gradle 服务执行 JVM 字节码 HotSwap 热更新、导入导出编排蓝图、读取构建与运行日志及管理日志保留清理策略、导入项目、配置分层参数与环境变量、检测及按需安装运行环境。用户询问关联仓库、查看服务状态、启停或热更新本地服务、排查运行日志时使用。
 ---
 
 # Quaker 本地项目与服务编排管理
@@ -44,6 +44,8 @@ quaker status "$config_id"
 quaker start "$config_id"
 quaker stop "$config_id" ["$run_id"]
 quaker restart "$config_id" ["$run_id"]
+quaker watch ["$config_id"] [on|off]
+quaker hotswap "$config_id"
 quaker stacks
 quaker stack "$stack_id"
 quaker create-stack "$name" [--desc "$desc"] [--config "$config_id"...] [--env KEY=VALUE...]
@@ -58,6 +60,8 @@ quaker restart-stack "$stack_id"
 - `start` 构建（Maven / Gradle / Cargo）并启动指定配置，返回 `Run`。若已在运行则直接返回当前运行实例；若返回 `BUILD_FAILED`，可用 `quaker runs "$config_id"` 找到最新失败记录并通过 `quaker logs "$run_id" --stream build` 查看构建错误。
 - `stop` 停止活跃实例。建议传入已知的 `run_id` 防止 `STALE_RUN` 竞态误停新实例；省略 `run_id` 时自动查询并停止当前活跃运行。
 - `restart` 先停止当前活跃实例（若存在），再重新构建并启动，返回新的 `Run`。
+- `watch ["$config_id"] [on|off]` 查询或切换源码监听零停机热重载与前端 HMR 状态（对应 MCP `quaker_watch`）：省略 `on|off` 时返回框架热更新能力（如 `Vue HMR (Vite)`、`React Fast Refresh`、`Next.js Fast Refresh`、`Spring DevTools`、`JVM HotSwap`、`Cargo 源码热重载`）及实时 HMR 更新计数；传 `on`/`off` 时为 Cargo / Maven / Gradle / 常驻脚本开启或关闭「先后台编译、成功后平滑切换、编译失败保留旧实例不断服」的源码监听。
+- `hotswap "$config_id"` 对运行中的 Maven / Gradle JVM 服务执行增量编译与字节码热更新（对应 MCP `quaker_hotswap`）：利用 JDK `jcmd JVMTI.agent_load` 与 `Instrumentation.redefineClasses` 在不改变 PID 和内存会话的前提下替换方法体字节码；若检测到 `spring-boot-devtools` 则自动触发增量上下文热重载；若包含新增字段或方法签名等结构性变更则返回 `HOTSWAP_STRUCTURAL_CHANGE` 提示完整重启。
 - `stacks` / `stack "$stack_id"` 查询全部编排组或单个编排组详情（含成员节点、就绪探针 `started` / `tcp` / `http` / `log` / `auto_port`、节点与组级环境变量、失败策略 `abort` / `continue` / `rollback` 及 DAG 依赖边 `edges`）。
 - `start-stack` / `restart-stack` 按 DAG 依赖拓扑分层并发启动（共享同一工作区的构建自动串行化），前置节点通过就绪探针后才触发下游节点，并按失败策略处理异常或回滚；`stop-stack` 按依赖逆序停止（叶子节点先停）。组级与节点级环境变量支持 `${VAR}` 引用解析（最多 4 轮），并覆盖到目标启动环境之上。
 - `export-stack "$stack_id"` 导出可跨机器共享的 `quaker.orchestration/v2-blueprint` 蓝图 JSON（剥离本机 `config_id` 与绝对路径，保留探针、环境变量、失败策略与依赖连线）。
@@ -120,5 +124,5 @@ quaker env uninstall <env_id>
 
 ## 7. 操作边界
 
-- 只读查询（`check`、`resolve-path`、`group-projects`、`groups`、`projects`、`list`、`dashboard`、`status`、`stacks`、`stack`、`export-stack`、`runs`、`logs`、`log-retention`、`type-settings`、`project-settings`、`env check`、`env status`）可直接执行。
-- 涉及启停或重启服务/编排组、创建/导入/删除编排组、清理运行记录或调整保留策略、导入或删除项目、修改配置参数或安装/卸载运行环境时，应符合用户本次任务的明确授权，并严格依据命令真实输出汇报结果。
+- 只读查询（`check`、`resolve-path`、`group-projects`、`groups`、`projects`、`list`、`dashboard`、`status`、`watch` 不带 `on|off`、`stacks`、`stack`、`export-stack`、`runs`、`logs`、`log-retention`、`type-settings`、`project-settings`、`env check`、`env status`）可直接执行。
+- 涉及启停或重启服务/编排组、切换源码监听（`watch ... on|off`）、触发 JVM 字节码热更新（`hotswap`）、创建/导入/删除编排组、清理运行记录或调整保留策略、导入或删除项目、修改配置参数或安装/卸载运行环境时，应符合用户本次任务的明确授权，并严格依据命令真实输出汇报结果。

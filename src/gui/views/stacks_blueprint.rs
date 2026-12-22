@@ -13,15 +13,160 @@ use crate::{
     StackItemInput, compute_layers, parse_and_resolve_blueprint,
 };
 
-use super::{QuakerApp, Tab, TabPrev, navigate_modal, stacks::parse_dotenv_lines};
+use super::{QuakerApp, Tab, TabPrev, navigate_modal};
 use perch_ui::{InputChanged, TextInput};
 use crate::gui::{
     components::{
         icon_button, kind_badge, primary_button, secondary_button, segmented_bar, segmented_tab,
         svg_icon,
     },
-    theme::{ThemePalette, is_active_status, mix_hex, palette, ui_length, with_opacity},
+    theme::{BASE_REM_SIZE, ThemePalette, is_active_status, mix_hex, palette, ui_length, with_opacity},
 };
+
+#[inline]
+fn bp_scale(window: &Window) -> f32 {
+    (f32::from(window.rem_size()) / BASE_REM_SIZE).max(0.5)
+}
+
+/// Formats node-level `StackEnvVar` items into a single-line string, quoting values that contain
+/// `;`, quotes, or surrounding whitespace so semicolons in JDBC URLs or `PATH` survive round-trips.
+pub(super) fn format_node_inline_env(vars: &[StackEnvVar]) -> String {
+    vars.iter()
+        .filter(|e| e.enabled)
+        .map(|e| {
+            let needs_quotes = e.value.contains([';', '"', '\''])
+                || e.value.starts_with(char::is_whitespace)
+                || e.value.ends_with(char::is_whitespace);
+            if needs_quotes {
+                let escaped = e.value.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("{}=\"{escaped}\"", e.key)
+            } else {
+                format!("{}={}", e.key, e.value)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn is_valid_env_key_prefix(rest: &str) -> bool {
+    let trimmed = rest.trim_start();
+    let Some((cand, _)) = trimmed.split_once('=') else {
+        return false;
+    };
+    let key = cand.trim_end();
+    !key.is_empty()
+        && !key.as_bytes()[0].is_ascii_digit()
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Parses inline node `KEY=VALUE` entries separated by `;` or newlines without truncating values
+/// that contain semicolons inside quotes or unquoted paths (e.g. `PATH=C:\a;C:\b; MODE=dev`).
+pub(super) fn parse_node_inline_env(raw: &str) -> Vec<StackEnvVar> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if q == '"' && ch == '\\' {
+                current.push(ch);
+                if let Some(next_ch) = chars.next() {
+                    current.push(next_ch);
+                }
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+            current.push(ch);
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            '\n' | '\r' => {
+                if !current.trim().is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                } else {
+                    current.clear();
+                }
+            }
+            ';' => {
+                let remaining: String = chars.clone().collect();
+                if remaining.trim().is_empty() || is_valid_env_key_prefix(&remaining) {
+                    if !current.trim().is_empty() {
+                        segments.push(std::mem::take(&mut current));
+                    } else {
+                        current.clear();
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.trim().is_empty() {
+        segments.push(current);
+    }
+
+    let mut out = Vec::new();
+    for seg in segments {
+        let mut trimmed = seg.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("export ") {
+            trimmed = rest.trim_start();
+        }
+        let Some((k_raw, v_raw)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k_raw.trim();
+        if key.is_empty()
+            || key.contains(['=', '\0', '\r', '\n'])
+            || key.chars().any(char::is_whitespace)
+        {
+            continue;
+        }
+        let v_trimmed = v_raw.trim();
+        let value = if v_trimmed.len() >= 2
+            && v_trimmed.starts_with('"')
+            && v_trimmed.ends_with('"')
+        {
+            let inner = &v_trimmed[1..v_trimmed.len() - 1];
+            let mut unescaped = String::with_capacity(inner.len());
+            let mut it = inner.chars();
+            while let Some(c) = it.next() {
+                if c == '\\' {
+                    if let Some(nc) = it.next() {
+                        unescaped.push(nc);
+                    }
+                } else {
+                    unescaped.push(c);
+                }
+            }
+            unescaped
+        } else if v_trimmed.len() >= 2 && v_trimmed.starts_with('\'') && v_trimmed.ends_with('\'')
+        {
+            v_trimmed[1..v_trimmed.len() - 1].to_owned()
+        } else {
+            v_trimmed.to_owned()
+        };
+        if value.contains('\0') {
+            continue;
+        }
+        out.push(StackEnvVar {
+            key: key.to_owned(),
+            value,
+            enabled: true,
+        });
+    }
+    out
+}
 
 pub(super) const BP_NODE_W: f32 = 248.0;
 pub(super) const BP_NODE_H: f32 = 138.0;
@@ -231,22 +376,22 @@ fn node_status_hex(status: &str, p: &ThemePalette) -> u32 {
 }
 
 fn cubic_bezier_midpoint(
-    p0: Point<Pixels>,
-    c1: Point<Pixels>,
-    c2: Point<Pixels>,
-    p3: Point<Pixels>,
-) -> Point<Pixels> {
+    p0: Point<f32>,
+    c1: Point<f32>,
+    c2: Point<f32>,
+    p3: Point<f32>,
+) -> Point<f32> {
     let t = 0.5_f32;
     let mt = 1.0 - t;
-    let x = mt * mt * mt * f32::from(p0.x)
-        + 3.0 * mt * mt * t * f32::from(c1.x)
-        + 3.0 * mt * t * t * f32::from(c2.x)
-        + t * t * t * f32::from(p3.x);
-    let y = mt * mt * mt * f32::from(p0.y)
-        + 3.0 * mt * mt * t * f32::from(c1.y)
-        + 3.0 * mt * t * t * f32::from(c2.y)
-        + t * t * t * f32::from(p3.y);
-    point(px(x), px(y))
+    let x = mt * mt * mt * p0.x
+        + 3.0 * mt * mt * t * c1.x
+        + 3.0 * mt * t * t * c2.x
+        + t * t * t * p3.x;
+    let y = mt * mt * mt * p0.y
+        + 3.0 * mt * mt * t * c1.y
+        + 3.0 * mt * t * t * c2.y
+        + t * t * t * p3.y;
+    point(x, y)
 }
 
 impl QuakerApp {
@@ -488,13 +633,7 @@ impl QuakerApp {
         } else {
             format!("{} · {}", item.project_name, item.target_name)
         };
-        let env_text = item
-            .env
-            .iter()
-            .filter(|e| e.enabled)
-            .map(|e| format!("{}={}", e.key, e.value))
-            .collect::<Vec<_>>()
-            .join("; ");
+        let env_text = format_node_inline_env(&item.env);
         let target_input = cx.new(|cx| {
             TextInput::new(
                 cx,
@@ -515,7 +654,7 @@ impl QuakerApp {
         });
         let focus = cx.focus_handle();
         let previous_focus = window.focused(cx);
-        window.focus(&focus);
+        window.focus(&focus, cx);
         self.stacks_ui.node_config_modal = Some(StackNodeConfigModal {
             stack_id,
             config_id,
@@ -533,7 +672,7 @@ impl QuakerApp {
 
     pub(super) fn cancel_stack_node_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(modal) = self.stacks_ui.node_config_modal.take() {
-            window.focus(modal.previous_focus.as_ref().unwrap_or(&self.tree_focus));
+            window.focus(modal.previous_focus.as_ref().unwrap_or(&self.tree_focus), cx);
             cx.notify();
         }
     }
@@ -562,15 +701,7 @@ impl QuakerApp {
             .parse::<u64>()
             .unwrap_or(0)
             .min(120);
-        let env_raw = modal.env_input.read(cx).text().replace(';', "\n");
-        let node_env: Vec<StackEnvVar> = parse_dotenv_lines(&env_raw)
-            .into_iter()
-            .map(|(key, value)| StackEnvVar {
-                key,
-                value,
-                enabled: true,
-            })
-            .collect();
+        let node_env = parse_node_inline_env(&modal.env_input.read(cx).text());
 
         let Some(stack) = self
             .stacks_ui
@@ -631,7 +762,7 @@ impl QuakerApp {
                             serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
                         let focus = cx.focus_handle();
                         let previous_focus = window.focused(cx);
-                        window.focus(&focus);
+                        window.focus(&focus, cx);
                         this.stacks_ui.export_modal = Some(StackExportModal {
                             stack_name,
                             json_text,
@@ -649,7 +780,7 @@ impl QuakerApp {
 
     pub(super) fn cancel_stack_export_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(modal) = self.stacks_ui.export_modal.take() {
-            window.focus(modal.previous_focus.as_ref().unwrap_or(&self.tree_focus));
+            window.focus(modal.previous_focus.as_ref().unwrap_or(&self.tree_focus), cx);
             cx.notify();
         }
     }
@@ -695,13 +826,13 @@ impl QuakerApp {
             error: None,
             _subs: vec![sub_name, sub_json],
         });
-        window.focus(&input_focus);
+        window.focus(&input_focus, cx);
         cx.notify();
     }
 
     pub(super) fn cancel_stack_import_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(modal) = self.stacks_ui.import_modal.take() {
-            window.focus(modal.previous_focus.as_ref().unwrap_or(&self.tree_focus));
+            window.focus(modal.previous_focus.as_ref().unwrap_or(&self.tree_focus), cx);
             cx.notify();
         }
     }
@@ -815,7 +946,7 @@ impl QuakerApp {
                             };
                             this.set_notice(notice, cx);
                             this.refresh_quiet(cx);
-                            window.focus(prev_focus.as_ref().unwrap_or(&tree_focus));
+                            window.focus(prev_focus.as_ref().unwrap_or(&tree_focus), cx);
                         }
                         Err(error) => {
                             if let Some(modal) = &mut this.stacks_ui.import_modal {
@@ -853,22 +984,22 @@ impl QuakerApp {
 
         #[derive(Clone)]
         struct WireDraw {
-            p0: Point<Pixels>,
-            c1: Point<Pixels>,
-            c2: Point<Pixels>,
-            p3: Point<Pixels>,
+            p0: Point<f32>,
+            c1: Point<f32>,
+            c2: Point<f32>,
+            p3: Point<f32>,
             color: Hsla,
             dashed: bool,
             width: f32,
         }
 
         let mut wires_to_draw: Vec<WireDraw> = Vec::new();
-        let mut edge_midpoints: Vec<(String, String, Point<Pixels>)> = Vec::new();
+        let mut edge_midpoints: Vec<(String, String, Point<f32>)> = Vec::new();
 
         // 1. Entry trigger -> root nodes
         let entry_out = point(
-            px(BP_ENTRY_X + BP_ENTRY_W + pan.0),
-            px(entry_y + BP_ENTRY_H - 18.0 + pan.1),
+            BP_ENTRY_X + BP_ENTRY_W + pan.0,
+            entry_y + BP_ENTRY_H - 18.0 + pan.1,
         );
         let entry_active = self
             .stacks_ui
@@ -881,13 +1012,13 @@ impl QuakerApp {
             if !has_in
                 && let Some(&(nx, ny)) = positions.get(&item.config_id)
             {
-                let target_in = point(px(nx + pan.0), px(ny + BP_NODE_H - 18.0 + pan.1));
-                let dx = (f32::from(target_in.x) - f32::from(entry_out.x))
+                let target_in = point(nx + pan.0, ny + BP_NODE_H - 18.0 + pan.1);
+                let dx = (target_in.x - entry_out.x)
                     .abs()
                     .mul_add(0.45, 0.0)
                     .max(54.0);
-                let c1 = point(entry_out.x + px(dx), entry_out.y);
-                let c2 = point(target_in.x - px(dx), target_in.y);
+                let c1 = point(entry_out.x + dx, entry_out.y);
+                let c2 = point(target_in.x - dx, target_in.y);
                 let st = self.node_live_status(&stack.id, item);
                 let color: Hsla = if st == "ready" {
                     rgb(p.success_bright).into()
@@ -917,16 +1048,16 @@ impl QuakerApp {
                 continue;
             };
             let p0 = point(
-                px(fx + BP_NODE_W + pan.0),
-                px(fy + BP_NODE_H - 18.0 + pan.1),
+                fx + BP_NODE_W + pan.0,
+                fy + BP_NODE_H - 18.0 + pan.1,
             );
-            let p3 = point(px(tx + pan.0), px(ty + BP_NODE_H - 18.0 + pan.1));
-            let dx = (f32::from(p3.x) - f32::from(p0.x))
+            let p3 = point(tx + pan.0, ty + BP_NODE_H - 18.0 + pan.1);
+            let dx = (p3.x - p0.x)
                 .abs()
                 .mul_add(0.48, 0.0)
                 .max(64.0);
-            let c1 = point(p0.x + px(dx), p0.y);
-            let c2 = point(p3.x - px(dx), p3.y);
+            let c1 = point(p0.x + dx, p0.y);
+            let c2 = point(p3.x - dx, p3.y);
 
             let from_st = stack
                 .items
@@ -975,21 +1106,21 @@ impl QuakerApp {
             }
             let &(fx, fy) = positions.get(&draft.from_config_id)?;
             let p0 = point(
-                px(fx + BP_NODE_W + pan.0),
-                px(fy + BP_NODE_H - 18.0 + pan.1),
+                fx + BP_NODE_W + pan.0,
+                fy + BP_NODE_H - 18.0 + pan.1,
             );
             let p3 = point(
-                px(draft.cursor_world.x + pan.0),
-                px(draft.cursor_world.y + pan.1),
+                draft.cursor_world.x + pan.0,
+                draft.cursor_world.y + pan.1,
             );
-            let dx = (f32::from(p3.x) - f32::from(p0.x))
+            let dx = (p3.x - p0.x)
                 .abs()
                 .mul_add(0.45, 0.0)
                 .max(54.0);
             Some(WireDraw {
                 p0,
-                c1: point(p0.x + px(dx), p0.y),
-                c2: point(p3.x - px(dx), p3.y),
+                c1: point(p0.x + dx, p0.y),
+                c2: point(p3.x - dx, p3.y),
                 p3,
                 color: rgb(p.accent).into(),
                 dashed: true,
@@ -1002,13 +1133,14 @@ impl QuakerApp {
         let wire_canvas = canvas(
             move |bounds, _window, _cx| bounds,
             move |bounds, _, window, _cx| {
-                // Engineering dot grid (theme-adaptive, 28px pitch with hoisted bounds)
-                let step = 28.0_f32;
+                let s = bp_scale(window);
+                // Engineering dot grid (theme-adaptive, 28px logical pitch scaled by ui_length)
+                let step = 28.0_f32 * s;
                 let w = f32::from(bounds.size.width);
                 let h = f32::from(bounds.size.height);
                 let dot_size = gpui::size(px(1.5), px(1.5));
-                let ox = ((pan_for_paint.0 % step) + step) % step;
-                let oy = ((pan_for_paint.1 % step) + step) % step;
+                let ox = (((pan_for_paint.0 * s) % step) + step) % step;
+                let oy = (((pan_for_paint.1 * s) % step) + step) % step;
                 let mut y = oy;
                 while y < h {
                     let mut x = ox;
@@ -1024,16 +1156,17 @@ impl QuakerApp {
 
                 // Bezier dependency wires + arrowheads
                 let origin = bounds.origin;
+                let to_px = |pt: Point<f32>| origin + point(px(pt.x * s), px(pt.y * s));
                 let all_wires = wires_to_draw.into_iter().chain(draft_wire);
                 for w in all_wires {
                     let mut pb = PathBuilder::stroke(px(w.width));
                     if w.dashed {
                         pb = pb.dash_array(&[px(6.0), px(5.0)]);
                     }
-                    let p0 = origin + w.p0;
-                    let c1 = origin + w.c1;
-                    let c2 = origin + w.c2;
-                    let p3 = origin + w.p3;
+                    let p0 = to_px(w.p0);
+                    let c1 = to_px(w.c1);
+                    let c2 = to_px(w.c2);
+                    let p3 = to_px(w.p3);
                     pb.move_to(p0);
                     pb.cubic_bezier_to(p3, c1, c2);
                     if let Ok(path) = pb.build() {
@@ -1041,8 +1174,8 @@ impl QuakerApp {
                     }
                     let mut arrow = PathBuilder::fill();
                     arrow.move_to(p3);
-                    arrow.line_to(point(p3.x - px(7.5), p3.y - px(4.0)));
-                    arrow.line_to(point(p3.x - px(7.5), p3.y + px(4.0)));
+                    arrow.line_to(point(p3.x - px(7.5 * s), p3.y - px(4.0 * s)));
+                    arrow.line_to(point(p3.x - px(7.5 * s), p3.y + px(4.0 * s)));
                     arrow.close();
                     if let Ok(path) = arrow.build() {
                         window.paint_path(path, w.color);
@@ -1083,17 +1216,18 @@ impl QuakerApp {
                     });
                 }),
             )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _w, cx| {
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                let s = bp_scale(window);
                 if let Some(pan_drag) = &this.stacks_ui.bp_pan_drag {
-                    let dx = f32::from(event.position.x - pan_drag.start_mouse.x);
-                    let dy = f32::from(event.position.y - pan_drag.start_mouse.y);
+                    let dx = f32::from(event.position.x - pan_drag.start_mouse.x) / s;
+                    let dy = f32::from(event.position.y - pan_drag.start_mouse.y) / s;
                     this.stacks_ui.bp_pan = (pan_drag.orig_x + dx, pan_drag.orig_y + dy);
                     cx.notify();
                     return;
                 }
                 if let Some(drag) = this.stacks_ui.bp_node_drag.as_mut() {
-                    let dx = f32::from(event.position.x - drag.start_mouse.x);
-                    let dy = f32::from(event.position.y - drag.start_mouse.y);
+                    let dx = f32::from(event.position.x - drag.start_mouse.x) / s;
+                    let dy = f32::from(event.position.y - drag.start_mouse.y) / s;
                     if dx.abs() > 2.0 || dy.abs() > 2.0 {
                         drag.moved = true;
                     }
@@ -1110,8 +1244,8 @@ impl QuakerApp {
                 if let Some(draft) = this.stacks_ui.bp_wire_draft.as_mut() {
                     let origin = this.stacks_ui.bp_canvas_origin;
                     draft.cursor_world = point(
-                        f32::from(event.position.x - origin.x) - this.stacks_ui.bp_pan.0,
-                        f32::from(event.position.y - origin.y) - this.stacks_ui.bp_pan.1,
+                        f32::from(event.position.x - origin.x) / s - this.stacks_ui.bp_pan.0,
+                        f32::from(event.position.y - origin.y) / s - this.stacks_ui.bp_pan.1,
                     );
                     cx.notify();
                 }
@@ -1179,10 +1313,10 @@ impl QuakerApp {
             board = board.child(
                 div()
                     .absolute()
-                    .left(px(left))
-                    .top(px(56.0 + pan.1))
-                    .bottom(px(16.0))
-                    .w(px(276.0))
+                    .left(ui_length(left))
+                    .top(ui_length(56.0 + pan.1))
+                    .bottom(ui_length(16.0))
+                    .w(ui_length(276.0))
                     .rounded_lg()
                     .border_1()
                     .border_color(rgb(p.border_subtle))
@@ -1224,10 +1358,10 @@ impl QuakerApp {
                     div()
                         .id(("edge-del", idx))
                         .absolute()
-                        .left(mid.x - px(9.0))
-                        .top(mid.y - px(9.0))
-                        .w(px(18.0))
-                        .h(px(18.0))
+                        .left(ui_length(mid.x - 9.0))
+                        .top(ui_length(mid.y - 9.0))
+                        .w(ui_length(18.0))
+                        .h(ui_length(18.0))
                         .rounded_full()
                         .bg(rgb(p.elevated))
                         .border_1()
@@ -1276,9 +1410,9 @@ impl QuakerApp {
         board = board.child(
             div()
                 .absolute()
-                .left(px(BP_ENTRY_X + pan.0))
-                .top(px(entry_y + pan.1))
-                .w(px(BP_ENTRY_W))
+                .left(ui_length(BP_ENTRY_X + pan.0))
+                .top(ui_length(entry_y + pan.1))
+                .w(ui_length(BP_ENTRY_W))
                 .rounded_lg()
                 .bg(rgb(p.surface))
                 .border_1()
@@ -1404,9 +1538,9 @@ impl QuakerApp {
             let mut node_card = div()
                 .id(("bp-node", idx))
                 .absolute()
-                .left(px(nx + pan.0))
-                .top(px(ny + pan.1))
-                .w(px(BP_NODE_W))
+                .left(ui_length(nx + pan.0))
+                .top(ui_length(ny + pan.1))
+                .w(ui_length(BP_NODE_W))
                 .rounded(ui_length(11.))
                 .bg(rgb(p.surface))
                 .border_1()
@@ -1727,20 +1861,21 @@ impl QuakerApp {
                                 .whitespace_nowrap()
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, e: &MouseDownEvent, _w, cx| {
+                                    cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                                         cx.stop_propagation();
                                         if this.stacks_ui.busy_stacks.contains(&sid_out) {
                                             this.set_warning("编排执行期间暂不可修改连线", cx);
                                             return;
                                         }
+                                        let s = bp_scale(window);
                                         let origin = this.stacks_ui.bp_canvas_origin;
                                         this.stacks_ui.bp_wire_draft = Some(BlueprintWireDraft {
                                             stack_id: sid_out.clone(),
                                             from_config_id: cid_out.clone(),
                                             cursor_world: point(
-                                                f32::from(e.position.x - origin.x)
+                                                f32::from(e.position.x - origin.x) / s
                                                     - this.stacks_ui.bp_pan.0,
-                                                f32::from(e.position.y - origin.y)
+                                                f32::from(e.position.y - origin.y) / s
                                                     - this.stacks_ui.bp_pan.1,
                                             ),
                                         });
@@ -1944,6 +2079,7 @@ impl QuakerApp {
             div().id("stack-node-modal-backdrop").absolute().inset_0(),
             self.window_inner_corners,
         )
+            .occlude()
             .track_focus(&modal.focus)
             .key_context("Modal")
             .on_action(
@@ -2570,5 +2706,51 @@ impl QuakerApp {
                 ),
         )
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_inline_env_preserves_semicolons_in_jdbc_urls_and_paths() {
+        let vars = vec![
+            StackEnvVar {
+                key: "SPRING_DATASOURCE_URL".into(),
+                value: "jdbc:mysql://127.0.0.1:3306/app?useSSL=false;serverTimezone=UTC".into(),
+                enabled: true,
+            },
+            StackEnvVar {
+                key: "API_PORT".into(),
+                value: "8081".into(),
+                enabled: true,
+            },
+        ];
+        let formatted = format_node_inline_env(&vars);
+        assert_eq!(
+            formatted,
+            r#"SPRING_DATASOURCE_URL="jdbc:mysql://127.0.0.1:3306/app?useSSL=false;serverTimezone=UTC"; API_PORT=8081"#
+        );
+        assert_eq!(parse_node_inline_env(&formatted), vars);
+
+        // Unquoted Windows-style semicolon path followed by another KEY=VALUE entry
+        let win_parsed =
+            parse_node_inline_env(r"EXTRA_PATH=C:\Tools\bin;D:\Sdk\bin; APP_MODE=staging");
+        assert_eq!(
+            win_parsed,
+            vec![
+                StackEnvVar {
+                    key: "EXTRA_PATH".into(),
+                    value: r"C:\Tools\bin;D:\Sdk\bin".into(),
+                    enabled: true,
+                },
+                StackEnvVar {
+                    key: "APP_MODE".into(),
+                    value: "staging".into(),
+                    enabled: true,
+                },
+            ]
+        );
     }
 }

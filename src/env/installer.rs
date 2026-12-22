@@ -101,6 +101,31 @@ pub struct InstallContext<'a> {
     pub on_progress: &'a mut dyn FnMut(InstallPhase, Option<u64>, Option<u64>, String),
 }
 
+fn is_allowed_redirect_host(host: &str, custom_host: Option<&str>) -> bool {
+    matches!(
+        host,
+        "api.adoptium.net"
+            | "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "dlcdn.apache.org"
+            | "archive.apache.org"
+            | "downloads.apache.org"
+            | "services.gradle.org"
+            | "downloads.gradle-dn.com"
+            | "nodejs.org"
+            | "static.rust-lang.org"
+            | "mirrors.tuna.tsinghua.edu.cn"
+            | "mirrors.aliyun.com"
+            | "maven.aliyun.com"
+            | "mirrors.cloud.tencent.com"
+            | "npmmirror.com"
+            | "cdn.npmmirror.com"
+            | "registry.npmmirror.com"
+            | "rsproxy.cn"
+    ) || custom_host == Some(host)
+}
+
 /// Build an HTTPS-only client with a strict host allowlist for redirects.
 pub fn build_http_client(custom_mirror_url: Option<&str>) -> Result<Client> {
     let custom_host = custom_mirror_url
@@ -113,27 +138,9 @@ pub fn build_http_client(custom_mirror_url: Option<&str>) -> Result<Client> {
         .connect_timeout(Duration::from_secs(15))
         .redirect(Policy::custom(move |attempt| {
             let host = attempt.url().host_str().map(str::to_ascii_lowercase);
-            let allowed_host = host.as_deref().is_some_and(|h| {
-                matches!(
-                    h,
-                    "api.adoptium.net"
-                        | "github.com"
-                        | "objects.githubusercontent.com"
-                        | "release-assets.githubusercontent.com"
-                        | "dlcdn.apache.org"
-                        | "archive.apache.org"
-                        | "downloads.apache.org"
-                        | "nodejs.org"
-                        | "static.rust-lang.org"
-                        | "mirrors.tuna.tsinghua.edu.cn"
-                        | "mirrors.aliyun.com"
-                        | "maven.aliyun.com"
-                        | "npmmirror.com"
-                        | "cdn.npmmirror.com"
-                        | "registry.npmmirror.com"
-                        | "rsproxy.cn"
-                ) || custom_host.as_deref() == Some(h)
-            });
+            let allowed_host = host
+                .as_deref()
+                .is_some_and(|h| is_allowed_redirect_host(h, custom_host.as_deref()));
             if attempt.previous().len() < 6
                 && attempt.url().scheme() == "https"
                 && attempt.url().port().is_none()
@@ -1400,5 +1407,17 @@ mod tests {
         )
         .unwrap();
         assert!(custom.url.starts_with("https://mirror.example.com/maven/"));
+    }
+
+    #[test]
+    fn redirect_allowlist_permits_gradle_cdn_and_blocks_untrusted_hosts() {
+        assert!(is_allowed_redirect_host("services.gradle.org", None));
+        assert!(is_allowed_redirect_host("downloads.gradle-dn.com", None));
+        assert!(is_allowed_redirect_host("mirrors.cloud.tencent.com", None));
+        assert!(is_allowed_redirect_host(
+            "corp-mirror.internal",
+            Some("corp-mirror.internal")
+        ));
+        assert!(!is_allowed_redirect_host("evil.example.org", None));
     }
 }

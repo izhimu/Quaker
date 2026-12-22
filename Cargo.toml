@@ -1,15 +1,18 @@
 [package]
 name = "quaker"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 rust-version = "1.89"
 description = "Quaker local polyglot service launcher and orchestration workbench"
+license = "MIT"
+repository = "https://github.com/izhimu/Quaker"
 publish = false
 
 [features]
 default = ["gui"]
 gui = [
     "dep:gpui",
+    "dep:gpui_platform",
     "dep:perch-ui",
     "dep:futures-lite",
     "dep:image",
@@ -27,9 +30,10 @@ command-group = "5"
 flate2 = "1"
 futures-lite = { version = "2", optional = true }
 globset = "0.4"
-gpui = { version = "=0.2.2", optional = true }
+gpui = { version = "=0.3.0", optional = true }
+gpui_platform = { version = "=0.3.0", optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
-perch-ui = { git = "https://github.com/izhimu/perch-ui", rev = "2287c3f387341510cac1a2f26f7af4a3440a6d66", optional = true }
+perch-ui = { git = "https://github.com/izhimu/perch-ui", rev = "3b93580448447bd609ca8dfc232efb07c4a7e50f", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
@@ -48,18 +52,18 @@ toml_edit = "0.22"
 uuid = { version = "1", features = ["v4"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
-[target.'cfg(unix)'.dependencies]
-# gpui 0.2.2 -> zed-async-tar -> xattr 0.2.3 requires libc::ENOATTR (removed in libc 0.2.190+)
-libc = ">=0.2.155, <=0.2.189"
-
 [target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"], optional = true }
 ksni = { version = "0.3.7", default-features = false, features = ["async-io"], optional = true }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = { version = "0.28", default-features = false, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
-gpui = { version = "=0.2.2", features = ["runtime_shaders"], optional = true }
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"], optional = true }
 objc = { version = "0.2", optional = true }
 plist = "1"
 

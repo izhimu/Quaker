@@ -15,7 +15,7 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, EventEmitter,
     FocusHandle, GlobalElementId, HighlightStyle, InspectorElementId, IntoElement, IsZero,
     KeyDownEvent, LayoutId, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
-    Pixels, Point, ScrollWheelEvent, SharedString, StyledText, TextLayout, UnderlineStyle,
+    Pixels, Point, ScrollEvent, SharedString, StyledText, TextLayout, UnderlineStyle,
     WeakEntity, Window, actions, combine_highlights, div, prelude::*, px, rgb,
 };
 use perch_ui::motion::{
@@ -727,7 +727,7 @@ impl LogConsole {
             self.resume_preference_requested.set(true);
         }
         if self.jump_to_latest_focus.is_focused(window) || !self.focus.is_focused(window) {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         cx.emit(LogFollowChanged);
         cx.notify();
@@ -759,9 +759,9 @@ impl LogConsole {
         self.view.text()
     }
 
-    pub(super) fn focus_selection(&self, window: &mut Window) {
+    pub(super) fn focus_selection(&self, window: &mut Window, cx: &mut App) {
         if !self.selection.is_empty() {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
     }
 
@@ -772,7 +772,7 @@ impl LogConsole {
 
     fn handle_scroll_wheel(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -809,7 +809,7 @@ impl LogConsole {
             if !self.scroll_runtime.borrow().machine.show_jump_to_latest
                 && self.jump_to_latest_focus.is_focused(window)
             {
-                window.focus(&self.focus);
+                window.focus(&self.focus, cx);
             }
             cx.emit(LogFollowChanged);
             cx.notify();
@@ -883,7 +883,7 @@ impl LogConsole {
         if !self.scroll_runtime.borrow().machine.show_jump_to_latest
             && self.jump_to_latest_focus.is_focused(window)
         {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         if changed {
             cx.emit(LogFollowChanged);
@@ -964,7 +964,7 @@ impl Render for LogConsole {
             .overflow_hidden()
             .bg(rgb(c.console_bg))
             .text_color(rgb(c.text))
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                 this.handle_scroll_wheel(event, window, cx)
             }))
             .cursor(if self.hovering_link && self.drag.is_none() {
@@ -987,7 +987,7 @@ impl Render for LogConsole {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     let index = this.hit(event.position).unwrap_or_else(|edge| edge);
-                    window.focus(&this.focus);
+                    window.focus(&this.focus, cx);
                     this.selection = index..index;
                     this.drag = Some(SelectionDrag {
                         anchor: index,

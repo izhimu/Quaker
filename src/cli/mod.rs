@@ -34,9 +34,14 @@ struct TopCli {
     has_gui: bool,
 
     /// Internal restart handoff flag waiting for the previous desktop process to exit
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[arg(long, hide = true)]
     after_update: bool,
+
+    /// Internal restart handoff flag waiting for the previous Windows process PID to exit
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    after_update_pid: Option<u32>,
 
     /// Install the Linux XDG application menu entry, icon theme files, and desktop shortcut
     #[cfg(target_os = "linux")]
@@ -106,9 +111,14 @@ pub fn run() -> Result<()> {
         return crate::platform::desktop_entry::install();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if cli.after_update {
         crate::update::wait_for_old_desktop()?;
+    }
+
+    #[cfg(windows)]
+    if let Some(pid) = cli.after_update_pid {
+        crate::update::wait_for_old_process_pid(pid);
     }
 
     if cli.daemon {
@@ -172,6 +182,8 @@ pub const HELP: &str = concat!(
     "  start <config-id>             Build (if needed) and start a launch config\n",
     "  stop <config-id> [run-id]     Stop a running instance\n",
     "  restart <config-id> [run-id]  Stop any active instance, rebuild, and start again\n",
+    "  watch [config-id] [on|off]    Query or toggle zero-downtime source watch auto-reload\n",
+    "  hotswap <config-id>           Compile and hot-swap modified JVM bytecode in-place\n",
     "  runs <config-id>              List run history for a launch config\n",
     "  logs <run-id> [--stream S]    Read logs (stream: stdout | stderr | build)\n",
     "  delete-run <config-id> <run-id>\n",
@@ -388,8 +400,8 @@ pub fn dispatch(args: &[OsString]) -> Option<Result<()>> {
     let command = args.first()?.to_str()?;
     match command {
         "resolve-path" | "group-projects" | "groups" | "projects" | "list" | "dashboard"
-        | "status" | "start" | "stop" | "restart" | "runs" | "logs" | "delete-run"
-        | "log-retention" | "set-log-retention" | "cleanup-logs" | "import"
+        | "status" | "start" | "stop" | "restart" | "watch" | "hotswap" | "runs" | "logs"
+        | "delete-run" | "log-retention" | "set-log-retention" | "cleanup-logs" | "import"
         | "delete-project" | "scan-group" | "create-group" | "add-to-group"
         | "remove-from-group" | "stacks" | "stack" | "create-stack" | "delete-stack"
         | "export-stack" | "import-stack"
@@ -616,6 +628,24 @@ fn run_ipc_command(command: &str, args: &[OsString]) -> Result<()> {
             lookup("stop", &json!({"config_id": config_id, "run_id": run_id}))?;
             lookup("start", &json!({"config_id": config_id}))?
         }
+        ("watch", []) => lookup("reload_status", &json!({}))?,
+        ("watch", [config_id]) => lookup(
+            "reload_status",
+            &json!({"config_id": utf8_arg(config_id, "config_id")?}),
+        )?,
+        ("watch", [config_id, state]) => {
+            let config_id = utf8_arg(config_id, "config_id")?;
+            let enabled = match state.to_str() {
+                Some("on" | "true" | "1") => true,
+                Some("off" | "false" | "0") => false,
+                _ => bail!("INVALID: watch 开关状态仅支持 on 或 off"),
+            };
+            lookup("set_watch", &json!({"config_id": config_id, "enabled": enabled}))?
+        }
+        ("hotswap", [config_id]) => lookup(
+            "hotswap",
+            &json!({"config_id": utf8_arg(config_id, "config_id")?}),
+        )?,
         ("runs", [config_id]) => {
             lookup("runs", &json!({"config_id": utf8_arg(config_id, "config_id")?}))?
         }
@@ -880,7 +910,7 @@ fn run_ipc_command(command: &str, args: &[OsString]) -> Result<()> {
 
 fn timeout_for(method: &str) -> Duration {
     match method {
-        "start" | "start_stack" | "restart_stack" => Duration::from_secs(300),
+        "start" | "start_stack" | "restart_stack" | "hotswap" => Duration::from_secs(300),
         "stop" | "stop_stack" | "import" | "scan_group" | "env_check" | "env_uninstall" => {
             Duration::from_secs(30)
         }

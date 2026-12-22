@@ -1443,6 +1443,176 @@ QUAKER_APP_ENV = "from module"
         self.assertFalse(bad_bp["ok"])
         self.assertEqual(bad_bp["error"]["code"], "INVALID")
 
+    @unittest.skipUnless(os.getenv("QUAKER_TEST_SYSTEMD") == "1", "requires systemd user manager")
+    def test_source_watch_zero_downtime_reload_and_hmr_telemetry(self):
+        # 1. Cargo zero-downtime watch reload ("build before swap / 编译失败不断服")
+        (self.project / "src/main.rs").write_text(
+            'fn main() { println!("WATCH_V1"); std::thread::sleep(std::time::Duration::from_secs(90)); }\n'
+        )
+        cfg, = self.call("import", path=str(self.project))
+        state = self.call("set_watch", config_id=cfg["id"], enabled=True)
+        self.assertTrue(state["watch_enabled"])
+        self.assertTrue(state["capability"]["supports_watch"])
+
+        run1 = self.call("start", config_id=cfg["id"])
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", f"quaker-{run1['id']}.service"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(80):
+            if "WATCH_V1" in self.call("logs", run_id=run1["id"], stream="stdout")["text"]:
+                break
+            time.sleep(0.05)
+        self.assertIn("WATCH_V1", self.call("logs", run_id=run1["id"], stream="stdout")["text"])
+
+        # Let watcher capture baseline for run1
+        time.sleep(0.65)
+
+        # Introduce a compile error -> watch_phase transitions to "build_failed", AND run1 stays running!
+        (self.project / "src/main.rs").write_text("fn main() { broken_syntax_here!!! }\n")
+        for _ in range(120):
+            st = self.call("reload_status", config_id=cfg["id"])
+            if st["watch_phase"] == "build_failed":
+                break
+            time.sleep(0.1)
+        self.assertEqual(st["watch_phase"], "build_failed", st)
+        self.assertEqual(st["last_changed_file"], "src/main.rs")
+        live_cfg = self.call("list")[0]
+        self.assertEqual(live_cfg["current_run"]["id"], run1["id"])
+        self.assertEqual(live_cfg["current_run"]["status"], "running")
+
+        # Fix the source -> watcher builds v2 in staging and atomically swaps to run2!
+        (self.project / "src/main.rs").write_text(
+            'fn main() { println!("WATCH_V2_RELOADED"); std::thread::sleep(std::time::Duration::from_secs(90)); }\n'
+        )
+        run2_id = None
+        for _ in range(160):
+            cur = self.call("list")[0]["current_run"]
+            if cur and cur["id"] != run1["id"] and cur["status"] == "running":
+                run2_id = cur["id"]
+                break
+            time.sleep(0.1)
+        self.assertIsNotNone(run2_id)
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", f"quaker-{run2_id}.service"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(80):
+            if "WATCH_V2_RELOADED" in self.call("logs", run_id=run2_id, stream="stdout")["text"]:
+                break
+            time.sleep(0.05)
+        self.assertIn("WATCH_V2_RELOADED", self.call("logs", run_id=run2_id, stream="stdout")["text"])
+        reloaded_st = self.call("reload_status", config_id=cfg["id"])
+        self.assertEqual(reloaded_st["watch_phase"], "reloaded")
+        self.assertGreaterEqual(reloaded_st["reload_count"], 1)
+        self.call("stop", config_id=cfg["id"], run_id=run2_id)
+
+        # 2. Vite Vue frontend native HMR capability & live HMR stdout telemetry
+        vite_dir = self.root / "vite-vue-hmr"
+        vite_dir.mkdir()
+        (vite_dir / "node_modules").mkdir()
+        (vite_dir / "sim.js").write_text(
+            'console.log("10:20:01 [vite] hmr update /src/App.vue");\n'
+            'console.log("10:20:03 [vite] hmr update /src/views/Home.vue");\n'
+            'setInterval(() => {}, 1000);\n'
+        )
+        (vite_dir / "package.json").write_text(json.dumps({
+            "name": "vue-console",
+            "scripts": {"dev": "node sim.js && vite"},
+            "dependencies": {"vue": "^3.5.0"},
+            "devDependencies": {"vite": "^6.0.0"},
+        }))
+        vcfg, = self.call("import", path=str(vite_dir))
+        # Enabling Quaker process-restart watch on a native-HMR target is rejected cleanly
+        reject = self.rpc("set_watch", config_id=vcfg["id"], enabled=True)
+        self.assertEqual(reject["error"]["code"], "INVALID")
+        if shutil.which("node"):
+            vrun = self.call("start", config_id=vcfg["id"])
+            self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", f"quaker-{vrun['id']}.service"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for _ in range(60):
+                snap = self.call("workspace_snapshot")
+                vst = snap["reload_states"][vcfg["id"]]
+                if vst["hmr_update_count"] >= 2:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(vst["capability"]["label"], "Vue HMR (Vite)")
+            self.assertEqual(vst["hmr_update_count"], 2)
+            self.assertIn("/src/views/Home.vue", vst["hmr_last_event"])
+            self.call("stop", config_id=vcfg["id"], run_id=vrun["id"])
+
+    @unittest.skipUnless(
+        os.getenv("QUAKER_TEST_SYSTEMD") == "1" and shutil.which("mvn"),
+        "requires Maven, JDK and systemd user manager",
+    )
+    def test_maven_live_jvm_hotswap_via_ipc(self):
+        app = self.root / "hotswap-maven-app"
+        src = app / "src/main/java/demo"
+        src.mkdir(parents=True)
+        (app / "pom.xml").write_text("""<project><modelVersion>4.0.0</modelVersion>
+            <groupId>quaker.test</groupId><artifactId>hotswap-demo</artifactId><version>1.0</version>
+            <properties>
+                <maven.compiler.source>17</maven.compiler.source>
+                <maven.compiler.target>17</maven.compiler.target>
+                <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+                <start-class>demo.Main</start-class>
+            </properties></project>""")
+        (src / "Greeter.java").write_text(
+            'package demo;\npublic class Greeter { public static String text() { return "HS_BEFORE"; } }\n'
+        )
+        (src / "Main.java").write_text("""package demo;
+public class Main {
+    public static void main(String[] args) throws Exception {
+        while (true) {
+            System.out.println("TICK:" + Greeter.text());
+            System.out.flush();
+            Thread.sleep(150);
+        }
+    }
+}
+""")
+        cfg, = self.call("import", path=str(app))
+        run = self.call("start", config_id=cfg["id"])
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", f"quaker-{run['id']}.service"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(100):
+            if "TICK:HS_BEFORE" in self.call("logs", run_id=run["id"], stream="stdout")["text"]:
+                break
+            time.sleep(0.05)
+        self.assertIn("TICK:HS_BEFORE", self.call("logs", run_id=run["id"], stream="stdout")["text"])
+        dash_before = self.call("runtime_dashboard")
+        inst_before = next(i for i in dash_before["instances"] if i["config_id"] == cfg["id"])
+        pid_before = inst_before["pid"]
+        self.assertIsNotNone(pid_before)
+
+        # Modify method body and trigger IPC `hotswap`
+        time.sleep(1.1)  # Ensure source file mtime advances for javac incremental check
+        (src / "Greeter.java").write_text(
+            'package demo;\npublic class Greeter { public static String text() { return "HS_AFTER_LIVE"; } }\n'
+        )
+        report = self.call("hotswap", config_id=cfg["id"])
+        self.assertEqual(report["mode"], "redefined", report)
+        self.assertEqual(report["pid"], pid_before)
+        self.assertIn("demo.Greeter", report["updated_classes"])
+
+        for _ in range(60):
+            if "TICK:HS_AFTER_LIVE" in self.call("logs", run_id=run["id"], stream="stdout")["text"]:
+                break
+            time.sleep(0.05)
+        self.assertIn("TICK:HS_AFTER_LIVE", self.call("logs", run_id=run["id"], stream="stdout")["text"])
+
+        # PID and run_id remain identical (zero restart!)
+        dash_after = self.call("runtime_dashboard")
+        inst_after = next(i for i in dash_after["instances"] if i["config_id"] == cfg["id"])
+        self.assertEqual(inst_after["pid"], pid_before)
+        self.assertEqual(inst_after["run_id"], run["id"])
+
+        # Structural change (adding a new method) returns HOTSWAP_STRUCTURAL_CHANGE while keeping JVM alive
+        time.sleep(1.1)
+        (src / "Greeter.java").write_text(
+            'package demo;\npublic class Greeter { public static String text() { return "V3"; } public static int added() { return 1; } }\n'
+        )
+        struct_err = self.rpc("hotswap", config_id=cfg["id"])
+        self.assertFalse(struct_err["ok"])
+        self.assertEqual(struct_err["error"]["code"], "HOTSWAP_STRUCTURAL_CHANGE")
+        self.assertEqual(self.call("stop", config_id=cfg["id"], run_id=run["id"])["status"], "exited")
+
 
 if __name__ == "__main__":
     unittest.main()

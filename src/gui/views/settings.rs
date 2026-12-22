@@ -5,16 +5,16 @@ pub(super) use font_picker::TerminalFontPicker;
 
 use std::{ops::RangeInclusive, path::PathBuf, process::Command, rc::Rc, time::Duration};
 
-use gpui::{
-    Context, Entity, Focusable, KeyDownEvent, SharedString, Subscription, Task, TextSystem, Window,
-    div, font, prelude::*, px, relative, rgb,
-};
 use crate::{
     ArgumentKind,
     cli::{
         Check, SKILL, SkillInstallAction, SkillInstallState, SkillStatusReport,
         install_skill as install_quaker_skill, skill_install_path, skill_status,
     },
+};
+use gpui::{
+    Context, Entity, Focusable, KeyDownEvent, SharedString, Subscription, Task, TextSystem, Window,
+    div, font, prelude::*, px, relative, rgb,
 };
 
 use super::{
@@ -479,7 +479,11 @@ impl QuakerApp {
         self.save_preferences(cx);
     }
 
-    fn render_theme_preferences(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_theme_preferences(
+        &self,
+        layout: crate::gui::shell::Viewport,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let c = palette();
         let active_theme = self.appearance.theme;
         let active_def = theme_definition(active_theme);
@@ -513,13 +517,14 @@ impl QuakerApp {
         );
 
         let mut grid = div().flex().flex_col().gap_2p5();
-        for pair in filtered.chunks(2) {
+        let cols = layout.theme_columns();
+        for pair in filtered.chunks(cols) {
             let mut row = div().flex().gap_2p5();
             for theme in pair {
                 let selected = theme.id == active_theme;
                 row = row.child(self.render_theme_option_card(theme, selected, cx));
             }
-            if pair.len() == 1 {
+            for _ in 0..crate::gui::shell::empty_slots(cols, pair.len()) {
                 row = row.child(div().flex_1().min_w_0());
             }
             grid = grid.child(row);
@@ -1087,7 +1092,7 @@ impl QuakerApp {
         }));
     }
 
-    fn check_for_update(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn check_for_update(&mut self, cx: &mut Context<Self>) {
         self.start_update_check(false, cx);
     }
 
@@ -1238,34 +1243,27 @@ impl QuakerApp {
         }
 
         let card = match (snapshot, phase) {
-            (None, _) => card
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(c.muted))
-                        .child("正在检测当前安装方式…"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(spinning_secondary_button(
-                            "settings-check-update",
-                            "icons/refresh.svg",
-                            "检查更新".into(),
-                            false,
-                            false,
-                            |_, _, _| {},
-                        ))
-                        .child(secondary_button(
-                            "settings-open-releases",
-                            None,
-                            "查看 GitHub 发行版".into(),
-                            true,
-                            |_, _, cx| cx.open_url(update::RELEASES_PAGE),
-                        )),
-                ),
+            (None, _) => card.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(spinning_secondary_button(
+                        "settings-check-update",
+                        "icons/refresh.svg",
+                        "检查更新".into(),
+                        false,
+                        false,
+                        |_, _, _| {},
+                    ))
+                    .child(secondary_button(
+                        "settings-open-releases",
+                        None,
+                        "查看 GitHub 发行版".into(),
+                        true,
+                        |_, _, cx| cx.open_url(update::RELEASES_PAGE),
+                    )),
+            ),
             (Some(snap), Some(phase)) => {
                 let cancelling = snap.message.as_deref() == Some("正在取消下载。");
                 let card = match phase {
@@ -1529,7 +1527,11 @@ impl QuakerApp {
             .child(auto_card)
     }
 
-    pub(super) fn render_settings_appearance(&self, cx: &mut Context<Self>) -> gpui::Div {
+    pub(super) fn render_settings_appearance(
+        &self,
+        layout: crate::gui::shell::Viewport,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let c = palette();
         let forced_motion = env_reduce_motion();
         let collapsed_groups = self.collapsed_groups.len();
@@ -1553,14 +1555,14 @@ impl QuakerApp {
                 "管理界面主题、缩放、字体、窗口行为与界面动效。",
                 None,
             ))
-            .child(self.render_theme_preferences(cx))
+            .child(self.render_theme_preferences(layout, cx))
             .child(self.render_display_preferences(cx))
             .child(
                 settings_card("窗口行为")
                     .child(settings_toggle_row(
                         "toggle-confirm-on-close",
                         "关闭窗口时弹出确认提醒",
-                        "点击窗口关闭按钮时询问操作；在关闭弹窗中勾选「不再提醒」后可在此重新开启。",
+                        "点击窗口关闭按钮时询问操作；在关闭弹窗中勾选「记住我的选择」后可在此重新开启。",
                         !self.skip_close_prompt,
                         true,
                         cx.listener(|this, _, _, cx| {
@@ -1595,7 +1597,7 @@ impl QuakerApp {
                                             .text_xs()
                                             .text_color(rgb(c.muted))
                                             .child(if self.skip_close_prompt {
-                                                "已设置不再提醒：点击关闭按钮时将直接执行此动作。"
+                                                "已记住选择：点击关闭按钮时将直接执行此动作。"
                                             } else {
                                                 "关闭确认弹窗中默认高亮的操作按钮。"
                                             }),
@@ -1608,11 +1610,7 @@ impl QuakerApp {
                                 vec![
                                     segmented_tab(
                                         "settings-close-action-tray",
-                                        if cfg!(target_os = "linux") {
-                                            "收起到托盘"
-                                        } else {
-                                            "最小化窗口"
-                                        },
+                                        "收起到托盘",
                                         self.prefer_tray,
                                         true,
                                         26.,
@@ -2099,6 +2097,10 @@ impl QuakerApp {
                                                         "当前类型没有应用参数。"
                                                     } else if is_jvm {
                                                         "暂无额外的 JVM 参数。"
+                                                    } else if self.settings_argument_kind
+                                                        == ArgumentKind::Env
+                                                    {
+                                                        "暂无类型默认环境变量。"
                                                     } else {
                                                         "暂无类型默认应用参数。"
                                                     }),
@@ -2212,10 +2214,10 @@ impl QuakerApp {
     pub(super) fn render_settings_args_source(&self) -> gpui::Div {
         let c = palette();
         let is_jvm = self.settings_argument_kind == ArgumentKind::Jvm;
-        let label = if is_jvm {
-            "当前选中入口的额外 JVM 参数"
-        } else {
-            "当前选中入口的应用参数"
+        let label = match self.settings_argument_kind {
+            ArgumentKind::Jvm => "当前选中入口的额外 JVM 参数",
+            ArgumentKind::Env => "当前选中入口的环境变量",
+            ArgumentKind::App => "当前选中入口的应用参数",
         };
         let Some(config) = self.selected_config() else {
             return settings_card(label).child(settings_detail(
@@ -2332,8 +2334,7 @@ impl QuakerApp {
                         this.log_retention_stats = Some(stats);
                     }
                     Err(error) => {
-                        this.settings_feedback =
-                            Some((NotificationKind::Error, error.message));
+                        this.settings_feedback = Some((NotificationKind::Error, error.message));
                     }
                 }
                 cx.notify();
@@ -2370,8 +2371,7 @@ impl QuakerApp {
                             Some((NotificationKind::Info, "日志保留策略已保存".into()));
                     }
                     Err(error) => {
-                        this.settings_feedback =
-                            Some((NotificationKind::Error, error.message));
+                        this.settings_feedback = Some((NotificationKind::Error, error.message));
                     }
                 }
                 cx.notify();
@@ -2413,8 +2413,7 @@ impl QuakerApp {
                         this.refresh_quiet(cx);
                     }
                     Err(error) => {
-                        this.settings_feedback =
-                            Some((NotificationKind::Error, error.message));
+                        this.settings_feedback = Some((NotificationKind::Error, error.message));
                     }
                 }
                 cx.notify();
@@ -2428,8 +2427,13 @@ impl QuakerApp {
         let stats = self.log_retention_stats.as_ref();
         let policy = stats.map(|s| s.policy.clone()).unwrap_or_default();
         let busy = self.log_retention_busy;
-        let age_options: &[(u32, &'static str)] =
-            &[(3, "3 天"), (7, "7 天"), (14, "14 天"), (30, "30 天"), (0, "不限")];
+        let age_options: &[(u32, &'static str)] = &[
+            (3, "3 天"),
+            (7, "7 天"),
+            (14, "14 天"),
+            (30, "30 天"),
+            (0, "不限"),
+        ];
         let size_options: &[(u64, &'static str)] = &[
             (256, "256 MB"),
             (512, "512 MB"),
@@ -2710,7 +2714,7 @@ impl QuakerApp {
             .ok()
             .and_then(|path| path.to_str())
             .map(str::to_owned);
-        const _: () = assert!(crate::mcp::TOOL_COUNT == 20);
+        const _: () = assert!(crate::mcp::TOOL_COUNT == 22);
         let executable_display = match &executable {
             Ok(path) => path.display().to_string(),
             Err(error) => format!("无法定位：{error}"),
@@ -3002,7 +3006,7 @@ impl QuakerApp {
             .child(
                 settings_card("原生 MCP 服务（quaker stdio）")
                     .child(settings_detail(
-                        "内置标准 Stdio MCP 服务端（亦兼容 quaker mcp --stdio），暴露 20 个结构化工具（11 个只读查询 + 9 个受控变更，分离标注 readOnlyHint），可直接接入 Claude Code、Cursor、Gemini CLI、Zed 等 MCP 客户端。",
+                        "内置标准 Stdio MCP 服务端（亦兼容 quaker mcp --stdio），暴露 22 个结构化工具（11 个只读查询 + 11 个受控变更，覆盖源码监听热重载、JVM 字节码 HotSwap 与 DAG 服务编排，分离标注 readOnlyHint），可直接接入 Claude Code、Cursor、Gemini CLI、Zed 等 MCP 客户端。",
                     ))
                     .child(
                         div()
@@ -3333,11 +3337,12 @@ fn render_theme_preview(p: &ThemePalette) -> gpui::Div {
         .bg(rgb(p.background))
         .flex()
         .child(
-            // Full-height Waldo-suite left sidebar
+            // Full-height Waldo-suite left sidebar (7px inner left corner guard inside 8px outer card)
             div()
                 .w(ui_length(20.))
                 .h_full()
                 .p_1()
+                .rounded_l(ui_length(7.))
                 .bg(rgb(p.panel))
                 .border_r_1()
                 .border_color(rgb(p.border_subtle))

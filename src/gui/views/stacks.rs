@@ -3,13 +3,13 @@ use std::{
     rc::Rc,
 };
 
-use gpui::{
-    Context, Entity, FocusHandle, Hsla, MouseButton, Pixels, Point, SharedString, Subscription,
-    Window, div, hsla, point, prelude::*, px, rgb, rgba,
-};
 use crate::{
     OrchestrationSnapshot, ReadinessProbe, Stack, StackActionReport, StackEnvVar, StackItemInput,
     compute_layers, resolve_env_interpolation,
+};
+use gpui::{
+    Context, Entity, FocusHandle, Hsla, MouseButton, Pixels, Point, SharedString, Subscription,
+    Window, div, hsla, point, prelude::*, px, rgb, rgba,
 };
 
 use super::{
@@ -17,13 +17,6 @@ use super::{
     stacks_blueprint::{
         BlueprintDragState, BlueprintPanState, BlueprintWireDraft, StackExportModal,
         StackImportModal, StackNodeConfigModal, StackViewTab, stack_to_item_inputs,
-    },
-};
-use perch_ui::{
-    InputChanged, TextInput,
-    motion::{
-        DURATION_FAST, DURATION_STANDARD, animated_collapse, animated_colors, animated_enter,
-        animated_presence, ease_out_cubic, lerp_px, pulse_dot, rotating_chevron,
     },
 };
 use crate::gui::{
@@ -36,6 +29,13 @@ use crate::gui::{
     theme::{
         is_active_status, palette, project_color, project_initials, status_indicator_color,
         status_label, ui_length, with_opacity,
+    },
+};
+use perch_ui::{
+    InputChanged, TextInput,
+    motion::{
+        DURATION_FAST, DURATION_STANDARD, animated_collapse, animated_colors, animated_enter,
+        animated_presence, ease_out_cubic, lerp_px, pulse_dot, rotating_chevron,
     },
 };
 
@@ -167,7 +167,11 @@ fn config_env_value<'a>(env_entries: &'a [String], key: &str) -> Option<&'a str>
     })
 }
 
-fn summarize_stack_report(stack_name: &str, report: &StackActionReport, verb: &str) -> (bool, String) {
+fn summarize_stack_report(
+    stack_name: &str,
+    report: &StackActionReport,
+    verb: &str,
+) -> (bool, String) {
     let mut succeeded = 0usize;
     let mut already = 0usize;
     let mut skipped = 0usize;
@@ -195,7 +199,10 @@ fn summarize_stack_report(stack_name: &str, report: &StackActionReport, verb: &s
             format!("编排组「{stack_name}」{verb}：成功 {succeeded} 个，失败 {failed} 个{detail}"),
         )
     } else if already > 0 && succeeded == 0 {
-        (false, format!("编排组「{stack_name}」无状态变化（{already} 个已处于目标状态）"))
+        (
+            false,
+            format!("编排组「{stack_name}」无状态变化（{already} 个已处于目标状态）"),
+        )
     } else if already > 0 || skipped > 0 {
         (
             false,
@@ -205,7 +212,10 @@ fn summarize_stack_report(stack_name: &str, report: &StackActionReport, verb: &s
             ),
         )
     } else {
-        (false, format!("编排组「{stack_name}」已{verb} {succeeded} 个项目"))
+        (
+            false,
+            format!("编排组「{stack_name}」已{verb} {succeeded} 个项目"),
+        )
     }
 }
 
@@ -303,8 +313,7 @@ impl QuakerApp {
             .as_deref()
             .is_some_and(|id| !valid_ids.contains(id))
         {
-            self.stacks_ui.selected_stack_id =
-                self.stacks_ui.stacks.first().map(|s| s.id.clone());
+            self.stacks_ui.selected_stack_id = self.stacks_ui.stacks.first().map(|s| s.id.clone());
         }
         if self
             .stacks_ui
@@ -315,8 +324,7 @@ impl QuakerApp {
             self.stacks_ui.active_stack_context_id = None;
         }
         if self.sidebar_tab == SidebarTab::Stacks && self.stacks_ui.selected_stack_id.is_none() {
-            self.stacks_ui.selected_stack_id =
-                self.stacks_ui.stacks.first().map(|s| s.id.clone());
+            self.stacks_ui.selected_stack_id = self.stacks_ui.stacks.first().map(|s| s.id.clone());
         }
         let ids_to_refresh: Vec<String> = self
             .stacks_ui
@@ -484,7 +492,10 @@ impl QuakerApp {
                 }
             }
         }
-        self.set_notice(format!("已从剪贴板解析并合入 {count} 项环境变量，请点击「保存」生效"), cx);
+        self.set_notice(
+            format!("已从剪贴板解析并合入 {count} 项环境变量，请点击「保存」生效"),
+            cx,
+        );
         cx.notify();
     }
 
@@ -515,9 +526,9 @@ impl QuakerApp {
         self.start_orchestration_polling(stack_id.clone(), cx);
         cx.notify();
         let sid = stack_id.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { client.update_stack(sid, None, None, None, Some(env), None, None) });
+        let task = cx.background_executor().spawn(async move {
+            client.update_stack(sid, None, None, None, Some(env), None, None)
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -562,9 +573,9 @@ impl QuakerApp {
         self.start_orchestration_polling(stack_id.clone(), cx);
         cx.notify();
         let sid = stack_id.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { client.update_stack(sid, None, None, Some(items), None, None, None) });
+        let task = cx.background_executor().spawn(async move {
+            client.update_stack(sid, None, None, Some(items), None, None, None)
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -662,10 +673,7 @@ impl QuakerApp {
             .as_deref()
             .and_then(|id| self.stacks_ui.stacks.iter().find(|s| s.id == id))
             .cloned();
-        let name_val = existing
-            .as_ref()
-            .map(|s| s.name.as_str())
-            .unwrap_or("");
+        let name_val = existing.as_ref().map(|s| s.name.as_str()).unwrap_or("");
         let desc_val = existing
             .as_ref()
             .map(|s| s.description.as_str())
@@ -675,7 +683,13 @@ impl QuakerApp {
             .map(|s| {
                 s.items
                     .iter()
-                    .map(|item| (item.project_id.clone(), item.config_id.clone(), item.enabled))
+                    .map(|item| {
+                        (
+                            item.project_id.clone(),
+                            item.config_id.clone(),
+                            item.enabled,
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -684,7 +698,7 @@ impl QuakerApp {
             cx.new(|cx| TextInput::new(cx, desc_val, "可选备注，例如：网关 + 后端 + 管理台"));
         let focus = cx.focus_handle();
         let previous_focus = window.focused(cx);
-        window.focus(&focus);
+        window.focus(&focus, cx);
         self.stacks_ui.editor_modal = Some(StackEditorModal {
             editing_stack_id,
             name_input,
@@ -707,7 +721,10 @@ impl QuakerApp {
             && let Some(modal) = self.stacks_ui.editor_modal.take()
         {
             if self.close_prompt.is_none() {
-                window.focus(modal.previous_focus.as_ref().unwrap_or(&self.tree_focus));
+                window.focus(
+                    modal.previous_focus.as_ref().unwrap_or(&self.tree_focus),
+                    cx,
+                );
             }
             cx.notify();
         }
@@ -800,11 +817,8 @@ impl QuakerApp {
                         this.stacks_ui.active_stack_context_id = None;
                         this.selected_config_id = None;
                         this.selected_project_id = None;
-                        if let Some(slot) = this
-                            .stacks_ui
-                            .stacks
-                            .iter_mut()
-                            .find(|s| s.id == saved.id)
+                        if let Some(slot) =
+                            this.stacks_ui.stacks.iter_mut().find(|s| s.id == saved.id)
                         {
                             *slot = saved.clone();
                         } else {
@@ -856,7 +870,7 @@ impl QuakerApp {
         self.close_overlays();
         let focus = cx.focus_handle();
         let previous_focus = window.focused(cx);
-        window.focus(&focus);
+        window.focus(&focus, cx);
         self.stacks_ui.delete_modal = Some(StackDeleteModal {
             stack_id,
             stack_name,
@@ -877,7 +891,10 @@ impl QuakerApp {
             && let Some(modal) = self.stacks_ui.delete_modal.take()
         {
             if self.close_prompt.is_none() {
-                window.focus(modal.previous_focus.as_ref().unwrap_or(&self.tree_focus));
+                window.focus(
+                    modal.previous_focus.as_ref().unwrap_or(&self.tree_focus),
+                    cx,
+                );
             }
             cx.notify();
         }
@@ -1011,16 +1028,21 @@ impl QuakerApp {
                         ),
                 )
             })
-            .when(!self.stacks_ui.stacks.is_empty() && filtered.is_empty(), |container| {
-                container.child(empty_state(
-                    "icons/search.svg",
-                    "无匹配编排组",
-                    "尝试更改搜索词，或清空过滤条件。",
-                ))
-            })
-            .children(filtered.into_iter().map(|stack| {
-                self.render_stack_sidebar_node(stack, query, cx)
-            }))
+            .when(
+                !self.stacks_ui.stacks.is_empty() && filtered.is_empty(),
+                |container| {
+                    container.child(empty_state(
+                        "icons/search.svg",
+                        "无匹配编排组",
+                        "尝试更改搜索词，或清空过滤条件。",
+                    ))
+                },
+            )
+            .children(
+                filtered
+                    .into_iter()
+                    .map(|stack| self.render_stack_sidebar_node(stack, query, cx)),
+            )
     }
 
     fn render_stack_sidebar_node(
@@ -1035,9 +1057,9 @@ impl QuakerApp {
             && !self.has_active_sidebar_filter(query);
         let selected = self.stacks_ui.selected_stack_id.as_deref() == Some(stack.id.as_str())
             && self.selected_config_id.is_none();
-        let has_selected_child =
-            self.stacks_ui.active_stack_context_id.as_deref() == Some(stack.id.as_str())
-                && self.selected_config_id.is_some();
+        let has_selected_child = self.stacks_ui.active_stack_context_id.as_deref()
+            == Some(stack.id.as_str())
+            && self.selected_config_id.is_some();
         let enabled_count = stack.items.iter().filter(|i| i.enabled).count();
         let active_count = self.stack_active_count(stack);
         let env_count = stack
@@ -1300,7 +1322,11 @@ impl QuakerApp {
             ))
     }
 
-    pub(super) fn render_stack_overview(&self, cx: &mut Context<Self>) -> gpui::Div {
+    pub(super) fn render_stack_overview(
+        &self,
+        detail_width: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let c = palette();
         let Some(stack) = self
             .stacks_ui
@@ -1368,7 +1394,11 @@ impl QuakerApp {
         } else {
             layers.values().copied().max().unwrap_or(0) + 1
         };
-        let orch_snap = self.stacks_ui.orchestration_snapshots.get(&stack_id).cloned();
+        let orch_snap = self
+            .stacks_ui
+            .orchestration_snapshots
+            .get(&stack_id)
+            .cloned();
 
         let sid_edit = stack_id.clone();
         let sid_delete = stack_id.clone();
@@ -1489,7 +1519,7 @@ impl QuakerApp {
                                     .child(
                                         div()
                                             .h_full()
-                                            .w(px(140.0 * pct))
+                                            .w(ui_length(140.0 * pct))
                                             .bg(rgb(accent_hex)),
                                     ),
                             )
@@ -1641,6 +1671,7 @@ impl QuakerApp {
             }
         }
         let resolved_env_map = resolve_env_interpolation(&raw_env_map);
+        let split = crate::gui::shell::split_env(detail_width, !resolved_env_map.is_empty());
 
         let body_content = match view_tab {
             StackViewTab::Blueprint => {
@@ -1686,10 +1717,12 @@ impl QuakerApp {
                 .overflow_y_scroll()
                 .p_4()
                 .flex()
-                .flex_col()
+                .when(!split, |d| d.flex_col())
+                .when(split, |d| d.items_start())
                 .gap_4()
                 .child(
                     div()
+                        .when(split, |d| d.flex_1().min_w_0())
                         .rounded_lg()
                         .border_1()
                         .border_color(rgb(c.border))
@@ -1776,6 +1809,7 @@ impl QuakerApp {
                 .when(!resolved_env_map.is_empty(), |col| {
                     col.child(
                         div()
+                            .when(split, |d| d.w(gpui::relative(0.38)).flex_none().min_w_0())
                             .rounded_lg()
                             .border_1()
                             .border_color(rgb(c.border))
@@ -1830,14 +1864,38 @@ impl QuakerApp {
                 .into_any_element(),
         };
 
-        let custom_desc = (!stack.description.trim().is_empty()).then(|| stack.description.clone());
         let stack_live = active_count > 0 || busy;
         let glow_time = stack_live.then(|| self.last_glow_time.get()).flatten();
+        let (eyebrow_color, eyebrow_live) = if busy {
+            (c.warning, true)
+        } else if active_count > 0 {
+            (c.success_bright, true)
+        } else {
+            (c.muted, false)
+        };
+        let eyebrow_text = if busy {
+            format!("正在按拓扑层级编排运行 · {active_count}/{enabled_count} 项服务已就绪")
+        } else if active_count > 0 {
+            format!("{active_count}/{enabled_count} 项服务运行中 · 共 {max_layers} 拓扑层级")
+        } else {
+            format!("共 {enabled_count} 项启用服务待启动 · {max_layers} 拓扑层级")
+        };
+        let p = perch_ui::theme::palette();
+        let hero_metrics: [(SharedString, SharedString); 4] = [
+            (
+                format!("{active_count}/{enabled_count}").into(),
+                "已就绪服务".into(),
+            ),
+            (stack.items.len().to_string().into(), "编排成员".into()),
+            (max_layers.to_string().into(), "拓扑层级".into()),
+            (
+                resolved_env_map.len().to_string().into(),
+                "共享环境变量".into(),
+            ),
+        ];
         let body_slot = Rc::new(std::cell::RefCell::new(Some(body_content)));
-        let subview_enter_id = SharedString::from(format!(
-            "stack-subview-{}-{:?}",
-            stack_id, view_tab
-        ));
+        let subview_enter_id =
+            SharedString::from(format!("stack-subview-{}-{:?}", stack_id, view_tab));
 
         div()
             .flex_1()
@@ -1853,210 +1911,170 @@ impl QuakerApp {
                     glow_time,
                     stack_live,
                     div()
-                        .px_4()
-                        .py_3()
+                        .w_full()
+                        .p(ui_length(22.))
                         .flex()
                         .flex_col()
-                        .gap_2p5()
+                        .gap(ui_length(18.))
                         .child(
                             div()
                                 .w_full()
                                 .flex()
                                 .flex_wrap()
-                                .items_center()
+                                .items_start()
                                 .justify_between()
-                                .gap_3()
+                                .gap(ui_length(16.))
                                 .child(
                                     div()
                                         .flex_1()
-                                        .min_w(ui_length(240.))
+                                        .min_w(ui_length(260.))
                                         .flex()
                                         .flex_col()
-                                        .gap_1()
+                                        .gap(ui_length(6.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(ui_length(7.))
+                                                .child(pulse_dot(
+                                                    SharedString::from(format!(
+                                                        "stack-hdr-dot-{stack_id}"
+                                                    )),
+                                                    eyebrow_color,
+                                                    eyebrow_live,
+                                                    7.,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(ui_length(11.5))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(rgb(c.muted))
+                                                        .child(eyebrow_text),
+                                                ),
+                                        )
                                         .child(
                                             div()
                                                 .w_full()
                                                 .min_w_0()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .text_size(ui_length(18.))
-                                                        .font_weight(gpui::FontWeight::BOLD)
-                                                        .text_color(rgb(c.text))
-                                                        .truncate()
-                                                        .child(stack.name.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_none()
-                                                        .h(ui_length(23.))
-                                                        .px_2p5()
-                                                        .rounded(ui_length(7.))
-                                                        .bg(if active_count > 0 {
-                                                            with_opacity(c.success, 0.12)
-                                                        } else {
-                                                            rgb(c.surface).into()
-                                                        })
-                                                        .border_1()
-                                                        .border_color(if active_count > 0 {
-                                                            with_opacity(c.success, 0.26)
-                                                        } else {
-                                                            rgb(c.border).into()
-                                                        })
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_1p5()
-                                                        .text_size(ui_length(11.))
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(if active_count > 0 {
-                                                            c.success_bright
-                                                        } else {
-                                                            c.muted
-                                                        }))
-                                                        .whitespace_nowrap()
-                                                        .child(pulse_dot(
-                                                            SharedString::from(format!(
-                                                                "stack-hdr-dot-{stack_id}"
-                                                            )),
-                                                            if active_count > 0 {
-                                                                c.success_bright
-                                                            } else {
-                                                                c.subtle_text
-                                                            },
-                                                            active_count > 0 || busy,
-                                                            6.,
-                                                        ))
-                                                        .child(format!(
-                                                            "{active_count}/{enabled_count} 已就绪"
-                                                        )),
-                                                )
-                                                .when(max_layers > 0, |row| {
-                                                    row.child(
-                                                        div()
-                                                            .text_size(ui_length(11.5))
-                                                            .text_color(rgb(c.muted))
-                                                            .whitespace_nowrap()
-                                                            .child(format!("· {max_layers} 层级")),
-                                                    )
-                                                }),
-                                        )
-                                        .when_some(custom_desc, |col, desc| {
-                                            col.child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(c.muted))
-                                                    .truncate()
-                                                    .child(desc),
-                                            )
-                                        }),
+                                                .text_size(ui_length(20.))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(rgb(c.text))
+                                                .truncate()
+                                                .child(stack.name.clone()),
+                                        ),
                                 )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(secondary_button(
-                                        "stack-clone-btn",
-                                        Some("icons/copy.svg"),
-                                        "克隆".into(),
-                                        !busy,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.clone_stack_action(sid_clone.clone(), cx);
-                                        }),
-                                    ))
-                                    .child(secondary_button(
-                                        "stack-import-btn",
-                                        Some("icons/layers.svg"),
-                                        "导入蓝图".into(),
-                                        true,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.open_stack_import_modal(window, cx);
-                                        }),
-                                    ))
-                                    .child(secondary_button(
-                                        "stack-export-btn",
-                                        Some("icons/download.svg"),
-                                        "导出 JSON".into(),
-                                        true,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.open_stack_export_modal(
-                                                sid_export.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        }),
-                                    ))
-                                    .child(secondary_button(
-                                        "stack-edit-members",
-                                        Some("icons/edit.svg"),
-                                        "编辑".into(),
-                                        !busy,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.open_stack_editor(
-                                                Some(sid_edit.clone()),
-                                                window,
-                                                cx,
-                                            );
-                                        }),
-                                    ))
-                                    .when(active_count > 0, |row| {
-                                        row.child(secondary_button(
-                                            "stack-restart-all",
-                                            Some("icons/refresh.svg"),
-                                            "重启".into(),
-                                            !busy && enabled_count > 0,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.run_stack_action(
-                                                    sid_restart.clone(),
-                                                    "restart",
-                                                    cx,
-                                                );
-                                            }),
-                                        ))
-                                        .child(danger_button(
-                                            "stack-stop-all",
-                                            "逆序停止".into(),
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(ui_length(8.))
+                                        .child(secondary_button(
+                                            "stack-clone-btn",
+                                            Some("icons/copy.svg"),
+                                            "克隆".into(),
                                             !busy,
                                             cx.listener(move |this, _, _, cx| {
-                                                this.run_stack_action(sid_stop.clone(), "stop", cx);
+                                                this.clone_stack_action(sid_clone.clone(), cx);
                                             }),
                                         ))
-                                    })
-                                    .when(!all_active, |row| {
-                                        row.child(primary_button(
-                                            "stack-start-all",
-                                            Some("icons/play.svg"),
-                                            if busy {
-                                                "编排中…".into()
-                                            } else if active_count > 0 {
-                                                format!(
-                                                    "启动剩余 ({})",
-                                                    enabled_count.saturating_sub(active_count)
-                                                )
-                                                .into()
-                                            } else {
-                                                format!("一键启动 ({enabled_count})").into()
-                                            },
-                                            !busy && enabled_count > 0,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.run_stack_action(
-                                                    sid_start.clone(),
-                                                    "start",
+                                        .child(secondary_button(
+                                            "stack-import-btn",
+                                            Some("icons/layers.svg"),
+                                            "导入蓝图".into(),
+                                            true,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.open_stack_import_modal(window, cx);
+                                            }),
+                                        ))
+                                        .child(secondary_button(
+                                            "stack-export-btn",
+                                            Some("icons/download.svg"),
+                                            "导出 JSON".into(),
+                                            true,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_stack_export_modal(
+                                                    sid_export.clone(),
+                                                    window,
                                                     cx,
                                                 );
                                             }),
                                         ))
-                                    }),
-                            ),
-                    )
-                    .when_some(pipeline_strip, |hero, strip| {
-                        hero.child(strip.rounded(ui_length(9.)).border_1())
-                    }),
+                                        .child(secondary_button(
+                                            "stack-edit-members",
+                                            Some("icons/edit.svg"),
+                                            "编辑".into(),
+                                            !busy,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_stack_editor(
+                                                    Some(sid_edit.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ))
+                                        .when(active_count > 0, |row| {
+                                            row.child(secondary_button(
+                                                "stack-restart-all",
+                                                Some("icons/refresh.svg"),
+                                                "重启".into(),
+                                                !busy && enabled_count > 0,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.run_stack_action(
+                                                        sid_restart.clone(),
+                                                        "restart",
+                                                        cx,
+                                                    );
+                                                }),
+                                            ))
+                                            .child(
+                                                danger_button(
+                                                    "stack-stop-all",
+                                                    "逆序停止".into(),
+                                                    !busy,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.run_stack_action(
+                                                            sid_stop.clone(),
+                                                            "stop",
+                                                            cx,
+                                                        );
+                                                    }),
+                                                ),
+                                            )
+                                        })
+                                        .when(!all_active, |row| {
+                                            row.child(primary_button(
+                                                "stack-start-all",
+                                                Some("icons/play.svg"),
+                                                if busy {
+                                                    "编排中…".into()
+                                                } else if active_count > 0 {
+                                                    format!(
+                                                        "启动剩余 ({})",
+                                                        enabled_count.saturating_sub(active_count)
+                                                    )
+                                                    .into()
+                                                } else {
+                                                    format!("一键启动 ({enabled_count})").into()
+                                                },
+                                                !busy && enabled_count > 0,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.run_stack_action(
+                                                        sid_start.clone(),
+                                                        "start",
+                                                        cx,
+                                                    );
+                                                }),
+                                            ))
+                                        }),
+                                ),
+                        )
+                        .child(perch_ui::components::inline_kpi_strip(&p, &hero_metrics))
+                        .when_some(pipeline_strip, |hero, strip| {
+                            hero.child(strip.rounded(ui_length(9.)).border_1())
+                        }),
                 )),
             )
             .child(
@@ -2282,7 +2300,9 @@ impl QuakerApp {
                                     )
                                     .when_some(next_target_items, |row, next_items| {
                                         row.child(secondary_button(
-                                            SharedString::from(format!("stack-switch-target-{idx}")),
+                                            SharedString::from(format!(
+                                                "stack-switch-target-{idx}"
+                                            )),
                                             None,
                                             "切换入口".into(),
                                             !busy,
@@ -2362,7 +2382,7 @@ impl QuakerApp {
                         row.child(secondary_button(
                             SharedString::from(format!("stack-move-up-{idx}")),
                             None,
-                            "↑".into(),
+                            "上移".into(),
                             !busy,
                             cx.listener(move |this, _, _, cx| {
                                 this.update_stack_items(sid_up.clone(), items.clone(), cx);
@@ -2373,7 +2393,7 @@ impl QuakerApp {
                         row.child(secondary_button(
                             SharedString::from(format!("stack-move-down-{idx}")),
                             None,
-                            "↓".into(),
+                            "下移".into(),
                             !busy,
                             cx.listener(move |this, _, _, cx| {
                                 this.update_stack_items(sid_down.clone(), items.clone(), cx);
@@ -2536,19 +2556,24 @@ impl QuakerApp {
             .iter()
             .filter(|p| !p.targets.is_empty())
             .map(|project| {
-                let is_checked = selected_items
-                    .iter()
-                    .any(|(pid, _, _)| pid == &project.id);
+                let is_checked = selected_items.iter().any(|(pid, _, _)| pid == &project.id);
                 let pid = project.id.clone();
                 let default_cid = project.targets[0].config_id.clone();
                 let color = project_color(&project.id);
                 div()
-                    .id(SharedString::from(format!("stack-pick-proj-{}", project.id)))
+                    .id(SharedString::from(format!(
+                        "stack-pick-proj-{}",
+                        project.id
+                    )))
                     .px_2p5()
                     .py_2()
                     .rounded_md()
                     .border_1()
-                    .border_color(rgb(if is_checked { c.accent } else { c.border_subtle }))
+                    .border_color(rgb(if is_checked {
+                        c.accent
+                    } else {
+                        c.border_subtle
+                    }))
                     .bg(if is_checked {
                         with_opacity(c.selection, 0.45)
                     } else {
@@ -2585,8 +2610,11 @@ impl QuakerApp {
                                     .border_1()
                                     .border_color(rgb(if is_checked { c.accent } else { c.muted }))
                                     .when(is_checked, |b| {
-                                        b.bg(rgb(c.accent))
-                                            .child(svg_icon("icons/check.svg", 10., c.white))
+                                        b.bg(rgb(c.accent)).child(svg_icon(
+                                            "icons/check.svg",
+                                            10.,
+                                            c.white,
+                                        ))
                                     })
                                     .flex()
                                     .items_center()

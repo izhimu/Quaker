@@ -55,7 +55,7 @@ impl QuakerApp {
             !self
                 .projects
                 .iter()
-                .any(|p| &p.id == id && p.kind == "maven")
+                .any(|p| &p.id == id && matches!(p.kind.as_str(), "maven" | "gradle"))
         }) {
             self.maven_build.project_id = None;
         }
@@ -125,7 +125,8 @@ impl QuakerApp {
             .and_then(|id| self.projects.iter().find(|p| p.id == *id));
         let enabled = self.connected && !state.busy;
         let c = palette();
-        let mut card = settings_card("Maven 与 Kotlin 构建").child(
+        let is_gradle_scope = scope.is_some_and(|p| p.kind == "gradle");
+        let mut card = settings_card("JVM（Maven / Gradle）与 Kotlin 构建").child(
             div()
                 .flex()
                 .items_center()
@@ -159,7 +160,11 @@ impl QuakerApp {
                     enabled,
                     cx.listener(|this, _, _, cx| this.choose_build_scope(None, cx)),
                 ));
-            for project in self.projects.iter().filter(|p| p.kind == "maven") {
+            for project in self
+                .projects
+                .iter()
+                .filter(|p| matches!(p.kind.as_str(), "maven" | "gradle"))
+            {
                 let id = project.id.clone();
                 list = list.child(secondary_button(
                     SharedString::from(format!("maven-scope-{id}")),
@@ -197,28 +202,30 @@ impl QuakerApp {
         };
         let local = state.project_id.is_some();
         let prefs = if local { &view.local } else { &view.global };
-        let mut runners = vec![
-            (
-                "自动（优先 Wrapper）",
-                BuildChange::Runner(Some(Runner::Auto)),
-            ),
-            ("mvnd", BuildChange::Runner(Some(Runner::Mvnd))),
-        ];
-        if local {
-            runners.insert(0, ("继承全局", BuildChange::Runner(None)));
+        if !is_gradle_scope {
+            let mut runners = vec![
+                (
+                    "自动（优先 Wrapper）",
+                    BuildChange::Runner(Some(Runner::Auto)),
+                ),
+                ("mvnd", BuildChange::Runner(Some(Runner::Mvnd))),
+            ];
+            if local {
+                runners.insert(0, ("继承全局", BuildChange::Runner(None)));
+            }
+            let selected = if local {
+                prefs.runner
+            } else {
+                Some(prefs.runner.unwrap_or_default())
+            };
+            card = card.child(self.build_option_row(
+                "maven-runner",
+                "Maven 构建工具",
+                runners,
+                BuildChange::Runner(selected),
+                cx,
+            ));
         }
-        let selected = if local {
-            prefs.runner
-        } else {
-            Some(prefs.runner.unwrap_or_default())
-        };
-        card = card.child(self.build_option_row(
-            "maven-runner",
-            "构建工具",
-            runners,
-            BuildChange::Runner(selected),
-            cx,
-        ));
         for (id, label, mode, build_change) in [
             (
                 "kotlin-incremental",

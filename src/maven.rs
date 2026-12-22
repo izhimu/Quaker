@@ -198,14 +198,14 @@ pub enum BuildChange {
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Settings {
-    runner: Option<Runner>,
-    kotlin_incremental: Option<KotlinMode>,
-    kotlin_daemon: Option<KotlinMode>,
-    java_home: Option<PathBuf>,
-    profile: Option<String>,
+pub(crate) struct Settings {
+    pub(crate) runner: Option<Runner>,
+    pub(crate) kotlin_incremental: Option<KotlinMode>,
+    pub(crate) kotlin_daemon: Option<KotlinMode>,
+    pub(crate) java_home: Option<PathBuf>,
+    pub(crate) profile: Option<String>,
     #[serde(default)]
-    env: BTreeMap<String, String>,
+    pub(crate) env: BTreeMap<String, String>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -249,7 +249,7 @@ impl MavenSettings {
         }
     }
 
-    fn into_settings(mut self, module: &Path) -> Result<Settings> {
+    pub(crate) fn into_settings(mut self, module: &Path) -> Result<Settings> {
         if let Some(local) = self.programs.remove(module) {
             self.global.kotlin_incremental =
                 local.kotlin_incremental.or(self.global.kotlin_incremental);
@@ -409,9 +409,8 @@ pub fn validate_jvm_args(values: &[String]) -> Result<()> {
                         | "-h"
                         | "-?"
                         | "-X"
-                        | "-Dspring.profiles.active"
                 ),
-            "无效的 JVM 参数；请按 argv 项填写，启动入口和应用 profile 由 Quaker 管理"
+            "无效的 JVM 参数；请按 argv 项填写，启动主类与 classpath 由 Quaker 管理"
         );
         if matches!(
             arg.as_str(),
@@ -441,6 +440,30 @@ fn wrapper(root: &Path) -> PathBuf {
     root.join(if cfg!(windows) { "mvnw.cmd" } else { "mvnw" })
 }
 
+pub(crate) fn should_inject_spring_profile(
+    entries: &[PathBuf],
+    explicit_profile: bool,
+    jvm_args: &[String],
+) -> bool {
+    if jvm_args
+        .iter()
+        .any(|arg| arg.starts_with("-Dspring.profiles.active=") || arg == "-Dspring.profiles.active")
+    {
+        return false;
+    }
+    explicit_profile
+        || entries.iter().any(|entry| {
+            entry
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.starts_with("spring-boot")
+                        || name.starts_with("spring-context")
+                        || name.starts_with("spring-core")
+                })
+        })
+}
+
 pub fn build(
     cfg: &Config,
     logs: &Path,
@@ -461,6 +484,17 @@ pub fn build(
     let tool = settings.required_tool(module, root);
     let mut opts = settings.into_settings(module)?;
     let cfg_env = crate::store::env_entries_to_map(&cfg.env);
+    let explicit_profile = extra_env
+        .get("SPRING_PROFILES_ACTIVE")
+        .is_some_and(|s| !s.trim().is_empty())
+        || cfg
+            .args
+            .iter()
+            .any(|a| a.starts_with("--spring.profiles.active="))
+        || cfg_env
+            .get("SPRING_PROFILES_ACTIVE")
+            .is_some_and(|s| !s.trim().is_empty())
+        || opts.profile.is_some();
     let profile = extra_env
         .get("SPRING_PROFILES_ACTIVE")
         .map(String::as_str)
@@ -581,11 +615,14 @@ pub fn build(
             utf8(&fast_jar)?.to_owned(),
         ]);
         argv.extend(cfg.args.iter().cloned());
-        return Ok(Launch {
-            executable: java,
-            args: argv,
-            cwd: root.to_owned(),
-            env: opts.env,
+        return Ok({
+            let _ = crate::hotswap::write_baseline(logs, "maven", &java, &[], true);
+            Launch {
+                executable: java,
+                args: argv,
+                cwd: root.to_owned(),
+                env: opts.env,
+            }
         });
     }
     let status = mvn
@@ -614,10 +651,13 @@ pub fn build(
         "未编译出主类 {}，请检查模块的 mainClass",
         cfg.bin
     );
+    let _ = crate::hotswap::write_baseline(logs, "maven", &java, &entries, false);
     let cp = env::join_paths(&entries)?;
     let mut argv = cfg.jvm_args.clone();
+    if should_inject_spring_profile(&entries, explicit_profile, &cfg.jvm_args) {
+        argv.push(format!("-Dspring.profiles.active={profile}"));
+    }
     argv.extend([
-        format!("-Dspring.profiles.active={profile}"),
         "-cp".into(),
         cp.into_string()
             .map_err(|_| anyhow::anyhow!("classpath 需要 UTF-8"))?,
@@ -630,4 +670,124 @@ pub fn build(
         cwd: root.to_owned(),
         env: opts.env,
     })
+}
+
+pub fn compile_for_hotswap(
+    cfg: &Config,
+    build_log_path: &Path,
+    resolver: &EnvResolver,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<()> {
+    let root = Path::new(&cfg.root);
+    let module = Path::new(&cfg.manifest)
+        .parent()
+        .context("缺少 Maven 模块路径")?;
+    ensure!(
+        cfg.bin != QUARKUS_FAST_JAR_BIN,
+        "Quarkus 打包 JAR 模式不支持标准 JVM 类重定义，请使用源码监听重载"
+    );
+    let settings = MavenSettings::load()?;
+    let tool = settings.required_tool(module, root);
+    let mut opts = settings.into_settings(module)?;
+    let cfg_env = crate::store::env_entries_to_map(&cfg.env);
+    let profile = extra_env
+        .get("SPRING_PROFILES_ACTIVE")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            cfg.args
+                .iter()
+                .rev()
+                .find_map(|a| a.strip_prefix("--spring.profiles.active="))
+        })
+        .or_else(|| {
+            cfg_env
+                .get("SPRING_PROFILES_ACTIVE")
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or(opts.profile.as_deref())
+        .unwrap_or("dev")
+        .to_owned();
+    opts.env.extend(cfg_env);
+    opts.env.extend(extra_env.clone());
+    let mut path_prepends = Vec::new();
+    let java_home = opts
+        .java_home
+        .or_else(|| env::var_os("JAVA_HOME").map(PathBuf::from));
+    let java_name = if cfg!(windows) { "java.exe" } else { "java" };
+    if let Some(home) = java_home {
+        ensure!(
+            home.is_absolute() && home.join("bin").join(java_name).is_file(),
+            "无效的 Java Home：{}",
+            home.display()
+        );
+        opts.env.insert("JAVA_HOME".into(), utf8(&home)?.into());
+        path_prepends.push(home.join("bin"));
+    } else {
+        let resolved = resolver.resolve("jdk")?;
+        opts.env.extend(resolved.env_vars);
+        if let Some(dir) = resolved.path_prepend {
+            path_prepends.push(dir);
+        }
+    }
+    let mvn_program = if let Some(tool) = tool {
+        let resolved = match (tool, opts.env.get("JAVA_HOME")) {
+            ("maven", Some(home)) => resolver.resolve_maven(Path::new(home))?,
+            _ => resolver.resolve(tool)?,
+        };
+        if let Some(dir) = resolved.path_prepend {
+            path_prepends.push(dir);
+        }
+        resolved.executable
+    } else {
+        wrapper(root)
+    };
+    let mut mvn = Command::new(&mvn_program);
+    crate::platform::configure_background_command(&mut mvn);
+    if tool == Some("mvnd") {
+        mvn.arg("-T1");
+    }
+    for (mode, property) in [
+        (opts.kotlin_incremental, "kotlin.compiler.incremental"),
+        (opts.kotlin_daemon, "kotlin.compiler.daemon"),
+    ] {
+        if let Some(arg) = mode.and_then(|mode| mode.argument(property)) {
+            mvn.arg(arg);
+        }
+    }
+    if !opts.env.contains_key("PATH")
+        && let Ok(merged) = resolver.merged_path(&path_prepends)
+    {
+        mvn.env("PATH", merged);
+    }
+    let output = fs::File::options()
+        .create(true)
+        .append(true)
+        .open(build_log_path)?;
+    mvn.current_dir(root)
+        .envs(&opts.env)
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(output)
+        .args(["-B", "-DskipTests", &format!("-Dprofiles.active={profile}")]);
+    if module != root {
+        mvn.arg("-pl").arg(module.strip_prefix(root)?).arg("-am");
+    }
+    fs::create_dir_all(root.join("target"))?;
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join("target/.quaker-maven.lock"))?;
+    lock.try_lock().context("Maven 工作区正在构建")?;
+    let status = mvn
+        .arg("compile")
+        .status()
+        .with_context(|| format!("调用 Maven 增量编译 {}", mvn_program.display()))?;
+    ensure!(
+        status.success(),
+        "Maven 增量编译失败（{status}），请查看构建日志"
+    );
+    Ok(())
 }

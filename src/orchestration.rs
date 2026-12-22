@@ -65,12 +65,19 @@ pub struct OrchestrationHub {
 }
 
 impl OrchestrationHub {
-    pub fn begin(&self, stack: &Stack, phase: &str, message: &str) -> Arc<AtomicBool> {
+    pub fn begin(&self, stack: &Stack, phase: &str, message: &str) -> Result<Arc<AtomicBool>> {
         let cancel = Arc::new(AtomicBool::new(false));
-        self.cancels
-            .lock()
-            .unwrap()
-            .insert(stack.id.clone(), Arc::clone(&cancel));
+        {
+            let mut cancels = self.cancels.lock().unwrap();
+            if cancels.contains_key(&stack.id) {
+                return Err(crate::Fault(
+                    "BUSY",
+                    format!("编排组「{}」正在执行编排操作，请稍后重试", stack.name),
+                )
+                .into());
+            }
+            cancels.insert(stack.id.clone(), Arc::clone(&cancel));
+        }
         let nodes = stack
             .items
             .iter()
@@ -98,7 +105,7 @@ impl OrchestrationHub {
                 nodes,
             },
         );
-        cancel
+        Ok(cancel)
     }
 
     pub fn update_node(
@@ -640,7 +647,7 @@ impl Backend {
         let stack = self.db.stack(stack_id)?;
         let cancel = self
             .orchestration
-            .begin(&stack, "running", "正在按 DAG 蓝图编排启动服务…");
+            .begin(&stack, "running", "正在按 DAG 蓝图编排启动服务…")?;
 
         let item_map: HashMap<String, &StackItem> = stack
             .items
@@ -927,7 +934,7 @@ impl Backend {
         let stack = self.db.stack(stack_id)?;
         let _cancel = self
             .orchestration
-            .begin(&stack, "stopping", "正在按依赖逆序停止服务…");
+            .begin(&stack, "stopping", "正在按依赖逆序停止服务…")?;
         let layers = compute_layers(&stack);
         let mut by_layer: BTreeMap<usize, Vec<(usize, String)>> = BTreeMap::new();
         for (idx, item) in stack.items.iter().enumerate() {
@@ -1264,5 +1271,34 @@ mod tests {
         // Rejects non-empty blueprint when 0 nodes match any local registered project/target.
         let err = parse_and_resolve_blueprint(&exported, Some("空匹配"), &[]).unwrap_err();
         assert!(err.to_string().contains("本机尚未登记蓝图中的任何启动入口"));
+    }
+
+    #[test]
+    fn orchestration_hub_rejects_concurrent_runs_on_same_stack_until_finished() {
+        let hub = OrchestrationHub::default();
+        let stack = Stack {
+            id: "stack-1".into(),
+            name: "Fullstack".into(),
+            description: String::new(),
+            failure_policy: "abort".into(),
+            env: vec![],
+            env_fingerprint: String::new(),
+            items: vec![make_item("svc-a", vec![])],
+            edges: vec![],
+        };
+
+        let first_cancel = hub.begin(&stack, "running", "first").unwrap();
+        let second = hub.begin(&stack, "stopping", "second");
+        assert!(second.is_err());
+        let fault = second.unwrap_err().downcast::<crate::Fault>().unwrap();
+        assert_eq!(fault.0, "BUSY");
+
+        // Cancelling still targets the active first run.
+        hub.cancel(&stack.id);
+        assert!(first_cancel.load(Ordering::SeqCst));
+
+        // After finishing, a new orchestration can begin cleanly.
+        hub.finish(&stack.id, "done", "completed");
+        assert!(hub.begin(&stack, "running", "third").is_ok());
     }
 }
