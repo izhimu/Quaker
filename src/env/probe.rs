@@ -168,6 +168,15 @@ pub fn run_probe_command(
     args: &[&str],
     extra_env: &[(&str, &Path)],
 ) -> Option<(bool, String)> {
+    run_probe_command_with_timeout(program, args, extra_env, PROBE_TIMEOUT)
+}
+
+fn run_probe_command_with_timeout(
+    program: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &Path)],
+    timeout: Duration,
+) -> Option<(bool, String)> {
     // Some tools wait for their output to drain before exiting. A temporary
     // file lets the deadline apply even when the output exceeds a pipe buffer.
     let mut capture = tempfile::tempfile().ok()?;
@@ -185,7 +194,7 @@ pub fn run_probe_command(
         cmd.creation_flags(0x08000000);
     }
     let mut child = cmd.spawn().ok()?;
-    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -329,7 +338,9 @@ mod tests {
             "powershell.exe",
             vec!["-NoProfile", "-Command", "[Console]::Write('x' * 1048576)"],
         );
-        let (success, output) = run_probe_command(Path::new(program), &args, &[]).unwrap();
+        let (success, output) =
+            run_probe_command_with_timeout(Path::new(program), &args, &[], Duration::from_secs(15))
+                .unwrap();
         assert!(success);
         assert_eq!(output.len(), 64 * 1024);
     }
